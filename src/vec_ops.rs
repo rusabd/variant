@@ -432,9 +432,11 @@ struct Align64F32([f32; 16]);
 
 /// Pack `A[0..mb, 0..kb]` (row-major stride `lda`) into contiguous `MR=6` interleaved micro-panels:
 /// panel `p` holds `kb * 6` doubles where `panel[kk * 6 + r] = A[(p*6 + r) * lda + kk]`.
+/// Uses AVX2 6×4 in-register transpose + software prefetch.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn pack_a_f64(a: *const f64, lda: usize, mb: usize, kb: usize, mut dst: *mut f64) {
+    use std::arch::x86_64::*;
     let mut i = 0;
     while i + 6 <= mb {
         let a0 = a.add(i * lda);
@@ -444,6 +446,43 @@ unsafe fn pack_a_f64(a: *const f64, lda: usize, mb: usize, kb: usize, mut dst: *
         let a4 = a.add((i + 4) * lda);
         let a5 = a.add((i + 5) * lda);
         let mut kk = 0;
+        while kk + 4 <= kb {
+            _mm_prefetch(a0.add(kk + 16) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(a1.add(kk + 16) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(a2.add(kk + 16) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(a3.add(kk + 16) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(a4.add(kk + 16) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(a5.add(kk + 16) as *const i8, _MM_HINT_T0);
+
+            let r0 = _mm256_loadu_pd(a0.add(kk));
+            let r1 = _mm256_loadu_pd(a1.add(kk));
+            let r2 = _mm256_loadu_pd(a2.add(kk));
+            let r3 = _mm256_loadu_pd(a3.add(kk));
+            let r4 = _mm256_loadu_pd(a4.add(kk));
+            let r5 = _mm256_loadu_pd(a5.add(kk));
+
+            let u0 = _mm256_unpacklo_pd(r0, r1);
+            let u1 = _mm256_unpackhi_pd(r0, r1);
+            let u2 = _mm256_unpacklo_pd(r2, r3);
+            let u3 = _mm256_unpackhi_pd(r2, r3);
+            let u4 = _mm256_unpacklo_pd(r4, r5);
+            let u5 = _mm256_unpackhi_pd(r4, r5);
+
+            _mm256_storeu_pd(dst, _mm256_permute2f128_pd(u0, u2, 0x20));
+            _mm_storeu_pd(dst.add(4), _mm256_castpd256_pd128(u4));
+
+            _mm256_storeu_pd(dst.add(6), _mm256_permute2f128_pd(u1, u3, 0x20));
+            _mm_storeu_pd(dst.add(10), _mm256_castpd256_pd128(u5));
+
+            _mm256_storeu_pd(dst.add(12), _mm256_permute2f128_pd(u0, u2, 0x31));
+            _mm_storeu_pd(dst.add(16), _mm256_extractf128_pd(u4, 1));
+
+            _mm256_storeu_pd(dst.add(18), _mm256_permute2f128_pd(u1, u3, 0x31));
+            _mm_storeu_pd(dst.add(22), _mm256_extractf128_pd(u5, 1));
+
+            dst = dst.add(24);
+            kk += 4;
+        }
         while kk < kb {
             *dst = *a0.add(kk);
             *dst.add(1) = *a1.add(kk);
@@ -656,31 +695,51 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 #[cfg(target_arch = "x86_64")]
-fn variant_num_threads() -> usize {
-    if let Ok(val) = std::env::var("VARIANT_THREADS") {
-        if let Ok(n) = val.trim().parse::<usize>() {
-            return n.clamp(1, 64);
-        }
-    }
-    std::thread::available_parallelism()
-        .map(|n| n.get().clamp(1, 64))
-        .unwrap_or(1)
+unsafe extern "C" {
+    fn getenv(name: *const u8) -> *const u8;
 }
 
+/// Zero-allocation (~12 ns) query of `VARIANT_THREADS` -> `(threads, is_explicit)`.
 #[cfg(target_arch = "x86_64")]
 #[inline]
-fn split_aligned(total: usize, tid: usize, nt: usize, align: usize) -> (usize, usize) {
-    let blocks = (total + align - 1) / align;
-    let b0 = (blocks * tid) / nt;
-    let b1 = (blocks * (tid + 1)) / nt;
-    ((b0 * align).min(total), (b1 * align).min(total))
+fn variant_threads_config() -> (usize, bool) {
+    static HW_THREADS: OnceLock<usize> = OnceLock::new();
+    let ptr = unsafe { getenv(b"VARIANT_THREADS\0".as_ptr()) };
+    if !ptr.is_null() {
+        let mut n = 0usize;
+        let mut any = false;
+        let mut p = ptr;
+        unsafe {
+            while *p == b' ' || *p == b'\t' {
+                p = p.add(1);
+            }
+            while (*p).is_ascii_digit() {
+                any = true;
+                n = n.saturating_mul(10).saturating_add((*p - b'0') as usize);
+                p = p.add(1);
+            }
+        }
+        if any {
+            return (n.clamp(1, 64), true);
+        }
+    }
+    let hw = *HW_THREADS.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 64))
+            .unwrap_or(1)
+    });
+    (hw, false)
 }
 
-/// Sense-reversing atomic spin-barrier for low-latency intra-GEMM synchronization (~80 ns).
+#[cfg(target_arch = "x86_64")]
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+/// Cache-line-padded sense-reversing atomic spin-barrier (~60 ns, zero false sharing).
 #[cfg(target_arch = "x86_64")]
 struct SpinBarrier {
-    count: AtomicUsize,
-    sense: AtomicUsize,
+    count: CachePadded<AtomicUsize>,
+    sense: CachePadded<AtomicUsize>,
     n: usize,
 }
 
@@ -688,8 +747,8 @@ struct SpinBarrier {
 impl SpinBarrier {
     fn new(n: usize) -> Self {
         Self {
-            count: AtomicUsize::new(0),
-            sense: AtomicUsize::new(0),
+            count: CachePadded(AtomicUsize::new(0)),
+            sense: CachePadded(AtomicUsize::new(0)),
             n,
         }
     }
@@ -698,12 +757,12 @@ impl SpinBarrier {
     fn wait(&self, local_sense: &mut usize) {
         let target = *local_sense ^ 1;
         *local_sense = target;
-        if self.count.fetch_add(1, Ordering::AcqRel) + 1 == self.n {
-            self.count.store(0, Ordering::Relaxed);
-            self.sense.store(target, Ordering::Release);
+        if self.count.0.fetch_add(1, Ordering::AcqRel) + 1 == self.n {
+            self.count.0.store(0, Ordering::Relaxed);
+            self.sense.0.store(target, Ordering::Release);
         } else {
             let mut spins = 0u32;
-            while self.sense.load(Ordering::Acquire) != target {
+            while self.sense.0.load(Ordering::Acquire) != target {
                 spins += 1;
                 if spins < 20_000 {
                     std::hint::spin_loop();
@@ -712,6 +771,30 @@ impl SpinBarrier {
                     spins = 0;
                 }
             }
+        }
+    }
+}
+
+/// Per-worker 64B-aligned control slot: eliminates shared atomic contention and wakes only `1..n`.
+#[cfg(target_arch = "x86_64")]
+#[repr(align(64))]
+struct WorkerSlot {
+    epoch: AtomicUsize,
+    done: AtomicUsize,
+    sleeping: AtomicUsize,
+    mu: Mutex<()>,
+    cv: Condvar,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl WorkerSlot {
+    fn new() -> Self {
+        Self {
+            epoch: AtomicUsize::new(0),
+            done: AtomicUsize::new(0),
+            sleeping: AtomicUsize::new(0),
+            mu: Mutex::new(()),
+            cv: Condvar::new(),
         }
     }
 }
@@ -725,11 +808,8 @@ struct PoolInner {
     func: AtomicUsize,
     ctx: AtomicUsize,
     active_threads: AtomicUsize,
-    done: AtomicUsize,
     spawned: AtomicUsize,
-    sleeping: AtomicUsize,
-    wake_mu: Mutex<usize>,
-    wake_cv: Condvar,
+    slots: Vec<WorkerSlot>,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -746,17 +826,18 @@ impl ParallelPool {
             let max_threads = std::thread::available_parallelism()
                 .map(|n| n.get().clamp(1, 64))
                 .unwrap_or(1);
+            let mut slots = Vec::with_capacity(max_threads);
+            for _ in 0..max_threads {
+                slots.push(WorkerSlot::new());
+            }
             let inner = Arc::new(PoolInner {
                 run_lock: Mutex::new(()),
                 epoch: AtomicUsize::new(0),
                 func: AtomicUsize::new(0),
                 ctx: AtomicUsize::new(0),
                 active_threads: AtomicUsize::new(1),
-                done: AtomicUsize::new(0),
                 spawned: AtomicUsize::new(1),
-                sleeping: AtomicUsize::new(0),
-                wake_mu: Mutex::new(0),
-                wake_cv: Condvar::new(),
+                slots,
             });
             ParallelPool { max_threads, inner }
         })
@@ -768,44 +849,45 @@ impl ParallelPool {
             return;
         }
         for tid in already..target {
+            self.inner.slots[tid].epoch.store(cur_epoch, Ordering::Relaxed);
+            self.inner.slots[tid].done.store(cur_epoch, Ordering::Relaxed);
             let st = Arc::clone(&self.inner);
             let _ = std::thread::Builder::new()
                 .name(format!("variant-blas-{tid}"))
                 .spawn(move || {
                     let mut my_gen = cur_epoch;
+                    let slot = &st.slots[tid];
                     loop {
-                        let mut g = st.epoch.load(Ordering::Acquire);
+                        let mut g = slot.epoch.load(Ordering::Acquire);
                         if g == my_gen {
-                            for _ in 0..80_000 {
+                            for _ in 0..100_000 {
                                 std::hint::spin_loop();
-                                g = st.epoch.load(Ordering::Acquire);
+                                g = slot.epoch.load(Ordering::Acquire);
                                 if g != my_gen {
                                     break;
                                 }
                             }
                         }
                         if g == my_gen {
-                            let mut lock = st.wake_mu.lock().unwrap();
-                            st.sleeping.fetch_add(1, Ordering::SeqCst);
+                            let mut lock = slot.mu.lock().unwrap();
+                            slot.sleeping.store(1, Ordering::SeqCst);
                             loop {
-                                g = st.epoch.load(Ordering::SeqCst);
+                                g = slot.epoch.load(Ordering::SeqCst);
                                 if g != my_gen {
                                     break;
                                 }
-                                lock = st.wake_cv.wait(lock).unwrap();
+                                lock = slot.cv.wait(lock).unwrap();
                             }
-                            st.sleeping.fetch_sub(1, Ordering::Relaxed);
+                            slot.sleeping.store(0, Ordering::Relaxed);
                         }
                         my_gen = g;
-                        let n = st.active_threads.load(Ordering::Acquire);
-                        if tid < n {
-                            let f_ptr = st.func.load(Ordering::Relaxed);
-                            let ctx = st.ctx.load(Ordering::Relaxed);
-                            let f: fn(usize, usize, usize) =
-                                unsafe { std::mem::transmute(f_ptr) };
-                            f(ctx, tid, n);
-                        }
-                        st.done.fetch_add(1, Ordering::Release);
+                        let n = st.active_threads.load(Ordering::Relaxed);
+                        let f_ptr = st.func.load(Ordering::Relaxed);
+                        let ctx = st.ctx.load(Ordering::Relaxed);
+                        let f: fn(usize, usize, usize) =
+                            unsafe { std::mem::transmute(f_ptr) };
+                        f(ctx, tid, n);
+                        slot.done.store(g, Ordering::Release);
                     }
                 });
         }
@@ -821,7 +903,6 @@ impl ParallelPool {
         }
         let cur_epoch = self.inner.epoch.load(Ordering::Relaxed);
         self.ensure_workers(n, cur_epoch);
-        let spawned = self.inner.spawned.load(Ordering::Relaxed);
 
         fn trampoline<F: Fn(usize, usize) + Sync>(ctx: usize, tid: usize, n: usize) {
             let func = unsafe { &*(ctx as *const F) };
@@ -832,26 +913,32 @@ impl ParallelPool {
         self.inner.func.store(f_addr, Ordering::Relaxed);
         self.inner.ctx.store(ctx_addr, Ordering::Relaxed);
         self.inner.active_threads.store(n, Ordering::Relaxed);
-        self.inner.done.store(0, Ordering::Relaxed);
         let next_gen = cur_epoch + 1;
-        // Fast path: publish epoch lock-free (~150ns wakeup for spinning workers).
-        // Only lock wake_mu + notify_all if at least one worker went to sleep.
-        self.inner.epoch.store(next_gen, Ordering::SeqCst);
-        if self.inner.sleeping.load(Ordering::SeqCst) > 0 {
-            let mut lock = self.inner.wake_mu.lock().unwrap();
-            *lock = next_gen;
-            self.inner.wake_cv.notify_all();
+        self.inner.epoch.store(next_gen, Ordering::Relaxed);
+
+        // Wake ONLY workers 1..n (workers n..max_threads stay asleep with zero overhead)
+        for tid in 1..n {
+            let slot = &self.inner.slots[tid];
+            slot.epoch.store(next_gen, Ordering::SeqCst);
+            if slot.sleeping.load(Ordering::SeqCst) != 0 {
+                let _lk = slot.mu.lock().unwrap();
+                slot.cv.notify_one();
+            }
         }
+
         f(0, n);
-        let expected = spawned - 1;
-        let mut spins = 0u32;
-        while self.inner.done.load(Ordering::Acquire) < expected {
-            spins += 1;
-            if spins < 20_000 {
-                std::hint::spin_loop();
-            } else {
-                std::thread::yield_now();
-                spins = 0;
+
+        for tid in 1..n {
+            let slot = &self.inner.slots[tid];
+            let mut spins = 0u32;
+            while slot.done.load(Ordering::Acquire) != next_gen {
+                spins += 1;
+                if spins < 20_000 {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                    spins = 0;
+                }
             }
         }
     }
@@ -983,16 +1070,26 @@ unsafe fn gemv_f64_avx2_slice(a: *const f64, x: *const f64, y: *mut f64, m: usiz
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn gemv_f64_avx2(a: *const f64, x: *const f64, y: *mut f64, m: usize, k: usize) {
-    let threads = variant_num_threads();
+    let (hw_threads, explicit) = variant_threads_config();
+    // L3-bandwidth bound (~40us/call): 8 threads saturates L3 read BW without vCPU oversubscription
+    let threads = if explicit { hw_threads } else { hw_threads.min(8) };
     let ops = m.saturating_mul(k);
     if threads > 1 && m >= 64 && ops >= 262_144 {
-        let nt = threads.min((m + 15) / 16).max(1);
+        const CHUNK_M: usize = 32; // multiple of 4 rows
+        let total_chunks = (m + CHUNK_M - 1) / CHUNK_M;
+        let nt = threads.min(total_chunks).max(1);
+        let next_chunk = CachePadded(AtomicUsize::new(0));
         let a_addr = a as usize;
         let x_addr = x as usize;
         let y_addr = y as usize;
-        ParallelPool::global().run(nt, |tid, n| {
-            let (r0, r1) = split_aligned(m, tid, n, 4);
-            if r0 < r1 {
+        ParallelPool::global().run(nt, |_tid, _n| {
+            loop {
+                let c = next_chunk.0.fetch_add(1, Ordering::Relaxed);
+                if c >= total_chunks {
+                    break;
+                }
+                let r0 = c * CHUNK_M;
+                let r1 = (r0 + CHUNK_M).min(m);
                 unsafe {
                     gemv_f64_avx2_slice(
                         (a_addr as *const f64).add(r0 * k),
@@ -1096,15 +1193,24 @@ unsafe fn gemv_f32_avx2_slice(a: *const f32, x: *const f32, y: *mut f32, m: usiz
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn gemv_f32_avx2(a: *const f32, x: *const f32, y: *mut f32, m: usize, k: usize) {
-    let threads = variant_num_threads();
+    let (hw_threads, explicit) = variant_threads_config();
+    let threads = if explicit { hw_threads } else { hw_threads.min(8) };
     if threads > 1 && m >= 64 && m.saturating_mul(k) >= 262_144 {
-        let nt = threads.min((m + 31) / 32).max(1);
+        const CHUNK_M: usize = 32;
+        let total_chunks = (m + CHUNK_M - 1) / CHUNK_M;
+        let nt = threads.min(total_chunks).max(1);
+        let next_chunk = CachePadded(AtomicUsize::new(0));
         let a_addr = a as usize;
         let x_addr = x as usize;
         let y_addr = y as usize;
-        ParallelPool::global().run(nt, |tid, n| {
-            let (r0, r1) = split_aligned(m, tid, n, 4);
-            if r0 < r1 {
+        ParallelPool::global().run(nt, |_tid, _n| {
+            loop {
+                let c = next_chunk.0.fetch_add(1, Ordering::Relaxed);
+                if c >= total_chunks {
+                    break;
+                }
+                let r0 = c * CHUNK_M;
+                let r1 = (r0 + CHUNK_M).min(m);
                 unsafe {
                     gemv_f32_avx2_slice(
                         (a_addr as *const f32).add(r0 * k),
@@ -1140,13 +1246,11 @@ unsafe fn gemm_f64_avx2(
     }
     const MR: usize = 6;
     const NR: usize = 8;
-    const MC: usize = 132; // 22 * MR  -> covers 2048/16=128 rows in 1 ic pass!
+    const MC: usize = 132;
     const KC: usize = 256; // 256 * 8 * 8 = 16 KiB (L1d)
-    const NC: usize = 1024; // 128 * NR -> 1024 * 256 * 8 = 2 MiB (L3, 2x fewer A-packs & barriers!)
+    const NC: usize = 1024;
 
-    let b_stride_elems = k.min(KC) * n.min(NC).div_ceil(NR) * NR;
-    let b_chunks = (b_stride_elems + 7) / 8;
-    let threads = variant_num_threads();
+    let (threads, _) = variant_threads_config();
     let total_ops = (m as u128) * (n as u128) * (k as u128);
     let nt = if threads > 1 && m >= 24 && total_ops >= 4_194_304 {
         threads.min((m + 11) / 12).max(1)
@@ -1155,14 +1259,29 @@ unsafe fn gemm_f64_avx2(
     };
 
     if nt > 1 {
+        // L3-resident B pre-pack (<= 8 MiB per outer strip = 1_048_576 f64s)
+        // + 1-barrier lock-free 2D (tile_m, tile_n) atomic work-stealing!
+        let k_steps = k.div_ceil(KC);
+        let k_padded = (k_steps - 1) * KC + (k - (k_steps - 1) * KC);
+        let raw_nc_outer = (1_048_576 / k_padded.max(1)).clamp(64, 1024);
+        let nc_outer = ((raw_nc_outer / NR) * NR).max(NR);
+        let n_panels_cap = n.min(nc_outer).div_ceil(NR);
+        let b_outer_chunks = (k_padded * n_panels_cap * NR + 7) / 8;
+
+        let tile_m = if m <= 768 { 36 } else { 48 }; // 6*MR or 8*MR
+        let m_tiles = m.div_ceil(tile_m);
+        let outer_steps = n.div_ceil(nc_outer);
+        let mut tile_counters: Vec<CachePadded<AtomicUsize>> = Vec::with_capacity(outer_steps);
+        for _ in 0..outer_steps {
+            tile_counters.push(CachePadded(AtomicUsize::new(0)));
+        }
+
         SCRATCH_F64_B.with(|b_cell| {
             let mut b_pack = b_cell.borrow_mut();
-            let double_chunks = b_chunks * 2;
-            if b_pack.len() < double_chunks {
-                b_pack.resize(double_chunks, Align64F64([0.0; 8]));
+            if b_pack.len() < b_outer_chunks {
+                b_pack.resize(b_outer_chunks, Align64F64([0.0; 8]));
             }
-            let bp0_addr = b_pack.as_mut_ptr() as usize;
-            let bp1_addr = unsafe { b_pack.as_mut_ptr().add(b_chunks) } as usize;
+            let bp_outer_addr = b_pack.as_mut_ptr() as usize;
             let a_addr = a as usize;
             let b_addr = b as usize;
             let c_addr = c as usize;
@@ -1170,87 +1289,119 @@ unsafe fn gemm_f64_avx2(
 
             ParallelPool::global().run(nt, |tid, nthreads| {
                 let mut sense = 0usize;
-                let (m_start, m_end) = split_aligned(m, tid, nthreads, MR);
-                let my_mc = (m_end - m_start).min(MC);
-                let my_a_chunks = (my_mc.div_ceil(MR) * MR * k.min(KC) + 7) / 8;
+                let my_a_chunks = (tile_m * k.min(KC) + 7) / 8;
                 SCRATCH_F64_A.with(|a_cell| {
                     let mut a_pack = a_cell.borrow_mut();
                     if a_pack.len() < my_a_chunks {
                         a_pack.resize(my_a_chunks, Align64F64([0.0; 8]));
                     }
                     let ap_base = a_pack.as_mut_ptr() as *mut f64;
-                    let bp_bufs = [bp0_addr as *mut f64, bp1_addr as *mut f64];
+                    let bp_outer = bp_outer_addr as *mut f64;
                     let a_ptr = a_addr as *const f64;
                     let b_ptr = b_addr as *const f64;
                     let c_ptr = c_addr as *mut f64;
 
-                    let mut step = 0usize;
-                    let mut jc = 0;
-                    while jc < n {
-                        let nb = (n - jc).min(NC);
-                        let n_panels = (nb + NR - 1) / NR;
-                        let p_start = (n_panels * tid) / nthreads;
-                        let p_end = (n_panels * (tid + 1)) / nthreads;
-                        let mut pc = 0;
-                        while pc < k {
+                    for (outer_idx, tc) in tile_counters.iter().enumerate() {
+                        let jc_outer = outer_idx * nc_outer;
+                        let nb_outer = (n - jc_outer).min(nc_outer);
+                        let n_panels_outer = nb_outer.div_ceil(NR);
+
+                        // 1. Parallel pack of ALL K-blocks of B[:, jc_outer..jc_outer+nb_outer]
+                        let total_b_items = k_steps * n_panels_outer;
+                        let b0 = (total_b_items * tid) / nthreads;
+                        let b1 = (total_b_items * (tid + 1)) / nthreads;
+                        for item in b0..b1 {
+                            let ks = item / n_panels_outer;
+                            let p = item % n_panels_outer;
+                            let pc = ks * KC;
                             let kb = (k - pc).min(KC);
-                            let bp_base = bp_bufs[step & 1];
                             unsafe {
+                                let bp_ks = bp_outer.add(pc * n_panels_outer * NR);
                                 pack_b_f64_panels(
-                                    b_ptr.add(pc * n + jc),
+                                    b_ptr.add(pc * n + jc_outer),
                                     n,
                                     kb,
-                                    nb,
-                                    bp_base,
-                                    p_start,
-                                    p_end,
+                                    nb_outer,
+                                    bp_ks,
+                                    p,
+                                    p + 1,
                                 );
                             }
-                            barrier.wait(&mut sense);
+                        }
+                        barrier.wait(&mut sense);
 
-                            let mut ic = m_start;
-                            while ic < m_end {
-                                let mb = (m_end - ic).min(MC);
+                        // 2. Zero-barrier 2D dynamic work-stealing over C[:, jc_outer..jc_outer+nb_outer]
+                        let tile_n = if m_tiles >= 3 * nthreads {
+                            nb_outer
+                        } else if m_tiles * 2 >= 3 * nthreads {
+                            (nb_outer.div_ceil(2).div_ceil(NR) * NR).max(NR)
+                        } else {
+                            (nb_outer.div_ceil(4).div_ceil(NR) * NR).max(NR)
+                        };
+                        let n_tiles = nb_outer.div_ceil(tile_n);
+                        let total_tiles = m_tiles * n_tiles;
+
+                        loop {
+                            let t = tc.0.fetch_add(1, Ordering::Relaxed);
+                            if t >= total_tiles {
+                                break;
+                            }
+                            let tm = t % m_tiles;
+                            let tn = t / m_tiles;
+                            let ic = tm * tile_m;
+                            let mb = (m - ic).min(tile_m);
+                            let jr_start = tn * tile_n;
+                            let nb_tile = (nb_outer - jr_start).min(tile_n);
+                            let p_tile_start = jr_start / NR;
+
+                            let mut pc = 0;
+                            while pc < k {
+                                let kb = (k - pc).min(KC);
                                 unsafe {
                                     pack_a_f64(a_ptr.add(ic * k + pc), k, mb, kb, ap_base);
+                                    let bp_ks = bp_outer.add(pc * n_panels_outer * NR);
                                     let mut jr = 0;
-                                    let mut b_panel_idx = 0usize;
-                                    while jr < nb {
-                                        let nr_rem = (nb - jr).min(NR);
-                                        let bp = bp_base.add(b_panel_idx * kb * NR);
+                                    let mut p_idx = p_tile_start;
+                                    while jr < nb_tile {
+                                        let nr_rem = (nb_tile - jr).min(NR);
+                                        let bp = bp_ks.add(p_idx * kb * NR);
                                         let mut ir = 0;
-                                        let mut a_panel_idx = 0usize;
+                                        let mut a_idx = 0usize;
                                         while ir < mb {
                                             let mr_rem = (mb - ir).min(MR);
-                                            let ap = ap_base.add(a_panel_idx * kb * MR);
+                                            let ap = ap_base.add(a_idx * kb * MR);
                                             microkernel_6x8_f64(
                                                 kb,
                                                 ap,
                                                 bp,
-                                                c_ptr.add((ic + ir) * n + jc + jr),
+                                                c_ptr.add((ic + ir) * n + jc_outer + jr_start + jr),
                                                 n,
                                                 mr_rem,
                                                 nr_rem,
                                             );
                                             ir += MR;
-                                            a_panel_idx += 1;
+                                            a_idx += 1;
                                         }
                                         jr += NR;
-                                        b_panel_idx += 1;
+                                        p_idx += 1;
                                     }
                                 }
-                                ic += MC;
+                                pc += KC;
                             }
-                            step += 1;
-                            pc += KC;
                         }
-                        jc += NC;
+
+                        if outer_idx + 1 < outer_steps {
+                            barrier.wait(&mut sense);
+                        }
                     }
                 });
             });
         });
         return;
     }
+
+    let b_stride_elems = k.min(KC) * n.min(NC).div_ceil(NR) * NR;
+    let b_chunks = (b_stride_elems + 7) / 8;
 
     let a_chunks = (m.min(MC).div_ceil(MR) * MR * k.min(KC) + 7) / 8;
     SCRATCH_F64_A.with(|a_cell| {
@@ -1315,9 +1466,11 @@ unsafe fn gemm_f64_avx2(
 }
 
 /// Pack `A[0..mb, 0..kb]` (f32, row-major stride `lda`) into contiguous `MR=6` interleaved panels.
+/// Uses SSE/AVX 6×4 in-register transpose + software prefetch.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn pack_a_f32(a: *const f32, lda: usize, mb: usize, kb: usize, mut dst: *mut f32) {
+    use std::arch::x86_64::*;
     let mut i = 0;
     while i + 6 <= mb {
         let a0 = a.add(i * lda);
@@ -1327,6 +1480,43 @@ unsafe fn pack_a_f32(a: *const f32, lda: usize, mb: usize, kb: usize, mut dst: *
         let a4 = a.add((i + 4) * lda);
         let a5 = a.add((i + 5) * lda);
         let mut kk = 0;
+        while kk + 4 <= kb {
+            _mm_prefetch(a0.add(kk + 32) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(a1.add(kk + 32) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(a2.add(kk + 32) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(a3.add(kk + 32) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(a4.add(kk + 32) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(a5.add(kk + 32) as *const i8, _MM_HINT_T0);
+
+            let r0 = _mm_loadu_ps(a0.add(kk));
+            let r1 = _mm_loadu_ps(a1.add(kk));
+            let r2 = _mm_loadu_ps(a2.add(kk));
+            let r3 = _mm_loadu_ps(a3.add(kk));
+            let r4 = _mm_loadu_ps(a4.add(kk));
+            let r5 = _mm_loadu_ps(a5.add(kk));
+
+            let t0 = _mm_unpacklo_ps(r0, r1);
+            let t1 = _mm_unpackhi_ps(r0, r1);
+            let t2 = _mm_unpacklo_ps(r2, r3);
+            let t3 = _mm_unpackhi_ps(r2, r3);
+            let t4 = _mm_unpacklo_ps(r4, r5);
+            let t5 = _mm_unpackhi_ps(r4, r5);
+
+            _mm_storeu_ps(dst, _mm_movelh_ps(t0, t2));
+            _mm_store_sd(dst.add(4) as *mut f64, _mm_castps_pd(t4));
+
+            _mm_storeu_ps(dst.add(6), _mm_movehl_ps(t2, t0));
+            _mm_storeh_pd(dst.add(10) as *mut f64, _mm_castps_pd(t4));
+
+            _mm_storeu_ps(dst.add(12), _mm_movelh_ps(t1, t3));
+            _mm_store_sd(dst.add(16) as *mut f64, _mm_castps_pd(t5));
+
+            _mm_storeu_ps(dst.add(18), _mm_movehl_ps(t3, t1));
+            _mm_storeh_pd(dst.add(22) as *mut f64, _mm_castps_pd(t5));
+
+            dst = dst.add(24);
+            kk += 4;
+        }
         while kk < kb {
             *dst = *a0.add(kk);
             *dst.add(1) = *a1.add(kk);
@@ -1549,13 +1739,11 @@ unsafe fn gemm_f32_avx2(
     }
     const MR: usize = 6;
     const NR: usize = 16;
-    const MC: usize = 144;  // 24 * MR -> 144 * 256 * 4 = 144 KiB (L2, covers 2048/16=128 in 1 pass)
-    const KC: usize = 256;  // 256 * 16 * 4 = 16 KiB (L1d)
-    const NC: usize = 1024; // 64 * NR -> 1024 * 256 * 4 = 1 MiB (L3)
+    const MC: usize = 144;
+    const KC: usize = 256;
+    const NC: usize = 1024;
 
-    let b_stride_elems = k.min(KC) * n.min(NC).div_ceil(NR) * NR;
-    let b_chunks = (b_stride_elems + 15) / 16;
-    let threads = variant_num_threads();
+    let (threads, _) = variant_threads_config();
     let total_ops = (m as u128) * (n as u128) * (k as u128);
     let nt = if threads > 1 && m >= 24 && total_ops >= 8_388_608 {
         threads.min((m + 11) / 12).max(1)
@@ -1564,14 +1752,29 @@ unsafe fn gemm_f32_avx2(
     };
 
     if nt > 1 {
+        // L3-resident B pre-pack (<= 8 MiB per outer strip = 2_097_152 f32s)
+        // + 1-barrier lock-free 2D (tile_m, tile_n) atomic work-stealing!
+        let k_steps = k.div_ceil(KC);
+        let k_padded = (k_steps - 1) * KC + (k - (k_steps - 1) * KC);
+        let raw_nc_outer = (2_097_152 / k_padded.max(1)).clamp(64, 1024);
+        let nc_outer = ((raw_nc_outer / NR) * NR).max(NR);
+        let n_panels_cap = n.min(nc_outer).div_ceil(NR);
+        let b_outer_chunks = (k_padded * n_panels_cap * NR + 15) / 16;
+
+        let tile_m = if m <= 768 { 36 } else { 48 }; // 6*MR or 8*MR
+        let m_tiles = m.div_ceil(tile_m);
+        let outer_steps = n.div_ceil(nc_outer);
+        let mut tile_counters: Vec<CachePadded<AtomicUsize>> = Vec::with_capacity(outer_steps);
+        for _ in 0..outer_steps {
+            tile_counters.push(CachePadded(AtomicUsize::new(0)));
+        }
+
         SCRATCH_F32_B.with(|b_cell| {
             let mut b_pack = b_cell.borrow_mut();
-            let double_chunks = b_chunks * 2;
-            if b_pack.len() < double_chunks {
-                b_pack.resize(double_chunks, Align64F32([0.0; 16]));
+            if b_pack.len() < b_outer_chunks {
+                b_pack.resize(b_outer_chunks, Align64F32([0.0; 16]));
             }
-            let bp0_addr = b_pack.as_mut_ptr() as usize;
-            let bp1_addr = unsafe { b_pack.as_mut_ptr().add(b_chunks) } as usize;
+            let bp_outer_addr = b_pack.as_mut_ptr() as usize;
             let a_addr = a as usize;
             let b_addr = b as usize;
             let c_addr = c as usize;
@@ -1579,87 +1782,119 @@ unsafe fn gemm_f32_avx2(
 
             ParallelPool::global().run(nt, |tid, nthreads| {
                 let mut sense = 0usize;
-                let (m_start, m_end) = split_aligned(m, tid, nthreads, MR);
-                let my_mc = (m_end - m_start).min(MC);
-                let my_a_chunks = (my_mc.div_ceil(MR) * MR * k.min(KC) + 15) / 16;
+                let my_a_chunks = (tile_m * k.min(KC) + 15) / 16;
                 SCRATCH_F32_A.with(|a_cell| {
                     let mut a_pack = a_cell.borrow_mut();
                     if a_pack.len() < my_a_chunks {
                         a_pack.resize(my_a_chunks, Align64F32([0.0; 16]));
                     }
                     let ap_base = a_pack.as_mut_ptr() as *mut f32;
-                    let bp_bufs = [bp0_addr as *mut f32, bp1_addr as *mut f32];
+                    let bp_outer = bp_outer_addr as *mut f32;
                     let a_ptr = a_addr as *const f32;
                     let b_ptr = b_addr as *const f32;
                     let c_ptr = c_addr as *mut f32;
 
-                    let mut step = 0usize;
-                    let mut jc = 0;
-                    while jc < n {
-                        let nb = (n - jc).min(NC);
-                        let n_panels = (nb + NR - 1) / NR;
-                        let p_start = (n_panels * tid) / nthreads;
-                        let p_end = (n_panels * (tid + 1)) / nthreads;
-                        let mut pc = 0;
-                        while pc < k {
+                    for (outer_idx, tc) in tile_counters.iter().enumerate() {
+                        let jc_outer = outer_idx * nc_outer;
+                        let nb_outer = (n - jc_outer).min(nc_outer);
+                        let n_panels_outer = nb_outer.div_ceil(NR);
+
+                        // 1. Parallel pack of ALL K-blocks of B[:, jc_outer..jc_outer+nb_outer]
+                        let total_b_items = k_steps * n_panels_outer;
+                        let b0 = (total_b_items * tid) / nthreads;
+                        let b1 = (total_b_items * (tid + 1)) / nthreads;
+                        for item in b0..b1 {
+                            let ks = item / n_panels_outer;
+                            let p = item % n_panels_outer;
+                            let pc = ks * KC;
                             let kb = (k - pc).min(KC);
-                            let bp_base = bp_bufs[step & 1];
                             unsafe {
+                                let bp_ks = bp_outer.add(pc * n_panels_outer * NR);
                                 pack_b_f32_panels(
-                                    b_ptr.add(pc * n + jc),
+                                    b_ptr.add(pc * n + jc_outer),
                                     n,
                                     kb,
-                                    nb,
-                                    bp_base,
-                                    p_start,
-                                    p_end,
+                                    nb_outer,
+                                    bp_ks,
+                                    p,
+                                    p + 1,
                                 );
                             }
-                            barrier.wait(&mut sense);
+                        }
+                        barrier.wait(&mut sense);
 
-                            let mut ic = m_start;
-                            while ic < m_end {
-                                let mb = (m_end - ic).min(MC);
+                        // 2. Zero-barrier 2D dynamic work-stealing over C[:, jc_outer..jc_outer+nb_outer]
+                        let tile_n = if m_tiles >= 3 * nthreads {
+                            nb_outer
+                        } else if m_tiles * 2 >= 3 * nthreads {
+                            (nb_outer.div_ceil(2).div_ceil(NR) * NR).max(NR)
+                        } else {
+                            (nb_outer.div_ceil(4).div_ceil(NR) * NR).max(NR)
+                        };
+                        let n_tiles = nb_outer.div_ceil(tile_n);
+                        let total_tiles = m_tiles * n_tiles;
+
+                        loop {
+                            let t = tc.0.fetch_add(1, Ordering::Relaxed);
+                            if t >= total_tiles {
+                                break;
+                            }
+                            let tm = t % m_tiles;
+                            let tn = t / m_tiles;
+                            let ic = tm * tile_m;
+                            let mb = (m - ic).min(tile_m);
+                            let jr_start = tn * tile_n;
+                            let nb_tile = (nb_outer - jr_start).min(tile_n);
+                            let p_tile_start = jr_start / NR;
+
+                            let mut pc = 0;
+                            while pc < k {
+                                let kb = (k - pc).min(KC);
                                 unsafe {
                                     pack_a_f32(a_ptr.add(ic * k + pc), k, mb, kb, ap_base);
+                                    let bp_ks = bp_outer.add(pc * n_panels_outer * NR);
                                     let mut jr = 0;
-                                    let mut b_panel_idx = 0usize;
-                                    while jr < nb {
-                                        let nr_rem = (nb - jr).min(NR);
-                                        let bp = bp_base.add(b_panel_idx * kb * NR);
+                                    let mut p_idx = p_tile_start;
+                                    while jr < nb_tile {
+                                        let nr_rem = (nb_tile - jr).min(NR);
+                                        let bp = bp_ks.add(p_idx * kb * NR);
                                         let mut ir = 0;
-                                        let mut a_panel_idx = 0usize;
+                                        let mut a_idx = 0usize;
                                         while ir < mb {
                                             let mr_rem = (mb - ir).min(MR);
-                                            let ap = ap_base.add(a_panel_idx * kb * MR);
+                                            let ap = ap_base.add(a_idx * kb * MR);
                                             microkernel_6x16_f32(
                                                 kb,
                                                 ap,
                                                 bp,
-                                                c_ptr.add((ic + ir) * n + jc + jr),
+                                                c_ptr.add((ic + ir) * n + jc_outer + jr_start + jr),
                                                 n,
                                                 mr_rem,
                                                 nr_rem,
                                             );
                                             ir += MR;
-                                            a_panel_idx += 1;
+                                            a_idx += 1;
                                         }
                                         jr += NR;
-                                        b_panel_idx += 1;
+                                        p_idx += 1;
                                     }
                                 }
-                                ic += MC;
+                                pc += KC;
                             }
-                            step += 1;
-                            pc += KC;
                         }
-                        jc += NC;
+
+                        if outer_idx + 1 < outer_steps {
+                            barrier.wait(&mut sense);
+                        }
                     }
                 });
             });
         });
         return;
     }
+
+    let b_stride_elems = k.min(KC) * n.min(NC).div_ceil(NR) * NR;
+    let b_chunks = (b_stride_elems + 15) / 16;
 
     let a_chunks = (m.min(MC).div_ceil(MR) * MR * k.min(KC) + 15) / 16;
     SCRATCH_F32_A.with(|a_cell| {

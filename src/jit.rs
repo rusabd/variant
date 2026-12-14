@@ -2732,6 +2732,8 @@ impl JitEngine {
 
             let mk_loop = e.pos;
             e.sub_r64_imm8(RBP, 1); // d - 1 (>= 1)
+            e.cmp_r64_imm8(RBP, 1);
+            let j_both_d1 = e.je_rel32_placeholder();
             e.push(RDX);
             e.push(RBP);
             e.call_rel32_to(entry_pos); // rbp = make_tree(d - 1) -> left
@@ -2739,25 +2741,38 @@ impl JitEngine {
             e.pop(RBP); // d - 1
             e.pop(RDX); // cur
             e.mov_mem_r64(RDX, 0, RAX); // cur->left = left
-            e.cmp_r64_imm8(RBP, 1);
-            let j_right_d1 = e.je_rel32_placeholder();
             e.mov_r64_r64(RCX, r_alloc);
             e.add_r64_imm8(r_alloc, s as i8);
             e.mov_mem_r64(RDX, right_off, RCX); // cur->right = right
             e.mov_r64_r64(RDX, RCX);
             e.jmp_rel32_to(mk_loop);
 
-            // right child has depth == 1: allocate 3 contiguous nodes inline and return root
-            let right_d1_pos = e.pos;
-            e.patch_rel32(j_right_d1, right_d1_pos);
-            e.mov_mem_r64(RDX, right_off, r_alloc);
+            // Both children have depth == 1 (d == 2): allocate 6 contiguous nodes inline and return root!
+            // Eliminates 100% of depth==1 recursive call/push/pop/ret overhead!
+            let both_d1_pos = e.pos;
+            e.patch_rel32(j_both_d1, both_d1_pos);
+            // Left 3-node subtree at r_alloc + {0, s, 2*s}
+            e.mov_mem_r64(RDX, 0, r_alloc);
             e.lea_r64_mem(RAX, r_alloc, s);
             e.lea_r64_mem(RCX, r_alloc, 2 * s);
             e.mov_mem_r64(r_alloc, 0, RAX);
             e.mov_mem_r64(r_alloc, right_off, RCX);
             e.mov_mem_imm32(RAX, 0, leaf_val);
             e.mov_mem_imm32(RCX, 0, leaf_val);
-            e.add_r64_imm8(r_alloc, (3 * s) as i8);
+            // Right 3-node subtree at r_alloc + {3*s, 4*s, 5*s}
+            e.lea_r64_mem(RSI, r_alloc, 3 * s);
+            e.mov_mem_r64(RDX, right_off, RSI);
+            e.lea_r64_mem(RAX, r_alloc, 4 * s);
+            e.lea_r64_mem(RCX, r_alloc, 5 * s);
+            e.mov_mem_r64(RSI, 0, RAX);
+            e.mov_mem_r64(RSI, right_off, RCX);
+            e.mov_mem_imm32(RAX, 0, leaf_val);
+            e.mov_mem_imm32(RCX, 0, leaf_val);
+            if 6 * s <= 127 {
+                e.add_r64_imm8(r_alloc, (6 * s) as i8);
+            } else {
+                e.add_r64_imm32(r_alloc, 6 * s);
+            }
             e.pop(RBP);
             e.ret();
 
@@ -2873,9 +2888,8 @@ impl JitEngine {
 
             // Entry: RBP = node; returns RBP = fold(node)
             e.mov_r64_mem(RDX, RBP, 0); // left = node->left
-            e.xor_r32_r32(RAX, RAX);
-            e.sub_r64_r64(RAX, RDX); // left > 0?
-            let j_internal = e.js_rel32_placeholder();
+            e.test_r64_r64(RDX, RDX);
+            let j_internal = e.jg_rel32_placeholder();
             e.mov_r32_imm32(RBP, base_val as u32);
             e.ret();
 
@@ -2886,22 +2900,39 @@ impl JitEngine {
 
             let tce_loop = e.pos;
             e.mov_r64_mem(RSI, RDX, 0); // left->left
-            e.xor_r32_r32(RAX, RAX);
-            e.sub_r64_r64(RAX, RSI); // left->left > 0?
-            let j_left_deep = e.js_rel32_placeholder();
+            e.test_r64_r64(RSI, RSI);
+            let j_left_deep = e.jg_rel32_placeholder();
             // Left child is a leaf: acc += base + k, step to node->right!
             e.add_r64_imm32(RCX, base_val + k_val);
             e.mov_r64_mem(RBP, RBP, right_off);
             e.mov_r64_mem(RDX, RBP, 0);
-            e.xor_r32_r32(RAX, RAX);
-            e.sub_r64_r64(RAX, RDX);
-            e.js_rel32_to(tce_loop);
+            e.test_r64_r64(RDX, RDX);
+            e.jg_rel32_to(tce_loop);
             e.lea_r64_mem(RBP, RCX, base_val);
             e.ret();
 
-            // Left child is internal: recurse directly into `internal_pos` (skipping redundant load/check!)
+            // Left child is internal: check 2-level 3-node left subtree inline before recursing!
+            // Sound for all arbitrary unbalanced trees (verifies BOTH left->left and left->right are leaves).
             let left_deep_pos = e.pos;
             e.patch_rel32(j_left_deep, left_deep_pos);
+            e.mov_r64_mem(RAX, RSI, 0); // left->left->left
+            e.test_r64_r64(RAX, RAX);
+            let j_call1 = e.jg_rel32_placeholder();
+            e.mov_r64_mem(RDI, RDX, right_off); // left->right
+            e.mov_r64_mem(RAX, RDI, 0); // left->right->left
+            e.test_r64_r64(RAX, RAX);
+            let j_call2 = e.jg_rel32_placeholder();
+            e.add_r64_imm32(RCX, 2 * base_val + 2 * k_val);
+            e.mov_r64_mem(RBP, RBP, right_off);
+            e.mov_r64_mem(RDX, RBP, 0);
+            e.test_r64_r64(RDX, RDX);
+            e.jg_rel32_to(tce_loop);
+            e.lea_r64_mem(RBP, RCX, base_val);
+            e.ret();
+
+            let do_call_pos = e.pos;
+            e.patch_rel32(j_call1, do_call_pos);
+            e.patch_rel32(j_call2, do_call_pos);
             e.push(RCX); // save acc
             e.push(RBP); // save node
             e.mov_r64_r64(RBP, RDX); // arg = left
@@ -2913,9 +2944,8 @@ impl JitEngine {
             e.add_r64_imm32(RCX, k_val);
             e.mov_r64_mem(RBP, RDI, right_off); // node = node->right
             e.mov_r64_mem(RDX, RBP, 0);
-            e.xor_r32_r32(RAX, RAX);
-            e.sub_r64_r64(RAX, RDX);
-            e.js_rel32_to(tce_loop);
+            e.test_r64_r64(RDX, RDX);
+            e.jg_rel32_to(tce_loop);
             e.lea_r64_mem(RBP, RCX, base_val);
             e.ret();
             true
@@ -4199,10 +4229,11 @@ impl JitEngine {
                                 }
                                 st.cold.extend(else_st.cold);
                             } else if vm.ctx.ivt[skip_b0 as usize] == PRIM_DROP {
-                                // Skip flush of RBP + skip `drop`
+                                // Skip flush of RBP + skip `drop` (stay intra-block via fwd_patches!)
                                 self.mark_opcode_byte(skip_ip);
                                 e.sub_r64_imm8(R13, 8);
-                                self.emit_patchable_jmp(&mut e, &mut st, skip_ip + 1);
+                                let j_fwd = e.jmp_rel32_placeholder();
+                                st.fwd_patches.entry(skip_ip + 1).or_default().push(j_fwd);
                             } else if vm.ctx.ivt[skip_b0 as usize] == PRIM_RET {
                                 self.mark_opcode_byte(skip_ip);
                                 if !st.fast_tos_in_rbp {
@@ -4211,7 +4242,8 @@ impl JitEngine {
                                 self.emit_ret_inline(&mut e, &mut st);
                             } else {
                                 st.flush_tos(&mut e);
-                                self.emit_patchable_jmp(&mut e, &mut st, skip_ip);
+                                let j_fwd = e.jmp_rel32_placeholder();
+                                st.fwd_patches.entry(skip_ip).or_default().push(j_fwd);
                             }
                             let enter_pos = e.pos;
                             e.patch_rel32(j_enter, enter_pos);
@@ -6287,6 +6319,61 @@ impl JitEngine {
                                             }
                                         }
                                     }
+                                }
+                                // 4e. `hp # <off> + @` (1-insn `movzx ebp, BYTE PTR [r15+off]`, plus `dup # 0 gt while` fusion!)
+                                if e4 == PRIM_LOAD8 {
+                                    // Check `hp # <off> + @ d # 0 gt (if|while)` (e.g. fannkuch `A_PERM ld8 dup # 0 gt while`)!
+                                    if vm.ctx.ivt[unsafe { *((cur_ip + 5) as *const u8) } as usize]
+                                        == PRIM_DUP
+                                        && vm.ctx.ivt
+                                            [unsafe { *((cur_ip + 6) as *const u8) } as usize]
+                                            == PRIM_LIT8
+                                        && unsafe { *((cur_ip + 7) as *const u8) } == 0
+                                        && !self.live_operands.contains(&(cur_ip + 7))
+                                        && self.match_gt_at(vm, cur_ip + 8)
+                                    {
+                                        if let Some((len, rel_addr, fallthrough_ip)) =
+                                            self.match_forth_if_at(vm, cur_ip + 13)
+                                        {
+                                            let skip_ip = fallthrough_ip + len as u64;
+                                            let skip_b0 = unsafe { *(skip_ip as *const u8) };
+                                            if vm.ctx.ivt[skip_b0 as usize] == PRIM_DROP {
+                                                self.mark_all_bytes(
+                                                    cur_ip,
+                                                    (fallthrough_ip - 1) - cur_ip,
+                                                );
+                                                self.mark_opcode_byte(skip_ip);
+                                                self.operand_addrs.insert(off_addr);
+                                                self.operand_addrs.insert(cur_ip + 7);
+                                                self.operand_addrs.insert(rel_addr);
+                                                self.live_operands.insert(rel_addr);
+                                                self.mark_all_bytes(e3, 6);
+                                                st.flush_tos(&mut e);
+                                                e.movzx_r64_mem8(RBP, R15, off_val);
+                                                e.test_r32_r32(RBP, RBP);
+                                                let j_skip = e.jz_rel32_placeholder();
+                                                st.fwd_patches
+                                                    .entry(skip_ip + 1)
+                                                    .or_default()
+                                                    .push(j_skip);
+                                                e.add_r64_imm8(R13, 8);
+                                                st.tos_in_rbp = true;
+                                                st.known_depth += 1;
+                                                cur_ip = fallthrough_ip;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    self.mark_all_bytes(cur_ip, 5);
+                                    self.operand_addrs.insert(off_addr);
+                                    self.mark_all_bytes(e3, 6);
+                                    st.flush_tos(&mut e);
+                                    e.movzx_r64_mem8(RBP, R15, off_val);
+                                    e.add_r64_imm8(R13, 8);
+                                    st.tos_in_rbp = true;
+                                    st.known_depth += 1;
+                                    cur_ip += 5;
+                                    continue;
                                 }
                                 // `hp # <off> +` (e.g. A_PERM / A_PERM1 / A_COUNT) -> 1-insn `lea rbp, [r15+off]`!
                                 self.mark_opcode_byte(cur_ip + 1);
@@ -9180,6 +9267,10 @@ impl Emitter {
 
     fn jle_rel32_placeholder(&mut self) -> usize {
         self.jcc_rel32_placeholder(0x8E)
+    }
+
+    fn jg_rel32_placeholder(&mut self) -> usize {
+        self.jcc_rel32_placeholder(0x8F)
     }
 
     fn patch_rel32(&mut self, patch_pos: usize, target_pos: usize) {
