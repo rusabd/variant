@@ -31,9 +31,10 @@ BENCHMARKS = [
         "runs": RUNS,
         "skip_o0": False,
         "var_targets": [
-            ("Variant JIT (V dgemm N=1)", "matvec_gemv.var", True),
-            ("Variant JIT (inline AVX2 V)", "matvec.var", True),
-            ("Variant Interp (AVX2 V)", "matvec.var", False),
+            ("Variant JIT (V dgemv 1-thread)", "matvec_gemv.var", True, "1"),
+            ("Variant JIT (V dgemv multi-thr)", "matvec_gemv.var", True, None),
+            ("Variant JIT (inline AVX2 V)", "matvec.var", True, "1"),
+            ("Variant Interp (AVX2 V)", "matvec.var", False, "1"),
         ],
     },
     {
@@ -43,9 +44,10 @@ BENCHMARKS = [
         "runs": RUNS,
         "skip_o0": False,
         "var_targets": [
-            ("Variant JIT (`V #6` 6x8 tile)", "dgemm.var", True),
-            ("Variant JIT (i-k loop `vaxpy`)", "dgemm_axpy.var", True),
-            ("Variant Interp (`V #6` tile)", "dgemm.var", False),
+            ("Variant JIT (`V #6` 1-thread)", "dgemm.var", True, "1"),
+            ("Variant JIT (`V #6` multi-thr)", "dgemm.var", True, None),
+            ("Variant JIT (i-k loop `vaxpy`)", "dgemm_axpy.var", True, "1"),
+            ("Variant Interp (`V #6` 1-thr)", "dgemm.var", False, "1"),
         ],
     },
     {
@@ -55,8 +57,9 @@ BENCHMARKS = [
         "runs": RUNS,
         "skip_o0": False,
         "var_targets": [
-            ("Variant JIT (`V #9` 6x16 tile)", "sgemm.var", True),
-            ("Variant Interp (`V #9` tile)", "sgemm.var", False),
+            ("Variant JIT (`V #9` 1-thread)", "sgemm.var", True, "1"),
+            ("Variant JIT (`V #9` multi-thr)", "sgemm.var", True, None),
+            ("Variant Interp (`V #9` 1-thr)", "sgemm.var", False, "1"),
         ],
     },
     {
@@ -66,7 +69,8 @@ BENCHMARKS = [
         "runs": 3,
         "skip_o0": True,
         "var_targets": [
-            ("Variant JIT (`V #6` 6x8 tile)", "dgemm1024.var", True),
+            ("Variant JIT (`V #6` 1-thread)", "dgemm1024.var", True, "1"),
+            ("Variant JIT (`V #6` multi-thr)", "dgemm1024.var", True, None),
         ],
     },
     {
@@ -76,7 +80,8 @@ BENCHMARKS = [
         "runs": 3,
         "skip_o0": True,
         "var_targets": [
-            ("Variant JIT (`V #9` 6x16 tile)", "sgemm1024.var", True),
+            ("Variant JIT (`V #9` 1-thread)", "sgemm1024.var", True, "1"),
+            ("Variant JIT (`V #9` multi-thr)", "sgemm1024.var", True, None),
         ],
     },
 ]
@@ -169,7 +174,7 @@ def main():
                 targets.append(("Go (default)", [str(go_bin), b["id"]], False, None))
 
             vbin_cache = {}
-            for label, var_file, use_jit in b["var_targets"]:
+            for label, var_file, use_jit, var_threads in b["var_targets"]:
                 if var_file not in vbin_cache:
                     vbin = tmp / (Path(var_file).stem + ".vbin")
                     run_cmd([str(VARIANT), "asm", str(DIR / var_file), "-o", str(vbin)], stderr=subprocess.DEVNULL)
@@ -177,7 +182,12 @@ def main():
                 cmd = [str(VARIANT), "run", str(vbin_cache[var_file])]
                 if use_jit:
                     cmd.append("--jit")
-                targets.append((label, cmd, True, None))
+                env_v = dict(os.environ)
+                if var_threads is not None:
+                    env_v["VARIANT_THREADS"] = var_threads
+                else:
+                    env_v.pop("VARIANT_THREADS", None)
+                targets.append((label, cmd, True, env_v))
 
             runs = b.get("runs", RUNS)
             print(f"\n=== {b['title']} (median of {runs} runs) ===")

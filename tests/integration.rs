@@ -894,3 +894,87 @@ fn test_vec_gemv_n1_f64_f32_parity() {
         assert!((y32[i] as f64 - ref64[i]).abs() < 1e-5, "f32 gemv row {i}: {} vs {}", y32[i], ref64[i]);
     }
 }
+
+#[test]
+fn test_vec_gemm_and_gemv_multithreaded_parity() {
+    // Exercise the multi-threaded BLIS GEMM (> 200^3 ops) and GEMV (> 262k ops) paths
+    // with non-power-of-two odd dimensions (M=211, N=209, K=205) and verify exact parity
+    // between VARIANT_THREADS=1 and VARIANT_THREADS=4.
+    let (m, n, k) = (211usize, 209usize, 205usize);
+    let packed: u64 = (m as u64) | ((n as u64) << 20) | ((k as u64) << 40);
+
+    let a64: Vec<f64> = (0..m * k).map(|i| [1.0, -0.5, 0.25, -0.125][i & 3]).collect();
+    let b64: Vec<f64> = (0..k * n).map(|i| [0.5, 0.25, -0.5, 0.125][i & 3]).collect();
+    let mut c64_1t = vec![0.0f64; m * n];
+    let mut c64_mt = vec![0.0f64; m * n];
+
+    let a32: Vec<f32> = a64.iter().map(|&v| v as f32).collect();
+    let b32: Vec<f32> = b64.iter().map(|&v| v as f32).collect();
+    let mut c32_1t = vec![0.0f32; m * n];
+    let mut c32_mt = vec![0.0f32; m * n];
+
+    // Also test multi-threaded GEMV (M=515, N=1, K=523 -> 269,345 ops >= 262,144)
+    let (gm, gk) = (515usize, 523usize);
+    let gpacked: u64 = (gm as u64) | (1u64 << 20) | ((gk as u64) << 40);
+    let ga64: Vec<f64> = (0..gm * gk).map(|i| [1.0, -0.5, 0.25, -0.125][i & 3]).collect();
+    let gx64: Vec<f64> = (0..gk).map(|i| [0.5, 0.25, -0.5, 0.125][i & 3]).collect();
+    let mut gy64_1t = vec![0.0f64; gm];
+    let mut gy64_mt = vec![0.0f64; gm];
+
+    unsafe {
+        std::env::set_var("VARIANT_THREADS", "1");
+        variant::vec_ops::exec_vec_op(
+            a64.as_ptr() as u64,
+            b64.as_ptr() as u64,
+            c64_1t.as_mut_ptr() as u64,
+            packed,
+            variant_core::VEC_F64_GEMM,
+        );
+        variant::vec_ops::exec_vec_op(
+            a32.as_ptr() as u64,
+            b32.as_ptr() as u64,
+            c32_1t.as_mut_ptr() as u64,
+            packed,
+            variant_core::VEC_F32_GEMM,
+        );
+        variant::vec_ops::exec_vec_op(
+            ga64.as_ptr() as u64,
+            gx64.as_ptr() as u64,
+            gy64_1t.as_mut_ptr() as u64,
+            gpacked,
+            variant_core::VEC_F64_GEMM,
+        );
+
+        std::env::set_var("VARIANT_THREADS", "4");
+        variant::vec_ops::exec_vec_op(
+            a64.as_ptr() as u64,
+            b64.as_ptr() as u64,
+            c64_mt.as_mut_ptr() as u64,
+            packed,
+            variant_core::VEC_F64_GEMM,
+        );
+        variant::vec_ops::exec_vec_op(
+            a32.as_ptr() as u64,
+            b32.as_ptr() as u64,
+            c32_mt.as_mut_ptr() as u64,
+            packed,
+            variant_core::VEC_F32_GEMM,
+        );
+        variant::vec_ops::exec_vec_op(
+            ga64.as_ptr() as u64,
+            gx64.as_ptr() as u64,
+            gy64_mt.as_mut_ptr() as u64,
+            gpacked,
+            variant_core::VEC_F64_GEMM,
+        );
+        std::env::remove_var("VARIANT_THREADS");
+    }
+
+    for i in 0..(m * n) {
+        assert_eq!(c64_1t[i].to_bits(), c64_mt[i].to_bits(), "f64 MT mismatch at {i}");
+        assert_eq!(c32_1t[i].to_bits(), c32_mt[i].to_bits(), "f32 MT mismatch at {i}");
+    }
+    for i in 0..gm {
+        assert_eq!(gy64_1t[i].to_bits(), gy64_mt[i].to_bits(), "f64 GEMV MT mismatch at {i}");
+    }
+}

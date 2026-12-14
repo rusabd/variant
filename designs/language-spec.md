@@ -297,12 +297,12 @@ src/
   lib.rs                      // Library exports (`asm`, `jit`, `sys`, `vec_ops`, `vm`)
   main.rs                     // CLI (`run`, `asm`, `repl`, `-e`) + persistent REPL
   vm.rs                       // VmCtx, mmap arenas, IVT initialization, register-cached dispatch loop
-  vec_ops.rs                  // AVX2+FMA vector ops & 4x12 DGEMM / 4x24 SGEMM kernels + scalar fallback
-  jit.rs                      // x86-64 optimizing JIT, inline AVX2+FMA `V`, pure-return ABI/inliner, TCE
+  vec_ops.rs                  // AVX2+FMA vector ops, BLIS 6x8/6x16 A+B-packed GEMM, 4-row GEMV, MT thread pool
+  jit.rs                      // x86-64 optimizing JIT, inline AVX2+FMA `V`, `L {{imm64}}` fusions, pure-return ABI/inliner, TCE
   sys.rs                      // `~` host traps: POSIX read/write, mmap/munmap, raw syscall, dlopen/dlsym/ccall
   asm.rs                      // Two-pass `.var` byte-assembler, `\macro`/`\word`, embedded `meta_vm`
 tests/
-  integration.rs              // 22 end-to-end tests (primitives, registers, `V` AVX2 parity, FFI, Forth, JIT)
+  integration.rs              // 24 end-to-end tests (primitives, registers, `V` AVX2/MT parity, FFI, Forth, JIT)
 examples/
   std.var                     // Reusable extension hooks (`+`, `<`, `H`, `?`, `L`, `S`)
   forth.var                   // Forth-style metaprogramming library (`if`/`else`/`then`, `begin`/`until`, etc.)
@@ -320,7 +320,7 @@ course/
 bench/
   run.py, fib.{var,c,rs,go}   // Fibonacci benchmark harness (Variant vs C, Rust, Go)
   shootout/                   // Shootout suite (`nsieve`, `binary_trees`, `fannkuch`: .var/.c/.rs/.go) + `run.py`
-  linalg/                     // Vector & matrix suite (`matvec`, `dgemm`, `sgemm`: .var/.c/.rs/.go) + `run.py`
+  linalg/                     // Vector & matrix suite (`matvec`, `dgemm`, `sgemm`, `dgemm1024`, `sgemm1024`: .var/OpenBLAS/.c/.rs/.go) + `run.py`
 ```
 
 ### CLI & Interactive REPL
@@ -371,7 +371,9 @@ Activated with `--jit` (or `/jit` in REPL), executing compiled native code from 
   - Immediate ALU/shift folding (`# a # b -`, `# k -`, `# k ^`, `# k &`, `# k >`, `# 0 -` negate, `dup ^` zero, `forth.var` fused branches without dead `rel_addr` stores).
   - Inline heap-offset & `v` fusions when `heap_has_code == 0`: `hp # off + d w i + w j`, `hp # off + r i + @/!`, `dup hp # off + r i + !`, static heap-to-heap `v` (`<= 16` bytes), and byte-granularity left-shift heap `v` (avoiding 8B/1B store-to-load forwarding stalls).
   - Specialized hot-loop compilers: scratch-first guarded 4× chunked countdown compiler (1 branch per 4 iterations, zero `R8..R11` spills on `fib`), 16-byte-aligned 4-way parallel SIB 8× unrolled guard-free register strided byte-fill loop (`nsieve`), and 16-byte-aligned guarded do-while byte-slice reversal loop (`fannkuch`).
-- **Built-in profiler & disassembler (`--profile`, `--dump-jit`)**: 20 kHz sampling profiler + per-block execution counters + JIT exit telemetry, with optional `objdump` disassembly of the hottest compiled blocks.
+  - Inline `std.var` `L {{imm64}}` 64-bit literal specialization (`movabs rbp, imm64`, `L {{imm64}} w i`, and `L {{imm64}} r i [# off +] ]` direct store fusions) and direct JIT-emitted 4×-unrolled AVX2+FMA codegen for `V # 0..5` (zero C calls).
+  - BLIS 5-loop cache-blocked `6×8` (`f64`, `MC=96, KC=256, NC=512`) and `6×16` (`f32`, `MC=96, KC=256, NC=512`) `A`+`B`-packed AVX2+FMA GEMM micro-kernels (`V # 6`, `V # 9`) with 4× K-unroll, `A`/`B`/`C` software prefetching, thread-local 64B-aligned pack scratch buffers, 4-row-unrolled `n == 1` GEMV fast paths, and a zero-dependency lazy-grow persistent worker pool (`VARIANT_THREADS` env override) with sense-reversing `SpinBarrier` (`yield_now()` fallback) parallelizing both `B`-panel packing and `M`-row tiling.
+  - Built-in profiler & disassembler (`--profile`, `--dump-jit`): 20 kHz sampling profiler + per-block execution counters + JIT exit telemetry, with optional `objdump` disassembly of the hottest compiled blocks.
 
 ### Verification & Formal Proofs
 
@@ -379,6 +381,6 @@ Activated with `--jit` (or `/jit` in REPL), executing compiled native code from 
    - Core semantics in `variant-core/src/` are extracted to Lean 4 via `cargo hax into lean` and checked by `lake build` in `variant-core/proofs/lean/`.
    - **44 `sorry`-free Lean 4 theorems** (`ProofObligations.lean`) prove ALU shift saturation/bounds, domain-separated zero-guard data stores (`store_data_no_smc_guard`), unified `VmCtx` store-guard soundness, non-aliasing register index bounds/layout/read-after-write/non-interference/fused add-sub equivalence, `PRIM_VEC` primitive bounds & GEMM dimension packing, `v` overlap copy direction and XOR involution, and semantic equivalence of JIT peephole/unroll rewrites.
 2. **Unit & Integration Tests (`cargo test --workspace`)**:
-   - `variant-core` unit tests (4 tests) and `tests/integration.rs` (22 end-to-end tests) verifying all 28 primitives, non-aliasing registers (`r0..r15`), all 10 `V` vector/matrix AVX2+FMA modes, assembler & metaprogramming directives, self-modifying `if`, inline mutable counters, IVT hooking & chaining, polymorphic `\xor` payloads, viral closures, raw C FFI (`dlopen`/`dlsym`/`ccall`), `forth.var`, and interpreter-vs-JIT parity.
+   - `variant-core` unit tests (4 tests) and `tests/integration.rs` (24 end-to-end tests) verifying all 28 primitives, non-aliasing registers (`r0..r15`), all 10 `V` vector/matrix AVX2+FMA modes (including `n == 1` GEMV and `VARIANT_THREADS=4` vs `1` multi-threaded parity), assembler & metaprogramming directives, self-modifying `if`, inline mutable counters, IVT hooking & chaining, polymorphic `\xor` payloads, viral closures, raw C FFI (`dlopen`/`dlsym`/`ccall`), `forth.var`, and interpreter-vs-JIT parity.
 3. **Interactive Course Verification (`python3 course/verify.py --solutions`)**:
    - Verifies all 8 lessons end-to-end across both interpreter and JIT modes.
