@@ -1,11 +1,59 @@
 /// Pure, verifiable store-guard and address-disjointness logic used by `variant::jit`.
 
-/// Byte size of `VmCtx` (`rp`..`ivt[256]`), matching `std::mem::size_of::<VmCtx>()`.
+/// Byte size of `VmCtx` header + IVT (`rp`..`ivt[256]`).
 /// Header (`rp`, `sp`, bases, heap_size, reserved) is bytes `0..64`; `ivt[256]` is bytes `64..2112`.
+/// Non-aliasing VM registers `regs[16]` sit at bytes `2112..2240`.
 pub const VMCTX_SIZE: u64 = 2112;
 pub const VMCTX_HEADER_SIZE: u64 = 24;
 pub const VMCTX_IVT_OFFSET: u64 = 64;
 pub const VMCTX_IVT_SIZE: u64 = 2048;
+pub const VMCTX_REGS_OFFSET: u64 = 2112;
+pub const VMCTX_REGS_SIZE: u64 = 128;
+pub const VMCTX_TOTAL_SIZE: u64 = 2240;
+
+/// Domain-separated store classification for Variant's non-aliasing memory model:
+/// - `Data`: pure data stores (`!`, `]`) that never alias executable code, `VmCtx`, or VM stacks.
+/// - `Poke`: explicit arbitrary-address code/meta byte mutation (`q`).
+/// - `Mutate`: IP-relative inline SMC byte mutation (`m`).
+/// - `Viral`: bulk viral copy/XOR (`v`).
+/// - `Hook`: dedicated IVT slot update (`k`).
+#[cfg_attr(not(hax), derive(Debug))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StoreKind {
+    Data,
+    Poke,
+    Mutate,
+    Viral,
+    Hook,
+}
+
+/// Under the domain-separated memory model, only explicit viral/meta mutation ops
+/// require SMC / IVT coherency checks. Pure data stores (`!`, `]`) emit zero guards.
+#[inline(always)]
+pub fn store_requires_smc_guard(kind: StoreKind) -> bool {
+    match kind {
+        StoreKind::Data => false,
+        StoreKind::Poke | StoreKind::Mutate | StoreKind::Viral | StoreKind::Hook => true,
+    }
+}
+
+/// Mask an immediate byte into a valid VM register index in `0..16`.
+#[inline(always)]
+pub fn reg_index(imm: u8) -> u8 {
+    imm & 0x0F
+}
+
+/// Returns `true` iff VM register `idx` is globally pinned in an x86-64 hardware GPR (`R8..R11`).
+#[inline(always)]
+pub fn is_hw_pinned_reg(idx: u8) -> bool {
+    (idx & 0x0F) < 4
+}
+
+/// Byte offset of `ctx.regs[idx & 15]` from `VmCtx` base (`R12`).
+#[inline(always)]
+pub fn reg_ctx_offset(idx: u8) -> u64 {
+    VMCTX_REGS_OFFSET + ((idx & 0x0F) as u64) * 8
+}
 
 /// Unified single-range unsigned wraparound check for an unaligned store of `width` bytes
 /// at `addr` against a protected region `[base, base + size)`.

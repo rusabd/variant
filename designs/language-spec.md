@@ -1,4 +1,4 @@
-# Variant Language Specification (v0.1)
+# Variant Language Specification (v0.2)
 
 **Variant** is a minimal, concise, high-performance interpreted language built around **self-modifying code**, **raw C-level memory access**, and **extensibility via runtime opcode hooking**. Its design borrows mechanics directly from computer viruses — Interrupt Vector Table (IVT) hooking, delta-offset position-independent code, NOP sleds, polymorphic XOR payloads, and code replication — and turns them into first-class programming primitives.
 
@@ -35,11 +35,19 @@ Header fields are placed at offsets `0..56` so every field offset and the `ivt` 
 | `48` | `heap_size` | `u64` | Size in bytes of pre-allocated scratch arena |
 | `56` | `_reserved` | `u64` | Padding / future flags |
 | `64..2111` | `ivt` | `[u64; 256]` | 256-entry Opcode Vector Table (`slot_addr = ctx + 64 + opcode * 8`) |
+| `2112..2239` | `regs` | `[u64; 16]` | 16 non-aliasing 64-bit VM registers (`r0..r15`); `r0..r3` globally pinned to `R8..R11` in x86-64 JIT |
+
+### Domain-Separated Non-Aliasing Memory Model
+
+To maximize both pure-interpreter and JIT throughput while preserving first-class self-modifying code:
+- **Pure Data Stores (`!`, `]`)**: Write directly to raw data memory (heap arena, `~` `mmap` buffers, C FFI buffers). By contract, `!` and `]` **never** alias executable code pages, `VmCtx`/IVT, VM registers, or VM stacks (`dstack`/`rstack`). In the JIT, every `!` and `]` compiles to a raw 1-instruction `mov` with **zero runtime store guards** (formally verified in Lean 4: `store_data_no_smc_guard`).
+- **Explicit Viral/Meta Mutation (`m`, `q`, `v`, `k`)**: Self-modifying code and IVT hooking go through explicit primitives: `m` (IP-relative 1-byte SMC), `q` (arbitrary-address 1-byte code/meta patch), `v` (bulk viral copy/XOR), and `k` (dedicated IVT hook).
+- **Non-Aliasing VM Registers (`r <0..15>`, `w <0..15>`) & Return Stack (`t`, `f`)**: Unaddressable by `!`/`]`, allowing the pure interpreter to keep `sp`, `rp`, and `regs[0..16]` in CPU registers/L1 without per-op `VmCtx` round-trips, and allowing the JIT to globally pin `r0..r3` in x86-64 `R8..R11` across all blocks and subroutine calls.
 
 ### IVT Dispatch Semantics
 
 Every fetched opcode byte `op` (`0..255`) indexes `entry = ctx.ivt[op as usize]`:
-- **`entry < 32`**: Execute built-in core primitive `entry` directly (IDs `0..19` currently defined; `20..31` reserved as NOP).
+- **`entry < 32`**: Execute built-in core primitive `entry` directly (IDs `0..26` currently defined; `27..31` reserved as NOP).
 - **`entry >= 32`**: Treated as a raw host code pointer (`*mut u8`). The VM pushes the current `ip` (pointing to the byte immediately after `op`) onto the Return Stack and sets `ip = entry as *mut u8`.
 
 Because valid user-space pointers on 64-bit OSes are always `>= 0x1000`, primitive IDs (`0..31`) never collide with host code pointers. All uninitialized IVT slots are initialized to `0` (`NOP`), so every byte `0x00..0xFF` is safely executable as a NOP sled or metamorphic junk padding until hooked.
@@ -52,7 +60,7 @@ Because valid user-space pointers on 64-bit OSes are always `>= 0x1000`, primiti
 
 ---
 
-## 3. Core ISA (20 Primitives)
+## 3. Core ISA (27 Primitives)
 
 All operations operate on 64-bit stack cells. `ip` is incremented past the fetched opcode byte *before* the primitive executes (so inside every primitive, `ip` points to the byte immediately following the opcode).
 
@@ -65,9 +73,9 @@ All operations operate on 64-bit stack cells. `ip` is incremented past the fetch
 | `4` | `&` | **And** | `( a b -- a&b )` | 64-bit bitwise AND. |
 | `5` | `>` | **Shift** | `( a n -- r )` | Signed shift count `s = n as i64`. If `s >= 0`: arithmetic right shift `((a as i64) >> s.min(63)) as u64`. If `s < 0`: logical left shift (`0` if `-s >= 64`, else `a << (-s)`). |
 | `6` | `@` | **Load8** | `( addr -- u8 )` | Raw read `*(addr as *const u8) as u64`. |
-| `7` | `!` | **Store8** | `( val addr -- )` | Raw write `*(addr as *mut u8) = val as u8`. |
+| `7` | `!` | **Store8** | `( val addr -- )` | Pure data byte write `*(addr as *mut u8) = val as u8` (non-aliasing, zero JIT guards). |
 | `8` | `[` | **Load64** | `( addr -- u64 )` | Raw unaligned 64-bit read `(addr as *const u64).read_unaligned()`. |
-| `9` | `]` | **Store64** | `( val addr -- )` | Raw unaligned 64-bit write `(addr as *mut u64).write_unaligned(val)`. |
+| `9` | `]` | **Store64** | `( val addr -- )` | Pure data unaligned 64-bit write `(addr as *mut u64).write_unaligned(val)` (non-aliasing, zero JIT guards). |
 | `10` | `$` | **Here** | `( -- ip )` | Push current `ip as u64` (byte immediately following `$`). Viral delta-offset. |
 | `11` | `%` | **Ctx** | `( -- ctx )` | Push `&mut VmCtx as u64`. |
 | `12` | `m` | **Mutate** | `( val off -- )` | IP-relative byte patch: `*(ip.offset(off as isize)) = val as u8`. |
@@ -78,6 +86,13 @@ All operations operate on 64-bit stack cells. `ip` is incremented past the fetch
 | `17` | `x` | **Swap** | `( a b -- b a )` | Swap top two data stack items. |
 | `18` | `p` | **Drop** | `( a -- )` | Discard top of data stack. |
 | `19` | `~` | **Sys** | `( args... id -- res )` | Host OS trap / C FFI bridge (see §4). |
+| `20` | `k` | **Hook** | `( target op -- )` | Explicit IVT update: `ctx.ivt[op & 0xFF] = target` (triggers JIT IVT invalidation). |
+| `21` | `r` | **RegGet** | `( -- val )` | Read 1-byte immediate `idx = *ip++ & 15`; push non-aliasing register `regs[idx]`. |
+| `22` | `w` | **RegPut** | `( val -- )` | Read 1-byte immediate `idx = *ip++ & 15`; store `regs[idx] = val`. |
+| `23` | `o` | **Over** | `( a b -- a b a )` | Copy second-from-top data stack item to top. |
+| `24` | `q` | **Poke** | `( val addr -- )` | Explicit arbitrary-address code/meta byte write `*(addr as *mut u8) = val as u8` with full JIT SMC invalidation. |
+| `25` | `t` | **ToR** | `( val -- )` | Move top of data stack onto return stack (`>r`). |
+| `26` | `f` | **FromR** | `( -- val )` | Move top of return stack onto data stack (`r>`). |
 
 ### Notes on `v` (Viral Block Copy-XOR)
 
@@ -242,7 +257,7 @@ Variant executes raw binary files (`.vbin`) directly, and ships with a paired 1:
    - `\align(n)`: emits `0x00` bytes until current offset is a multiple of `n`.
    - `\include("path")`: textually splices another `.var` file relative to the current file.
    - `\macro name ( body... )`: defines a compile-time inline macro with automatic hygienic local labels. Invoked whenever identifier `name` appears in source.
-   - `\word name ( body... )`: defines a named subroutine, automatically allocates an unused IVT slot in `0x80..0xF7` (capped at `0xF7` so `8 + slot <= 255` fits in a single `#` literal byte), emits a position-independent hook installer (works without `std.var`), and binds `name` to emit that 1-byte opcode.
+   - `\word name ( body... )`: defines a named subroutine, automatically allocates an unused IVT slot in `0x80..0xFE`, emits a 7-byte position-independent hook installer (`$ # <delta> - # <slot> k`), and binds `name` to emit that 1-byte opcode.
    - `\meta_run ( variant_code... )`: executes Variant bytecode immediately in the persistent compile-time `meta_vm` (used to bootstrap compile-time helpers like `E` emit, `C` here, `P` patch).
    - `\meta name ( variant_code... )`: defines a Forth-style `IMMEDIATE` compile-time word executed by the embedded `meta_vm` whenever `name` is encountered during assembly. Inside `meta_vm`, `heap_base + 0` holds `here` (`u64`), `heap_base + 8` holds `out_ptr` (`heap_base + 64`), and `heap_base + 64..` holds the live output bytecode buffer (`out[0..here]`), allowing compile-time Variant code to emit bytes and backpatch earlier offsets (`if`/`else`/`then`, `begin`/`until`, etc.).
 8. **Identifiers & Single-Byte Opcodes**: An ASCII identifier `[A-Za-z_][A-Za-z0-9_]*` is first looked up in the active compile-time dictionary (`\meta`, `\macro`, `\word`). If found, it is expanded/executed; otherwise each character emits its exact ASCII byte 1:1 (preserving full compatibility with concatenated golfed opcodes like `%[[@&#1+%[[+%[];` and `xO+`).
@@ -263,22 +278,22 @@ Zero external third-party Rust crates are used; the main `variant` crate depends
 ```text
 variant-core/                 // Pure safe core semantics (#![forbid(unsafe_code)]), hax-verified
   src/
-    lib.rs                    // Core primitive IDs (0..19), DEFAULT_OPS, is_primitive_entry
+    lib.rs                    // Core primitive IDs (0..26), DEFAULT_OPS, NUM_REGS, is_primitive_entry
     alu.rs                    // Wrapping subtraction & saturated/signed shift semantics
-    guard.rs                  // Unified VmCtx range check (2112 B) & heap_has_code guard elision
+    guard.rs                  // Domain-separated StoreKind, VmCtx layout (2240 B), register indexing
     viral.rs                  // Overlap-safe copy direction & XOR-copy / XOR-in-place semantics
-    semantics.rs              // Pure stack/ALU model for verified JIT peephole & loop rewrites
+    semantics.rs              // Pure stack/ALU/register model for verified JIT peephole & loop rewrites
   proofs/lean/                // Auto-extracted via `cargo hax into lean` + Lean 4 proofs
-    VariantCore/Verification/ProofObligations.lean  // 32 sorry-free theorems (`lake build`)
+    VariantCore/Verification/ProofObligations.lean  // 40 sorry-free theorems (`lake build`)
 src/
   lib.rs                      // Library exports (`asm`, `jit`, `sys`, `vm`)
   main.rs                     // CLI (`run`, `asm`, `repl`, `-e`) + persistent REPL
-  vm.rs                       // VmCtx, mmap arenas, IVT initialization, interpreter dispatch loop
-  jit.rs                      // x86-64 optimizing JIT, SMC/IVT guards, hot-loop compilers, profiler
+  vm.rs                       // VmCtx, mmap arenas, IVT initialization, register-cached dispatch loop
+  jit.rs                      // x86-64 optimizing JIT, pure-return fast ABI/inliner, hot-loop compilers, profiler
   sys.rs                      // `~` host traps: POSIX read/write, mmap/munmap, raw syscall, dlopen/dlsym/ccall
   asm.rs                      // Two-pass `.var` byte-assembler, `\macro`/`\word`, embedded `meta_vm`
 tests/
-  integration.rs              // 20 end-to-end tests (primitives, viral idioms, FFI, Forth, JIT parity)
+  integration.rs              // 21 end-to-end tests (primitives, registers, viral idioms, FFI, Forth, JIT parity)
 examples/
   std.var                     // Reusable extension hooks (`+`, `<`, `H`, `?`, `L`, `S`)
   forth.var                   // Forth-style metaprogramming library (`if`/`else`/`then`, `begin`/`until`, etc.)
@@ -323,7 +338,7 @@ bench/
   }
   ```
 - **Memory arenas**: `Vm::new()` allocates `mmap`-backed RW buffers: a **4 MiB** code arena (`code_base`), a **1 MiB** scratch heap arena (`heap_base`, `heap_size`), and **8192-word** (+ 16-word guard) data and return stacks. Because the code arena is writable, self-modification (`m`, `v`, `!`, `]`) works natively without memory-protection faults.
-- **Stack pointer coherency**: `ctx.sp` and `ctx.rp` live directly in `VmCtx` (pinned via `Box<VmCtx>`). Because `VmCtx` is hot in L1 cache, reads/writes cost ~1 cycle while guaranteeing **100% coherency** whenever user code directly mutates `ctx.rp`, `ctx.sp`, `*ctx.rp`, or `ctx.ivt` via raw `@`/`!`/`[`/`]`/`v`.
+- **Register-cached interpreter**: Under the domain-separated non-aliasing model, `run_fast` keeps `sp`, `rp`, and `regs[0..16]` in local CPU registers/L1 across the entire dispatch loop (with in-place binary ops avoiding push/pop round-trips), syncing back to `VmCtx` only on `%`, `~`, or halt.
 - **Auto-vectorization of `v`**: Implemented in `variant-core::viral` with explicit non-overlapping, forward, backward, and in-place loops so LLVM vectorizes XOR-copy with SIMD instructions.
 - **Debug trace mode (`--trace`)**: Separate cold dispatch path (zero branching cost when tracing is off) dumping `IP`, opcode byte, IVT target, and top of stacks.
 
@@ -331,23 +346,28 @@ bench/
 
 Activated with `--jit` (or `/jit` in REPL), executing compiled native code from an `mmap` RWX buffer while preserving exact Variant self-modifying and IVT-hooking semantics:
 
-- **Fixed register allocation**: `R12 = &mut VmCtx`, `R13 = sp`, `R14 = rp`, `R15 = ctx.heap_base`, `RBX = &mut JitRuntime`, `RBP = TOS` (top-of-stack cache, carried live across intra-block loop back-edges).
-- **SMC & IVT coherency guards**:
-  - Every dynamic store checks a **unified `VmCtx` range guard** (`addr - ctx < 2112`, covering both the 64-byte header and all 256 IVT entries) and triggers an out-of-line `ColdStub` / `jit_helper_check_store` when writing into `VmCtx` or compiled code pages (tracked via an executable-page bitmap).
-  - **Compile-time `heap_has_code == 0` specialization**: When no code has ever executed from the heap arena, proven-heap accesses (`hp [# off +] ! / ] / @ / [`) compile directly off `R15` with zero store-guard overhead; if execution ever jumps into the heap, `heap_has_code` flips to `1` and `flush_all()` invalidates all specialized blocks.
-- **Subroutine call/return optimization**: Native hardware RSB `call`/`ret 8` with return-cache fallback, straight-line `PRIM_RET` with out-of-line `ColdStub::RetEmpty`/`RetSlow`, and inlined `;` / `drop` skip tails for `forth.var` branches.
-- **Peepholes & specialized hot-loop compilers**:
-  - Immediate ALU/shift folding (`# k -`, `# k ^`, `# k &`, `# k s`, `# 0 -` negate, `dup ^` zero, `forth.var` conditional skip patterns).
-  - 8-byte fast path for `PRIM_VIRAL` (`v`) when length is 8 and key is 0.
-  - Closed-loop register-promoting 4× unrolled hot-loop compiler (`fib`), hoisted 4× unrolled strided byte-fill loop (`mark_multiples` / `nsieve`), and hoisted register-promoted two-pointer byte-swap loop (`rev_prefix` / `fannkuch`).
-- **Built-in profiler & disassembler (`--profile`, `--dump-jit`)**: 20 kHz `SIGPROF` sampling profiler + per-block execution counters + JIT exit telemetry, with optional `objdump` disassembly of the hottest compiled blocks.
+- **Fixed register allocation**: `R12 = &mut VmCtx`, `R13 = sp`, `R14 = rp`, `R15 = ctx.heap_base`, `RBX = &mut JitRuntime`, `RBP = TOS` (top-of-stack cache, carried live across intra-block loop back-edges), and **`R8..R11` globally pinned to VM registers `r0..r3`** across all blocks and subroutine calls (`r4..r15` reside in non-aliasing `[R12 + 2112..2239]`).
+- **Domain-separated zero-guard data stores & explicit SMC/IVT invalidation**:
+  - Pure data stores (`!`, `]`) emit raw 1-instruction x86-64 stores with **zero runtime guards** (`store_data_no_smc_guard` proven in Lean 4).
+  - Explicit mutation primitives (`m`, `q`, `v`, `k`) handle SMC/IVT coherency: `k` invalidates IVT immediately, and `m`/`q`/`v` check the executable-page bitmap via `jit_helper_check_store`/`jit_helper_viral` (spilling/reloading `R8..R11` around rare C helper calls).
+- **Subroutine call/return, pure-return ABI & general inlining**:
+  - Static `analyze_pure_return` detects pure-return subroutines (no `t`/`f`/`%`/`~`/`k`/`q` or external exits) and compiles them into `fast_blocks` using **1-instruction native `call`/`ret`** with zero guest `r14` return-stack writes and a **`TOS`-in-`RBP` ABI** (`tos_in_rbp_in` when `min_in >= 1`, `tos_in_rbp_out` when `net_delta >= 1` or `min_in >= 1 && net_delta == 0`).
+  - Small non-recursive pure-return subroutines (`<= 112` bytecode bytes, up to depth 2) are **inlined directly** into their callers, collapsing multi-word programs into monolithic native loops.
+  - Recursive pure-return words (e.g., `make_tree`, `check_tree`) keep 1-instruction native `call`/`ret` + `RBP` arg/return passing with inlined leaf base cases; general non-pure subroutines use hardware RSB `call`/`ret 8` with out-of-line `ColdStub::RetEmpty`/`RetSlow`.
+- **Intra-block structured control flow & general peepholes**:
+  - Forward jump patching (`fwd_patches`) keeps `if`/`else`/`then` and `while`/`repeat` inside a single basic block without external `PatchJmp` splits, and standalone `until` uses direct boolean branches with cold dynamic fallback.
+  - Single-instruction register ops (`# k w i`, `r i w j`, `r i # k +/- w i`, `r i d # k + w i` bump allocator, `r i d # k - hp # off + + !` indexed byte store, `r i +/-`, `r i @/[` / `!/]`, `r i r j + @` SIB loads, `r i @ r j @ r i ! r j !` 4-insn byte swaps, `r i # mask & # k lt if`, `r i r j lt/gt if/while`, `r i lt not until`, `dup r i lt not until`).
+  - Immediate ALU/shift folding (`# a # b -`, `# k -`, `# k ^`, `# k &`, `# k >`, `# 0 -` negate, `dup ^` zero, `forth.var` fused branches without dead `rel_addr` stores).
+  - Inline heap-offset & `v` fusions when `heap_has_code == 0`: `hp # off + d w i + w j`, `hp # off + r i + @/!`, `dup hp # off + r i + !`, static heap-to-heap `v` (`<= 16` bytes), and byte-granularity left-shift heap `v` (avoiding 8B/1B store-to-load forwarding stalls).
+  - Specialized hot-loop compilers: closed-loop register-promoting 4× unrolled compiler (`fib`), 16-byte-aligned 4-way parallel SIB 8× unrolled guard-free register strided byte-fill loop (`nsieve`), and 16-byte-aligned guarded do-while byte-slice reversal loop (`fannkuch`).
+- **Built-in profiler & disassembler (`--profile`, `--dump-jit`)**: 20 kHz sampling profiler + per-block execution counters + JIT exit telemetry, with optional `objdump` disassembly of the hottest compiled blocks.
 
 ### Verification & Formal Proofs
 
 1. **Formal Verification (`variant-core` → `hax` → Lean 4)**:
    - Core semantics in `variant-core/src/` are extracted to Lean 4 via `cargo hax into lean` and checked by `lake build` in `variant-core/proofs/lean/`.
-   - **32 `sorry`-free Lean 4 theorems** (`ProofObligations.lean`) prove ALU shift saturation/bounds, unified `VmCtx` store-guard soundness, `heap_has_code == 0` guard-elision soundness, `v` overlap copy direction and XOR involution, and semantic equivalence of JIT peephole/unroll rewrites.
+   - **40 `sorry`-free Lean 4 theorems** (`ProofObligations.lean`) prove ALU shift saturation/bounds, domain-separated zero-guard data stores (`store_data_no_smc_guard`), unified `VmCtx` store-guard soundness, non-aliasing register index bounds/layout/read-after-write/non-interference/fused add-sub equivalence, `v` overlap copy direction and XOR involution, and semantic equivalence of JIT peephole/unroll rewrites.
 2. **Unit & Integration Tests (`cargo test --workspace`)**:
-   - `variant-core` unit tests (4 tests) and `tests/integration.rs` (20 end-to-end tests) verifying all 20 primitives, assembler & metaprogramming directives, self-modifying `if`, inline mutable counters, IVT hooking & chaining, polymorphic `\xor` payloads, viral closures, raw C FFI (`dlopen`/`dlsym`/`ccall`), `forth.var`, and interpreter-vs-JIT parity.
+   - `variant-core` unit tests (4 tests) and `tests/integration.rs` (21 end-to-end tests) verifying all 27 primitives, non-aliasing registers (`r0..r15`), assembler & metaprogramming directives, self-modifying `if`, inline mutable counters, IVT hooking & chaining, polymorphic `\xor` payloads, viral closures, raw C FFI (`dlopen`/`dlsym`/`ccall`), `forth.var`, and interpreter-vs-JIT parity.
 3. **Interactive Course Verification (`python3 course/verify.py --solutions`)**:
    - Verifies all 8 lessons end-to-end across both interpreter and JIT modes.

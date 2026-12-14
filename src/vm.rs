@@ -2,14 +2,17 @@ use crate::sys::{TrapOutcome, alloc_rw, dispatch_trap, free_rw};
 use variant_core::alu::eval_shift;
 use variant_core::viral::{CopyDir, overlap_copy_dir, viral_copy_xor_slice, viral_xor_inplace};
 pub use variant_core::{
-    DEFAULT_OPS, PRIM_AND, PRIM_CTX, PRIM_DROP, PRIM_DUP, PRIM_HERE, PRIM_JUMP, PRIM_LIMIT,
-    PRIM_LIT8, PRIM_LOAD8, PRIM_LOAD64, PRIM_MUTATE, PRIM_NOP, PRIM_RET, PRIM_SHIFT, PRIM_STORE8,
-    PRIM_STORE64, PRIM_SUB, PRIM_SWAP, PRIM_SYS, PRIM_VIRAL, PRIM_XOR, is_primitive_entry,
+    DEFAULT_OPS, HW_REG_COUNT, NUM_REGS, PRIM_AND, PRIM_CTX, PRIM_DROP, PRIM_DUP, PRIM_FROM_R,
+    PRIM_HERE, PRIM_HOOK, PRIM_JUMP, PRIM_LIMIT, PRIM_LIT8, PRIM_LOAD8, PRIM_LOAD64, PRIM_MUTATE,
+    PRIM_NOP, PRIM_OVER, PRIM_POKE, PRIM_REG_GET, PRIM_REG_PUT, PRIM_RET, PRIM_SHIFT, PRIM_STORE8,
+    PRIM_STORE64, PRIM_SUB, PRIM_SWAP, PRIM_SYS, PRIM_TO_R, PRIM_VIRAL, PRIM_XOR, REG_INDEX_MASK,
+    is_primitive_entry,
 };
 
-pub const PRIM_NAMES: [&str; 20] = [
+pub const PRIM_NAMES: [&str; 27] = [
     "NOP", "LIT8", "SUB", "XOR", "AND", "SHIFT", "LOAD8", "STORE8", "LOAD64", "STORE64", "HERE",
-    "CTX", "MUTATE", "VIRAL", "JUMP", "RET", "DUP", "SWAP", "DROP", "SYS",
+    "CTX", "MUTATE", "VIRAL", "JUMP", "RET", "DUP", "SWAP", "DROP", "SYS", "HOOK", "REG_GET",
+    "REG_PUT", "OVER", "POKE", "TO_R", "FROM_R",
 ];
 
 const STACK_WORDS: usize = 8192;
@@ -30,6 +33,7 @@ pub struct VmCtx {
     pub heap_size: u64,        // offset 48
     pub _reserved: u64,        // offset 56
     pub ivt: [u64; 256],       // offset 64..2111
+    pub regs: [u64; NUM_REGS], // offset 2112..2239 (non-aliasing VM registers r0..r15)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +92,7 @@ impl Vm {
             heap_size: DEFAULT_HEAP_BYTES as u64,
             _reserved: 0,
             ivt,
+            regs: [0u64; NUM_REGS],
         });
 
         Self {
@@ -185,14 +190,32 @@ impl Vm {
 
     fn run_fast(&mut self, mut ip: *mut u8) -> HaltReason {
         let ctx_ptr: *mut VmCtx = &mut *self.ctx;
-        let dstack_empty = unsafe { (*ctx_ptr).dstack_base.sub(1) };
+        let dstack_base = unsafe { (*ctx_ptr).dstack_base };
+        let dstack_empty = unsafe { dstack_base.sub(1) };
+        let rstack_base = unsafe { (*ctx_ptr).rstack_base };
+        let ivt_ptr = unsafe { (*ctx_ptr).ivt.as_mut_ptr() };
+
+        // Non-aliasing domain model: sp, rp, and regs[0..16] stay in local CPU registers/L1
+        // across the entire dispatch loop without per-op VmCtx memory round-trips.
+        let mut sp = unsafe { (*ctx_ptr).sp };
+        let mut rp = unsafe { (*ctx_ptr).rp };
+        let mut regs = unsafe { (*ctx_ptr).regs };
+
+        macro_rules! sync_back {
+            () => {
+                unsafe {
+                    (*ctx_ptr).sp = sp;
+                    (*ctx_ptr).rp = rp;
+                    (*ctx_ptr).regs = regs;
+                }
+            };
+        }
 
         macro_rules! push {
             ($v:expr) => {{
                 let val: u64 = $v;
                 unsafe {
-                    let sp = (*ctx_ptr).sp.add(1);
-                    (*ctx_ptr).sp = sp;
+                    sp = sp.add(1);
                     *sp = val;
                 }
             }};
@@ -200,13 +223,13 @@ impl Vm {
 
         macro_rules! pop {
             () => {{
+                if sp == dstack_empty {
+                    sync_back!();
+                    return HaltReason::StackUnderflow;
+                }
                 unsafe {
-                    let sp = (*ctx_ptr).sp;
-                    if sp == dstack_empty {
-                        return HaltReason::StackUnderflow;
-                    }
                     let val = *sp;
-                    (*ctx_ptr).sp = sp.sub(1);
+                    sp = sp.sub(1);
                     val
                 }
             }};
@@ -215,7 +238,7 @@ impl Vm {
         loop {
             let op = unsafe { *ip };
             ip = unsafe { ip.add(1) };
-            let entry = unsafe { (*ctx_ptr).ivt[op as usize] };
+            let entry = unsafe { *ivt_ptr.add(op as usize) };
 
             if entry < PRIM_LIMIT {
                 match entry {
@@ -226,29 +249,58 @@ impl Vm {
                         push!(byte);
                     }
                     PRIM_SUB => {
-                        let b = pop!();
-                        let a = pop!();
-                        push!(a.wrapping_sub(b));
+                        if sp <= dstack_base {
+                            sync_back!();
+                            return HaltReason::StackUnderflow;
+                        }
+                        unsafe {
+                            let b = *sp;
+                            sp = sp.sub(1);
+                            *sp = (*sp).wrapping_sub(b);
+                        }
                     }
                     PRIM_XOR => {
-                        let b = pop!();
-                        let a = pop!();
-                        push!(a ^ b);
+                        if sp <= dstack_base {
+                            sync_back!();
+                            return HaltReason::StackUnderflow;
+                        }
+                        unsafe {
+                            let b = *sp;
+                            sp = sp.sub(1);
+                            *sp ^= b;
+                        }
                     }
                     PRIM_AND => {
-                        let b = pop!();
-                        let a = pop!();
-                        push!(a & b);
+                        if sp <= dstack_base {
+                            sync_back!();
+                            return HaltReason::StackUnderflow;
+                        }
+                        unsafe {
+                            let b = *sp;
+                            sp = sp.sub(1);
+                            *sp &= b;
+                        }
                     }
                     PRIM_SHIFT => {
-                        let n = pop!() as i64;
-                        let a = pop!();
-                        push!(eval_shift(a, n));
+                        if sp <= dstack_base {
+                            sync_back!();
+                            return HaltReason::StackUnderflow;
+                        }
+                        unsafe {
+                            let n = *sp as i64;
+                            sp = sp.sub(1);
+                            *sp = eval_shift(*sp, n);
+                        }
                     }
                     PRIM_LOAD8 => {
-                        let addr = pop!();
-                        let val = unsafe { *(addr as *const u8) } as u64;
-                        push!(val);
+                        if sp == dstack_empty {
+                            sync_back!();
+                            return HaltReason::StackUnderflow;
+                        }
+                        unsafe {
+                            let addr = *sp;
+                            *sp = *(addr as *const u8) as u64;
+                        }
                     }
                     PRIM_STORE8 => {
                         let addr = pop!();
@@ -256,9 +308,14 @@ impl Vm {
                         unsafe { *(addr as *mut u8) = val as u8 };
                     }
                     PRIM_LOAD64 => {
-                        let addr = pop!();
-                        let val = unsafe { (addr as *const u64).read_unaligned() };
-                        push!(val);
+                        if sp == dstack_empty {
+                            sync_back!();
+                            return HaltReason::StackUnderflow;
+                        }
+                        unsafe {
+                            let addr = *sp;
+                            *sp = (addr as *const u64).read_unaligned();
+                        }
                     }
                     PRIM_STORE64 => {
                         let addr = pop!();
@@ -269,6 +326,10 @@ impl Vm {
                         push!(ip as u64);
                     }
                     PRIM_CTX => {
+                        unsafe {
+                            (*ctx_ptr).sp = sp;
+                            (*ctx_ptr).rp = rp;
+                        }
                         push!(ctx_ptr as u64);
                     }
                     PRIM_MUTATE => {
@@ -287,70 +348,145 @@ impl Vm {
                         let rel = unsafe { *ip as i8 } as isize;
                         ip = unsafe { ip.offset(1 + rel) };
                     }
-                    PRIM_RET => unsafe {
-                        let rp = (*ctx_ptr).rp;
-                        if rp < (*ctx_ptr).rstack_base {
-                            let top = if (*ctx_ptr).sp < (*ctx_ptr).dstack_base {
+                    PRIM_RET => {
+                        if rp < rstack_base {
+                            let top = if sp < dstack_base {
                                 None
                             } else {
-                                Some(*(*ctx_ptr).sp)
+                                Some(unsafe { *sp })
                             };
+                            sync_back!();
                             return HaltReason::Returned(top);
                         }
-                        ip = (*rp) as *mut u8;
-                        (*ctx_ptr).rp = rp.sub(1);
-                    },
+                        unsafe {
+                            ip = (*rp) as *mut u8;
+                            rp = rp.sub(1);
+                        }
+                    }
                     PRIM_DUP => {
-                        let a = pop!();
-                        push!(a);
-                        push!(a);
+                        if sp == dstack_empty {
+                            sync_back!();
+                            return HaltReason::StackUnderflow;
+                        }
+                        unsafe {
+                            let a = *sp;
+                            sp = sp.add(1);
+                            *sp = a;
+                        }
                     }
                     PRIM_SWAP => {
-                        let b = pop!();
-                        let a = pop!();
-                        push!(b);
-                        push!(a);
+                        if sp <= dstack_base {
+                            sync_back!();
+                            return HaltReason::StackUnderflow;
+                        }
+                        unsafe {
+                            let b = *sp;
+                            let a = *sp.sub(1);
+                            *sp = a;
+                            *sp.sub(1) = b;
+                        }
                     }
                     PRIM_DROP => {
-                        let _ = pop!();
+                        if sp == dstack_empty {
+                            sync_back!();
+                            return HaltReason::StackUnderflow;
+                        }
+                        unsafe { sp = sp.sub(1) };
                     }
                     PRIM_SYS => {
                         let id = pop!();
                         let mut underflow = false;
+                        unsafe {
+                            (*ctx_ptr).sp = sp;
+                            (*ctx_ptr).rp = rp;
+                        }
                         let outcome = unsafe {
                             dispatch_trap(
                                 id,
                                 || {
-                                    let sp = (*ctx_ptr).sp;
-                                    if sp == dstack_empty {
+                                    let cur_sp = (*ctx_ptr).sp;
+                                    if cur_sp == dstack_empty {
                                         underflow = true;
                                         return 0;
                                     }
-                                    let val = *sp;
-                                    (*ctx_ptr).sp = sp.sub(1);
+                                    let val = *cur_sp;
+                                    (*ctx_ptr).sp = cur_sp.sub(1);
                                     val
                                 },
                                 |v| {
-                                    let sp = (*ctx_ptr).sp.add(1);
-                                    (*ctx_ptr).sp = sp;
-                                    *sp = v;
+                                    let next_sp = (*ctx_ptr).sp.add(1);
+                                    (*ctx_ptr).sp = next_sp;
+                                    *next_sp = v;
                                 },
                             )
                         };
+                        sp = unsafe { (*ctx_ptr).sp };
                         if underflow {
+                            sync_back!();
                             return HaltReason::StackUnderflow;
                         }
                         if let TrapOutcome::Exit(code) = outcome {
+                            sync_back!();
                             return HaltReason::Exited(code);
                         }
+                    }
+                    PRIM_HOOK => {
+                        let op_byte = pop!() as u8;
+                        let target = pop!();
+                        unsafe { *ivt_ptr.add(op_byte as usize) = target };
+                    }
+                    PRIM_REG_GET => {
+                        let idx = unsafe { *ip & REG_INDEX_MASK } as usize;
+                        ip = unsafe { ip.add(1) };
+                        push!(unsafe { *regs.get_unchecked(idx) });
+                    }
+                    PRIM_REG_PUT => {
+                        let idx = unsafe { *ip & REG_INDEX_MASK } as usize;
+                        ip = unsafe { ip.add(1) };
+                        let val = pop!();
+                        unsafe { *regs.get_unchecked_mut(idx) = val };
+                    }
+                    PRIM_OVER => {
+                        if sp <= dstack_base {
+                            sync_back!();
+                            return HaltReason::StackUnderflow;
+                        }
+                        unsafe {
+                            let a = *sp.sub(1);
+                            sp = sp.add(1);
+                            *sp = a;
+                        }
+                    }
+                    PRIM_POKE => {
+                        let addr = pop!();
+                        let val = pop!();
+                        unsafe { *(addr as *mut u8) = val as u8 };
+                    }
+                    PRIM_TO_R => {
+                        let val = pop!();
+                        unsafe {
+                            rp = rp.add(1);
+                            *rp = val;
+                        }
+                    }
+                    PRIM_FROM_R => {
+                        if rp < rstack_base {
+                            sync_back!();
+                            return HaltReason::StackUnderflow;
+                        }
+                        let val = unsafe {
+                            let v = *rp;
+                            rp = rp.sub(1);
+                            v
+                        };
+                        push!(val);
                     }
                     _ => {}
                 }
             } else {
                 // Call hooked user opcode
                 unsafe {
-                    let rp = (*ctx_ptr).rp.add(1);
-                    (*ctx_ptr).rp = rp;
+                    rp = rp.add(1);
                     *rp = ip as u64;
                 }
                 ip = entry as *mut u8;
@@ -548,6 +684,54 @@ impl Vm {
                         if let TrapOutcome::Exit(code) = outcome {
                             return HaltReason::Exited(code);
                         }
+                    }
+                    PRIM_HOOK => {
+                        let op_byte = pop!() as u8;
+                        let target = pop!();
+                        unsafe { (*ctx_ptr).ivt[op_byte as usize] = target };
+                    }
+                    PRIM_REG_GET => {
+                        let idx = unsafe { *ip & REG_INDEX_MASK } as usize;
+                        ip = unsafe { ip.add(1) };
+                        push!(unsafe { (*ctx_ptr).regs[idx] });
+                    }
+                    PRIM_REG_PUT => {
+                        let idx = unsafe { *ip & REG_INDEX_MASK } as usize;
+                        ip = unsafe { ip.add(1) };
+                        let val = pop!();
+                        unsafe { (*ctx_ptr).regs[idx] = val };
+                    }
+                    PRIM_OVER => {
+                        let b = pop!();
+                        let a = pop!();
+                        push!(a);
+                        push!(b);
+                        push!(a);
+                    }
+                    PRIM_POKE => {
+                        let addr = pop!();
+                        let val = pop!();
+                        unsafe { *(addr as *mut u8) = val as u8 };
+                    }
+                    PRIM_TO_R => {
+                        let val = pop!();
+                        unsafe {
+                            let rp = (*ctx_ptr).rp.add(1);
+                            (*ctx_ptr).rp = rp;
+                            *rp = val;
+                        }
+                    }
+                    PRIM_FROM_R => {
+                        let rp = unsafe { (*ctx_ptr).rp };
+                        if rp < unsafe { (*ctx_ptr).rstack_base } {
+                            return HaltReason::StackUnderflow;
+                        }
+                        let val = unsafe {
+                            let v = *rp;
+                            (*ctx_ptr).rp = rp.sub(1);
+                            v
+                        };
+                        push!(val);
                     }
                     _ => {}
                 }

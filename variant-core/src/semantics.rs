@@ -65,6 +65,64 @@ pub fn eval_binary_op(op: StackOp, nos: u64, tos: u64) -> u64 {
     }
 }
 
+/// Pure model of Variant's 4 hardware-pinned non-aliasing VM registers (`r0..r3`),
+/// mapped to x86-64 `R8..R11` in `variant::jit`.
+#[inline(always)]
+pub fn reg4_get(r0: u64, r1: u64, r2: u64, r3: u64, idx: u8) -> u64 {
+    match idx & 3 {
+        0 => r0,
+        1 => r1,
+        2 => r2,
+        _ => r3,
+    }
+}
+
+/// Pure update of the 4 hardware-pinned non-aliasing VM registers (`r0..r3`).
+#[inline(always)]
+pub fn reg4_put(
+    r0: u64,
+    r1: u64,
+    r2: u64,
+    r3: u64,
+    idx: u8,
+    val: u64,
+) -> (u64, u64, u64, u64) {
+    match idx & 3 {
+        0 => (val, r1, r2, r3),
+        1 => (r0, val, r2, r3),
+        2 => (r0, r1, val, r3),
+        _ => (r0, r1, r2, val),
+    }
+}
+
+/// Fused JIT peephole `r i # k + w i` (`add hw_reg, k`): directly adds `k` to register `i`.
+#[inline(always)]
+pub fn reg4_add_imm(
+    r0: u64,
+    r1: u64,
+    r2: u64,
+    r3: u64,
+    idx: u8,
+    k: u64,
+) -> (u64, u64, u64, u64) {
+    let cur = reg4_get(r0, r1, r2, r3, idx);
+    reg4_put(r0, r1, r2, r3, idx, cur.wrapping_add(k))
+}
+
+/// Fused JIT peephole `r i # k - w i` (`sub hw_reg, k`): directly subtracts `k` from register `i`.
+#[inline(always)]
+pub fn reg4_sub_imm(
+    r0: u64,
+    r1: u64,
+    r2: u64,
+    r3: u64,
+    idx: u8,
+    k: u64,
+) -> (u64, u64, u64, u64) {
+    let cur = reg4_get(r0, r1, r2, r3, idx);
+    reg4_put(r0, r1, r2, r3, idx, cur.wrapping_sub(k))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

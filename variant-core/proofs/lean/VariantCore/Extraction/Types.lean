@@ -24,6 +24,17 @@ set_option maxRecDepth 2048
 
 namespace variant_core
 
+/-- [variant_core::guard::StoreKind]
+    Source: 'src/guard.rs', lines 22:0-28:1
+    Visibility: public -/
+@[discriminant isize]
+inductive guard.StoreKind where
+| Data : guard.StoreKind
+| Poke : guard.StoreKind
+| Mutate : guard.StoreKind
+| Viral : guard.StoreKind
+| Hook : guard.StoreKind
+
 /-- [variant_core::semantics::StackOp]
     Source: 'src/semantics.rs', lines 45:0-54:1
     Visibility: public -/

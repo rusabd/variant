@@ -63,8 +63,8 @@ LESSONS = [
         "name": "Return-Address Patching Macros",
         "file": "06_inline_add_imm.var",
         "expected": 42,
-        "require_op": "%",
-        "hint": "Read inline byte via `% [ [ @`, add to TOS, and patch `*rp` += 1 via `% [ [ # 1 + % [ ]`.",
+        "require_op": "f",
+        "hint": "Pop return address via `f`, duplicate & push `ra + 1` back via `d # 1 + t`, read inline byte via `@`, and add to TOS (`+`).",
     },
     {
         "num": 7,

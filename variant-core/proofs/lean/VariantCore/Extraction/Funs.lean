@@ -229,27 +229,133 @@ def alu.eval_countdown_b_jit
   ok (i2, i1 <= 0#i64, rsi)
 
 /-- [variant_core::guard::VMCTX_SIZE]
-    Source: 'src/guard.rs', lines 5:0-5:33
+    Source: 'src/guard.rs', lines 6:0-6:33
     Visibility: public -/
 @[global_simps, irreducible] def guard.VMCTX_SIZE : Std.U64 := 2112#u64
 
 /-- [variant_core::guard::VMCTX_HEADER_SIZE]
-    Source: 'src/guard.rs', lines 6:0-6:38
+    Source: 'src/guard.rs', lines 7:0-7:38
     Visibility: public -/
 @[global_simps, irreducible] def guard.VMCTX_HEADER_SIZE : Std.U64 := 24#u64
 
 /-- [variant_core::guard::VMCTX_IVT_OFFSET]
-    Source: 'src/guard.rs', lines 7:0-7:37
+    Source: 'src/guard.rs', lines 8:0-8:37
     Visibility: public -/
 @[global_simps, irreducible] def guard.VMCTX_IVT_OFFSET : Std.U64 := 64#u64
 
 /-- [variant_core::guard::VMCTX_IVT_SIZE]
-    Source: 'src/guard.rs', lines 8:0-8:37
+    Source: 'src/guard.rs', lines 9:0-9:37
     Visibility: public -/
 @[global_simps, irreducible] def guard.VMCTX_IVT_SIZE : Std.U64 := 2048#u64
 
+/-- [variant_core::guard::VMCTX_REGS_OFFSET]
+    Source: 'src/guard.rs', lines 10:0-10:40
+    Visibility: public -/
+@[global_simps, irreducible] def guard.VMCTX_REGS_OFFSET : Std.U64 := 2112#u64
+
+/-- [variant_core::guard::VMCTX_REGS_SIZE]
+    Source: 'src/guard.rs', lines 11:0-11:37
+    Visibility: public -/
+@[global_simps, irreducible] def guard.VMCTX_REGS_SIZE : Std.U64 := 128#u64
+
+/-- [variant_core::guard::VMCTX_TOTAL_SIZE]
+    Source: 'src/guard.rs', lines 12:0-12:39
+    Visibility: public -/
+@[global_simps, irreducible] def guard.VMCTX_TOTAL_SIZE : Std.U64 := 2240#u64
+
+/-- [variant_core::guard::{impl core::clone::Clone for variant_core::guard::StoreKind}::clone]:
+    Source: 'src/guard.rs', lines 21:9-21:14
+    Visibility: public -/
+def guard.StoreKind.Insts.CoreCloneClone.clone
+  (self : guard.StoreKind) : RustM guard.StoreKind := do
+  ok self
+
+/-- Trait implementation: [variant_core::guard::{impl core::clone::Clone for variant_core::guard::StoreKind}]
+    Source: 'src/guard.rs', lines 21:9-21:14 -/
+@[reducible]
+impl_def guard.StoreKind.Insts.CoreCloneClone : core.clone.Clone
+  guard.StoreKind := {
+  clone := guard.StoreKind.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    guard.StoreKind.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [variant_core::guard::{impl core::marker::Copy for variant_core::guard::StoreKind}]
+    Source: 'src/guard.rs', lines 21:16-21:20 -/
+@[reducible]
+def guard.StoreKind.Insts.CoreMarkerCopy : core.marker.Copy guard.StoreKind
+  := {
+  cloneCloneInst := guard.StoreKind.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [variant_core::guard::{impl core::marker::StructuralPartialEq for variant_core::guard::StoreKind}]
+    Source: 'src/guard.rs', lines 21:22-21:31 -/
+@[reducible]
+def guard.StoreKind.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq guard.StoreKind := {
+}
+
+/-- [variant_core::guard::{impl core::cmp::PartialEq<variant_core::guard::StoreKind> for variant_core::guard::StoreKind}::eq]:
+    Source: 'src/guard.rs', lines 21:22-21:31
+    Visibility: public -/
+def guard.StoreKind.Insts.CoreCmpPartialEqStoreKind.eq
+  (self : guard.StoreKind) (other : guard.StoreKind) : RustM Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [variant_core::guard::{impl core::cmp::PartialEq<variant_core::guard::StoreKind> for variant_core::guard::StoreKind}]
+    Source: 'src/guard.rs', lines 21:22-21:31 -/
+@[reducible]
+impl_def guard.StoreKind.Insts.CoreCmpPartialEqStoreKind : core.cmp.PartialEq
+  guard.StoreKind guard.StoreKind := {
+  eq := guard.StoreKind.Insts.CoreCmpPartialEqStoreKind.eq
+  ne := core.cmp.PartialEq.ne.default
+    guard.StoreKind.Insts.CoreCmpPartialEqStoreKind
+}
+
+/-- Trait implementation: [variant_core::guard::{impl core::cmp::Eq for variant_core::guard::StoreKind}]
+    Source: 'src/guard.rs', lines 21:33-21:35 -/
+@[reducible]
+impl_def guard.StoreKind.Insts.CoreCmpEq : core.cmp.Eq guard.StoreKind := {
+  PartialEqInst := guard.StoreKind.Insts.CoreCmpPartialEqStoreKind
+}
+
+/-- [variant_core::guard::store_requires_smc_guard]:
+    Source: 'src/guard.rs', lines 33:0-38:1
+    Visibility: public -/
+def guard.store_requires_smc_guard (kind : guard.StoreKind) : RustM Bool := do
+  match kind with
+  | guard.StoreKind.Data => ok false
+  | guard.StoreKind.Poke => ok true
+  | guard.StoreKind.Mutate => ok true
+  | guard.StoreKind.Viral => ok true
+  | guard.StoreKind.Hook => ok true
+
+/-- [variant_core::guard::reg_index]:
+    Source: 'src/guard.rs', lines 42:0-44:1
+    Visibility: public -/
+def guard.reg_index (imm : Std.U8) : RustM Std.U8 := do
+  ok (imm &&& 15#u8)
+
+/-- [variant_core::guard::is_hw_pinned_reg]:
+    Source: 'src/guard.rs', lines 48:0-50:1
+    Visibility: public -/
+def guard.is_hw_pinned_reg (idx : Std.U8) : RustM Bool := do
+  let i ← lift (idx &&& 15#u8)
+  ok (i < 4#u8)
+
+/-- [variant_core::guard::reg_ctx_offset]:
+    Source: 'src/guard.rs', lines 54:0-56:1
+    Visibility: public -/
+def guard.reg_ctx_offset (idx : Std.U8) : RustM Std.U64 := do
+  let i ← lift (idx &&& 15#u8)
+  let i1 ← lift (UScalar.cast .U64 i)
+  let i2 ← i1 * 8#u64
+  guard.VMCTX_REGS_OFFSET + i2
+
 /-- [variant_core::guard::store_may_overlap_region]:
-    Source: 'src/guard.rs', lines 17:0-22:1
+    Source: 'src/guard.rs', lines 65:0-70:1
     Visibility: public -/
 def guard.store_may_overlap_region
   (addr : Std.U64) (width : Std.U64) (base : Std.U64) (size : Std.U64) :
@@ -262,14 +368,14 @@ def guard.store_may_overlap_region
   ok (rel < i)
 
 /-- [variant_core::guard::store_may_overlap_vmctx]:
-    Source: 'src/guard.rs', lines 27:0-29:1
+    Source: 'src/guard.rs', lines 75:0-77:1
     Visibility: public -/
 def guard.store_may_overlap_vmctx
   (addr : Std.U64) (width : Std.U64) (ctx_base : Std.U64) : RustM Bool := do
   guard.store_may_overlap_region addr width ctx_base guard.VMCTX_SIZE
 
 /-- [variant_core::guard::is_guard_free_heap_store]:
-    Source: 'src/guard.rs', lines 35:0-42:1
+    Source: 'src/guard.rs', lines 83:0-90:1
     Visibility: public -/
 def guard.is_guard_free_heap_store
   (off : Std.U64) (width : Std.U64) (heap_size : Std.U64)
@@ -285,7 +391,7 @@ def guard.is_guard_free_heap_store
     else ok false
 
 /-- [variant_core::guard::interval_disjoint]:
-    Source: 'src/guard.rs', lines 48:0-50:1
+    Source: 'src/guard.rs', lines 96:0-98:1
     Visibility: public -/
 def guard.interval_disjoint
   (lo : Std.U64) (hi : Std.U64) (base : Std.U64) (size : Std.U64) :
@@ -297,13 +403,13 @@ def guard.interval_disjoint
        ok (lo >= i)
 
 /-- [variant_core::guard::MAX_HOIST_SPAN]
-    Source: 'src/guard.rs', lines 54:0-54:44
+    Source: 'src/guard.rs', lines 102:0-102:44
     Visibility: public -/
 @[global_simps, irreducible]
 def guard.MAX_HOIST_SPAN : Std.U64 := 1073741824#u64
 
 /-- [variant_core::guard::strided_loop_guard]:
-    Source: 'src/guard.rs', lines 62:0-79:1
+    Source: 'src/guard.rs', lines 110:0-127:1
     Visibility: public -/
 def guard.strided_loop_guard
   (ptr0 : Std.U64) («end» : Std.U64) (stride : Std.U64) (ctx_base : Std.U64)
@@ -337,7 +443,7 @@ def guard.strided_loop_guard
     else ok false
 
 /-- [variant_core::guard::two_ptr_swap_guard]:
-    Source: 'src/guard.rs', lines 87:0-101:1
+    Source: 'src/guard.rs', lines 135:0-149:1
     Visibility: public -/
 def guard.two_ptr_swap_guard
   (lo : Std.U64) (hi : Std.U64) (ctx_base : Std.U64) (code_base : Std.U64)
@@ -463,29 +569,81 @@ def guard.two_ptr_swap_guard
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_SYS : Std.U64 := 19#u64
 
+/-- [variant_core::PRIM_HOOK]
+    Source: 'src/lib.rs', lines 28:0-28:30
+    Visibility: public -/
+@[global_simps, irreducible] def PRIM_HOOK : Std.U64 := 20#u64
+
+/-- [variant_core::PRIM_REG_GET]
+    Source: 'src/lib.rs', lines 29:0-29:33
+    Visibility: public -/
+@[global_simps, irreducible] def PRIM_REG_GET : Std.U64 := 21#u64
+
+/-- [variant_core::PRIM_REG_PUT]
+    Source: 'src/lib.rs', lines 30:0-30:33
+    Visibility: public -/
+@[global_simps, irreducible] def PRIM_REG_PUT : Std.U64 := 22#u64
+
+/-- [variant_core::PRIM_OVER]
+    Source: 'src/lib.rs', lines 31:0-31:30
+    Visibility: public -/
+@[global_simps, irreducible] def PRIM_OVER : Std.U64 := 23#u64
+
+/-- [variant_core::PRIM_POKE]
+    Source: 'src/lib.rs', lines 32:0-32:30
+    Visibility: public -/
+@[global_simps, irreducible] def PRIM_POKE : Std.U64 := 24#u64
+
+/-- [variant_core::PRIM_TO_R]
+    Source: 'src/lib.rs', lines 33:0-33:30
+    Visibility: public -/
+@[global_simps, irreducible] def PRIM_TO_R : Std.U64 := 25#u64
+
+/-- [variant_core::PRIM_FROM_R]
+    Source: 'src/lib.rs', lines 34:0-34:32
+    Visibility: public -/
+@[global_simps, irreducible] def PRIM_FROM_R : Std.U64 := 26#u64
+
 /-- [variant_core::PRIM_LIMIT]
-    Source: 'src/lib.rs', lines 29:0-29:31
+    Source: 'src/lib.rs', lines 36:0-36:31
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_LIMIT : Std.U64 := 32#u64
 
+/-- [variant_core::NUM_REGS]
+    Source: 'src/lib.rs', lines 37:0-37:31
+    Visibility: public -/
+@[global_simps, irreducible] def NUM_REGS : Std.Usize := 16#usize
+
+/-- [variant_core::HW_REG_COUNT]
+    Source: 'src/lib.rs', lines 38:0-38:34
+    Visibility: public -/
+@[global_simps, irreducible] def HW_REG_COUNT : Std.Usize := 4#usize
+
+/-- [variant_core::REG_INDEX_MASK]
+    Source: 'src/lib.rs', lines 39:0-39:36
+    Visibility: public -/
+@[global_simps, irreducible] def REG_INDEX_MASK : Std.U8 := 15#u8
+
 /-- [variant_core::DEFAULT_OPS]
-    Source: 'src/lib.rs', lines 31:0-53:2
+    Source: 'src/lib.rs', lines 41:0-70:2
     Visibility: public -/
 @[global_simps, irreducible]
 def DEFAULT_OPS : RustM (Slice (Std.U8 × Std.U64)) :=
   core.array.Array.as_slice
-    (Array.make 21#usize [
+    (Array.make 28#usize [
       (0#u8, PRIM_NOP), (46#u8, PRIM_NOP), (35#u8, PRIM_LIT8), (45#u8,
       PRIM_SUB), (94#u8, PRIM_XOR), (38#u8, PRIM_AND), (62#u8, PRIM_SHIFT),
       (64#u8, PRIM_LOAD8), (33#u8, PRIM_STORE8), (91#u8, PRIM_LOAD64), (93#u8,
       PRIM_STORE64), (36#u8, PRIM_HERE), (37#u8, PRIM_CTX), (109#u8,
       PRIM_MUTATE), (118#u8, PRIM_VIRAL), (106#u8, PRIM_JUMP), (59#u8,
       PRIM_RET), (100#u8, PRIM_DUP), (120#u8, PRIM_SWAP), (112#u8, PRIM_DROP),
-      (126#u8, PRIM_SYS)
+      (126#u8, PRIM_SYS), (107#u8, PRIM_HOOK), (114#u8, PRIM_REG_GET), (119#u8,
+      PRIM_REG_PUT), (111#u8, PRIM_OVER), (113#u8, PRIM_POKE), (116#u8,
+      PRIM_TO_R), (102#u8, PRIM_FROM_R)
       ])
 
 /-- [variant_core::is_primitive_entry]:
-    Source: 'src/lib.rs', lines 58:0-60:1
+    Source: 'src/lib.rs', lines 75:0-77:1
     Visibility: public -/
 def is_primitive_entry (ivt_entry : Std.U64) : RustM Bool := do
   ok (ivt_entry < PRIM_LIMIT)
@@ -624,6 +782,59 @@ def semantics.eval_binary_op
   | semantics.StackOp.Dup => ok tos
   | semantics.StackOp.Swap => ok tos
   | semantics.StackOp.Drop => ok tos
+
+/-- [variant_core::semantics::reg4_get]:
+    Source: 'src/semantics.rs', lines 71:0-78:1
+    Visibility: public -/
+def semantics.reg4_get
+  (r0 : Std.U64) (r1 : Std.U64) (r2 : Std.U64) (r3 : Std.U64) (idx : Std.U8) :
+  RustM Std.U64
+  := do
+  let i ← lift (idx &&& 3#u8)
+  match i with
+  | 0#uscalar => ok r0
+  | 1#uscalar => ok r1
+  | 2#uscalar => ok r2
+  | _ => ok r3
+
+/-- [variant_core::semantics::reg4_put]:
+    Source: 'src/semantics.rs', lines 82:0-96:1
+    Visibility: public -/
+def semantics.reg4_put
+  (r0 : Std.U64) (r1 : Std.U64) (r2 : Std.U64) (r3 : Std.U64) (idx : Std.U8)
+  (val : Std.U64) :
+  RustM (Std.U64 × Std.U64 × Std.U64 × Std.U64)
+  := do
+  let i ← lift (idx &&& 3#u8)
+  match i with
+  | 0#uscalar => ok (val, r1, r2, r3)
+  | 1#uscalar => ok (r0, val, r2, r3)
+  | 2#uscalar => ok (r0, r1, val, r3)
+  | _ => ok (r0, r1, r2, val)
+
+/-- [variant_core::semantics::reg4_add_imm]:
+    Source: 'src/semantics.rs', lines 100:0-110:1
+    Visibility: public -/
+def semantics.reg4_add_imm
+  (r0 : Std.U64) (r1 : Std.U64) (r2 : Std.U64) (r3 : Std.U64) (idx : Std.U8)
+  (k : Std.U64) :
+  RustM (Std.U64 × Std.U64 × Std.U64 × Std.U64)
+  := do
+  let cur ← semantics.reg4_get r0 r1 r2 r3 idx
+  let i ← core.num.U64.wrapping_add cur k
+  semantics.reg4_put r0 r1 r2 r3 idx i
+
+/-- [variant_core::semantics::reg4_sub_imm]:
+    Source: 'src/semantics.rs', lines 114:0-124:1
+    Visibility: public -/
+def semantics.reg4_sub_imm
+  (r0 : Std.U64) (r1 : Std.U64) (r2 : Std.U64) (r3 : Std.U64) (idx : Std.U8)
+  (k : Std.U64) :
+  RustM (Std.U64 × Std.U64 × Std.U64 × Std.U64)
+  := do
+  let cur ← semantics.reg4_get r0 r1 r2 r3 idx
+  let i ← core.num.U64.wrapping_sub cur k
+  semantics.reg4_put r0 r1 r2 r3 idx i
 
 /-- [variant_core::viral::{impl core::clone::Clone for variant_core::viral::CopyDir}::clone]:
     Source: 'src/viral.rs', lines 5:9-5:14

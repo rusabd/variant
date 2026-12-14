@@ -945,4 +945,160 @@ theorem two_ptr_swap_guard_sound
         exact signed_sub_msb_iff_lt_of_small_span lo' hi' (by omega) (by omega)
   · simp at hres
 
+/-! ## 10. Domain-Separated Store Model & Non-Aliasing VM Registers -/
+
+/-- Pure data stores (`!`, `]`) require zero SMC/IVT guards under the domain-separated model. -/
+theorem store_data_no_smc_guard :
+    guard.store_requires_smc_guard .Data = ok false := by
+  rfl
+
+/-- Every non-data mutation primitive (`q`, `m`, `v`, `k`) explicitly requires an SMC/IVT guard. -/
+theorem store_non_data_requires_guard (kind : guard.StoreKind) (hne : kind ≠ .Data) :
+    guard.store_requires_smc_guard kind = ok true := by
+  cases kind
+  · exact absurd rfl hne
+  · rfl
+  · rfl
+  · rfl
+  · rfl
+
+private lemma u8_and_15_lt (imm : Std.U8) : (imm &&& 15#u8).val < 16 := by
+  cases imm with | mk bv =>
+  dsimp only [UScalarTy.numBits] at bv
+  change (bv &&& 15#8).toNat < 16
+  have h : BitVec.ult (bv &&& 15#8) 16#8 = true := by bv_decide
+  simpa [BitVec.ult] using h
+
+/-- Immediate register index masking always yields a valid slot in `0..16`. -/
+theorem reg_index_bounded (imm : Std.U8) :
+    ∃ r : Std.U8, guard.reg_index imm = ok r ∧ r.val < 16 :=
+  ⟨imm &&& 15#u8, rfl, u8_and_15_lt imm⟩
+
+/-- Every VM register slot `ctx.regs[idx & 15]` maps strictly inside `[2112, 2240)`,
+    8-byte aligned, and strictly disjoint from the `VmCtx` header + IVT region `[0, 2112)`. -/
+theorem reg_ctx_offset_in_regs_region (idx : Std.U8) :
+    ∃ off : Std.U64,
+      guard.reg_ctx_offset idx = ok off ∧
+      2112 ≤ off.val ∧
+      off.val + 8 ≤ 2240 ∧
+      off.val % 8 = 0 := by
+  have hmask : (idx &&& 15#u8).val < 16 := u8_and_15_lt idx
+  have hcast : (UScalar.cast .U64 (idx &&& 15#u8)).val = (idx &&& 15#u8).val := by
+    cases idx with | mk bv =>
+    dsimp only [UScalarTy.numBits] at bv
+    change ((bv &&& 15#8).setWidth 64).toNat = (bv &&& 15#8).toNat
+    rw [BitVec.toNat_setWidth]
+    have hlt : (bv &&& 15#8).toNat < 2 ^ 64 := by
+      have := (bv &&& 15#8).isLt; omega
+    exact Nat.mod_eq_of_lt hlt
+  have h8val : (8#u64).val = 8 := by decide
+  have hmul_lt : (UScalar.cast .U64 (idx &&& 15#u8)).val * (8#u64).val < 2 ^ 64 := by
+    rw [hcast, h8val]; omega
+  have hmul_ok :
+      (UScalar.cast .U64 (idx &&& 15#u8)) * 8#u64 =
+      ok ⟨(UScalar.cast .U64 (idx &&& 15#u8)).bv * (8#u64).bv⟩ := by
+    simp only [HMul.hMul, UScalar.mul, UScalar.tryMk, UScalar.tryMkOpt, RustM.ofOption]
+    have hchk : UScalar.check_bounds .U64 (Mul.mul (UScalar.cast .U64 (idx &&& 15#u8)).val (8#u64).val) = true := by
+      simp only [UScalar.check_bounds, UScalarTy.numBits, decide_eq_true_eq]
+      exact hmul_lt
+    simp only [hchk, ↓reduceDIte]
+    apply congrArg ok
+    apply uscalar_ext
+    apply BitVec.eq_of_toNat_eq
+    dsimp only [UScalar.bv, UScalar.ofNatCore]
+    change (UScalar.cast .U64 (idx &&& 15#u8)).val * (8#u64).val =
+           ((UScalar.cast .U64 (idx &&& 15#u8)).bv * (8#u64).bv).toNat
+    rw [BitVec.toNat_mul]
+    exact (Nat.mod_eq_of_lt hmul_lt).symm
+  let prod : Std.U64 := ⟨(UScalar.cast .U64 (idx &&& 15#u8)).bv * (8#u64).bv⟩
+  have hprod_val : prod.val = (idx &&& 15#u8).val * 8 := by
+    change ((UScalar.cast .U64 (idx &&& 15#u8)).bv * (8#u64).bv).toNat = (idx &&& 15#u8).val * 8
+    rw [BitVec.toNat_mul]
+    change ((UScalar.cast .U64 (idx &&& 15#u8)).val * (8#u64).val) % 2 ^ 64 = (idx &&& 15#u8).val * 8
+    rw [Nat.mod_eq_of_lt hmul_lt, hcast, h8val]
+  have hbase_val : guard.VMCTX_REGS_OFFSET.val = 2112 := by
+    unfold guard.VMCTX_REGS_OFFSET; decide
+  have hadd_lt : guard.VMCTX_REGS_OFFSET.val + prod.val < 2 ^ 64 := by omega
+  have hadd_ok := u64_add_ok_of_lt guard.VMCTX_REGS_OFFSET prod hadd_lt
+  let off : Std.U64 := ⟨guard.VMCTX_REGS_OFFSET.bv + prod.bv⟩
+  have hoff_val : off.val = 2112 + (idx &&& 15#u8).val * 8 := by
+    change (guard.VMCTX_REGS_OFFSET.bv + prod.bv).toNat = 2112 + (idx &&& 15#u8).val * 8
+    rw [BitVec.toNat_add]
+    have hb : guard.VMCTX_REGS_OFFSET.bv.toNat = 2112 := by
+      unfold guard.VMCTX_REGS_OFFSET; decide
+    rw [hb, show prod.bv.toNat = (idx &&& 15#u8).val * 8 from hprod_val]
+    exact Nat.mod_eq_of_lt (by omega)
+  refine ⟨off, ?_, by omega, by omega, by omega⟩
+  simp only [guard.reg_ctx_offset, lift, bind_ok, hmul_ok]
+  exact hadd_ok
+
+private lemma u8_and_3_cases (idx : Std.U8) :
+    (idx &&& 3#u8) = 0#u8 ∨ (idx &&& 3#u8) = 1#u8 ∨
+    (idx &&& 3#u8) = 2#u8 ∨ (idx &&& 3#u8) = 3#u8 := by
+  cases idx with | mk bv =>
+  dsimp only [UScalarTy.numBits] at bv
+  have h : (bv &&& 3#8) = 0#8 ∨ (bv &&& 3#8) = 1#8 ∨ (bv &&& 3#8) = 2#8 ∨ (bv &&& 3#8) = 3#8 := by
+    bv_decide
+  rcases h with h | h | h | h
+  · left; exact uscalar_ext h
+  · right; left; exact uscalar_ext h
+  · right; right; left; exact uscalar_ext h
+  · right; right; right; exact uscalar_ext h
+
+private lemma reg4_get_eq (r0 r1 r2 r3 : Std.U64) (idx : Std.U8) :
+    semantics.reg4_get r0 r1 r2 r3 idx =
+    ok (if idx &&& 3#u8 = 0#u8 then r0
+        else if idx &&& 3#u8 = 1#u8 then r1
+        else if idx &&& 3#u8 = 2#u8 then r2
+        else r3) := by
+  rcases u8_and_3_cases idx with h | h | h | h <;>
+    (simp [semantics.reg4_get, lift, h, bind_ok]; rfl)
+
+private lemma reg4_put_eq (r0 r1 r2 r3 val : Std.U64) (idx : Std.U8) :
+    semantics.reg4_put r0 r1 r2 r3 idx val =
+    ok (if idx &&& 3#u8 = 0#u8 then (val, r1, r2, r3)
+        else if idx &&& 3#u8 = 1#u8 then (r0, val, r2, r3)
+        else if idx &&& 3#u8 = 2#u8 then (r0, r1, val, r3)
+        else (r0, r1, r2, val)) := by
+  rcases u8_and_3_cases idx with h | h | h | h <;>
+    (simp [semantics.reg4_put, lift, h, bind_ok]; rfl)
+
+/-- Read-after-write on hardware-pinned VM registers `r0..r3`: writing `val` to `i` and reading `i` returns `val`. -/
+theorem reg4_read_after_write (r0 r1 r2 r3 val : Std.U64) (idx : Std.U8) :
+    (do let (a0, a1, a2, a3) ← semantics.reg4_put r0 r1 r2 r3 idx val
+        semantics.reg4_get a0 a1 a2 a3 idx) = ok val := by
+  rcases u8_and_3_cases idx with h | h | h | h <;>
+    simp [reg4_put_eq, reg4_get_eq, h, bind_ok]
+
+/-- Non-interference on hardware-pinned VM registers `r0..r3`: writing slot `i` never modifies any other slot `j`. -/
+theorem reg4_non_interference (r0 r1 r2 r3 val : Std.U64) (i j : Std.U8)
+    (hne : (i &&& 3#u8) ≠ (j &&& 3#u8)) :
+    (do let (a0, a1, a2, a3) ← semantics.reg4_put r0 r1 r2 r3 i val
+        semantics.reg4_get a0 a1 a2 a3 j) = semantics.reg4_get r0 r1 r2 r3 j := by
+  rcases u8_and_3_cases i with hi | hi | hi | hi <;>
+  rcases u8_and_3_cases j with hj | hj | hj | hj <;>
+    first
+    | (rw [hi, hj] at hne; exact absurd rfl hne)
+    | simp [reg4_put_eq, reg4_get_eq, hi, hj, bind_ok]
+
+/-- Fused JIT peephole `r i # k + w i` (`add hw_reg, k`) is bit-exact with Variant's `eval_add_from_sub`. -/
+theorem reg4_add_imm_equiv (r0 r1 r2 r3 k : Std.U64) (idx : Std.U8) :
+    (do let cur ← semantics.reg4_get r0 r1 r2 r3 idx
+        let sum ← alu.eval_add_from_sub cur k
+        semantics.reg4_put r0 r1 r2 r3 idx sum) =
+    semantics.reg4_add_imm r0 r1 r2 r3 idx k := by
+  rcases u8_and_3_cases idx with h | h | h | h <;>
+    simp only [semantics.reg4_add_imm, semantics.reg4_get, semantics.reg4_put,
+          eval_add_from_sub_eq, wrapping_add_u64_eq, lift, h, bind_ok]
+
+/-- Fused JIT peephole `r i # k - w i` (`sub hw_reg, k`) is bit-exact with Variant's `eval_sub`. -/
+theorem reg4_sub_imm_equiv (r0 r1 r2 r3 k : Std.U64) (idx : Std.U8) :
+    (do let cur ← semantics.reg4_get r0 r1 r2 r3 idx
+        let diff ← alu.eval_sub cur k
+        semantics.reg4_put r0 r1 r2 r3 idx diff) =
+    semantics.reg4_sub_imm r0 r1 r2 r3 idx k := by
+  rcases u8_and_3_cases idx with h | h | h | h <;>
+    simp only [semantics.reg4_sub_imm, semantics.reg4_get, semantics.reg4_put,
+          eval_sub_eq, wrapping_sub_u64_eq, lift, h, bind_ok]
+
 end VariantCore.Verification

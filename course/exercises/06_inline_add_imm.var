@@ -8,7 +8,7 @@
 j {->main}
 
 :add_imm
-  // TODO: read inline byte via `% [ [ @`, add to TOS, patch `*rp += 1`, return
+  // TODO: pop return address via `f`, push `ra + 1` via `d # 1 + t`, read inline byte via `@`, add (`+`), return
   ;
 
 :main

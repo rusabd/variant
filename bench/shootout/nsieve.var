@@ -1,30 +1,23 @@
 // Shootout Benchmark 1: nsieve (Sieve of Eratosthenes)
-// Computes nsieve(10000<<8) + nsieve(10000<<7) + nsieve(10000<<6) using raw mmap memory (~3/~4).
+// Computes nsieve(10000<<8) + nsieve(10000<<7) + nsieve(10000<<6) using raw mmap memory (~3/~4)
+// and non-aliasing hardware-pinned VM registers (r0..r3 -> x86-64 R8..R11, r4 -> L1).
 \include("../../examples/forth.var")
 
-// Make `hp` a 1-byte word pushing heap_base (5 bytes -> 1 byte per use!)
-\word hp ( % # 40 + [ )
-
-// Scratch globals in heap[0..40]:
-//   hp + 0  : flags (raw mmap ptr)
-//   hp + 8  : end   (flags + m)
-//   hp + 16 : count (prime count)
-//   hp + 24 : i     (stride / outer index)
-//   hp + 32 : m     (size in bytes for munmap)
-\macro G_FLAGS ( hp )
-\macro G_END   ( hp # 8 add )
-\macro G_CNT   ( hp # 16 add )
-\macro G_I     ( hp # 24 add )
-\macro G_M     ( hp # 32 add )
+// Non-aliasing VM register assignment:
+//   r 0 (R8)  : flags (raw mmap ptr)
+//   r 1 (R9)  : end   (flags + m)
+//   r 2 (R10) : count (prime count)
+//   r 3 (R11) : i     (stride / outer index)
+//   r 4 (L1)  : m     (size in bytes for munmap)
 
 // Inner marking loop: steps raw pointer `ptr = flags + 2*i` by stride `i` while `ptr < end`
 \word mark_multiples (
-  G_FLAGS ld64 G_I ld64 dup add add     // ( ptr = flags + 2*i )
-  dup G_END ld64 lt if
+  r 0 r 3 dup add add                   // ( ptr = flags + 2*i )
+  dup r 1 lt if
     begin
-      # 1 over st8                      // *ptr = 1
-      G_I ld64 add                      // ptr += i
-      dup G_END ld64 lt not             // exit when !(ptr < end)
+      # 1 over st8                      // *ptr = 1 (guard-free pure data store!)
+      r 3 add                           // ptr += i
+      dup r 1 lt not                    // exit when !(ptr < end)
     until
   then
   drop
@@ -33,26 +26,26 @@
 // Outer loop: scan i = 2..m
 \word sieve_loop (
   begin
-    G_FLAGS ld64 G_I ld64 add ld8       // flags[i]
+    r 0 r 3 add ld8                     // flags[i] (1-insn SIB load `[r8 + r11]`)
     # 1 lt if                           // if flags[i] == 0 (prime!)
-      G_CNT ld64 # 1 add G_CNT st64     // count++
+      r 2 # 1 add w 2                   // count++ (1-insn `add r10, 1`)
       mark_multiples
     then
-    G_I ld64 # 1 add dup G_I st64       // i++
-    G_M ld64 lt not                     // exit when !(i < m)
+    r 3 # 1 add dup w 3                 // i++
+    r 4 lt not                          // exit when !(i < m)
   until
 )
 
 // nsieve(m): ( m -- count )
 \word nsieve (
-  dup G_M st64                          // G_M = m
-  dup # 3 ~ dup G_FLAGS st64            // flags = mmap(m) (zeroed: 0 = prime)
-  add G_END st64                        // G_END = flags + m
-  # 0 G_CNT st64                        // count = 0
-  # 2 G_I st64                          // i = 2
+  dup w 4                               // r4 = m
+  dup # 3 ~ dup w 0                     // r0 = flags = mmap(m) (zeroed: 0 = prime)
+  add w 1                               // r1 = end = flags + m
+  # 0 w 2                               // r2 = count = 0
+  # 2 w 3                               // r3 = i = 2
   sieve_loop
-  G_FLAGS ld64 G_M ld64 # 4 ~ drop      // munmap(flags, m)
-  G_CNT ld64
+  r 0 r 4 # 4 ~ drop                    // munmap(flags, m)
+  r 2
 )
 
 // Run Shootout n=8: m = 2560000, 1280000, 640000; leave total prime sum on stack

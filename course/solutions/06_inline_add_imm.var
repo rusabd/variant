@@ -4,9 +4,9 @@
 j {->main}
 
 :add_imm
-  % [ [ @                       // read inline byte at *rp
+  f d # 1 + t                   // pop *rp, push (*rp + 1) back to rstack
+  @                             // read inline byte at old *rp
   +                             // add to TOS
-  % [ [ # 1 + % [ ]             // advance *rp past the inline byte
   ;
 
 :main

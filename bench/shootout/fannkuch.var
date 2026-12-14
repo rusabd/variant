@@ -4,102 +4,95 @@
 
 \word hp ( % # 40 + [ )
 
-// Memory layout in heap_base:
-//   hp + 0  : max_flips  (u64)
-//   hp + 8  : checksum   (i64)
-//   hp + 16 : perm_count (u64)
-//   hp + 24 : r          (u64)
-//   hp + 32 : flips      (u64)
-//   hp + 40 : lo / tmp   (u64)
-//   hp + 48 : hi         (u64)
-//   hp + 56 : done flag  (u64: 0 or -1)
+// Non-aliasing VM register assignment:
+//   r 0 (R8)  : lo pointer (rev_prefix)
+//   r 1 (R9)  : hi pointer (rev_prefix)
+//   r 2 (R10) : flips
+//   r 3 (R11) : r (current permutation rank)
+//   r 4 (L1)  : max_flips
+//   r 5 (L1)  : checksum
+//   r 6 (L1)  : perm_count
+//   r 7 (L1)  : done flag (0 or -1)
+// Byte arrays in heap_base:
 //   hp + 64 : perm[0..15]  (16 bytes)
 //   hp + 80 : perm1[0..15] (16 bytes)
 //   hp + 96 : count[0..15] (16 bytes)
-\macro G_MAX    ( hp )
-\macro G_CHK    ( hp # 8 add )
-\macro G_PCNT   ( hp # 16 add )
-\macro G_R      ( hp # 24 add )
-\macro G_FLIPS  ( hp # 32 add )
-\macro G_LO     ( hp # 40 add )
-\macro G_HI     ( hp # 48 add )
-\macro G_DONE   ( hp # 56 add )
 \macro A_PERM   ( hp # 64 add )
 \macro A_PERM1  ( hp # 80 add )
 \macro A_COUNT  ( hp # 96 add )
 
-// Reverse perm[0..=k] in place using raw pointers G_LO and G_HI
+// Reverse perm[0..=k] in place using hardware-pinned registers r0 (lo) and r1 (hi)
 \word rev_prefix (
-  A_PERM dup G_LO st64          // G_LO = perm
-  add G_HI st64                 // G_HI = perm + k
+  A_PERM dup w 0                // r0 = perm
+  add w 1                       // r1 = perm + k
   begin
-    G_LO ld64 G_HI ld64 lt
+    r 0 r 1 lt
   while
-    G_LO ld64 ld8               // ( *lo )
-    G_HI ld64 ld8               // ( *lo, *hi )
-    G_LO ld64 st8               // *lo = *hi
-    G_HI ld64 st8               // *hi = *lo
-    G_LO ld64 # 1 add G_LO st64
-    G_HI ld64 # 1 sub G_HI st64
+    r 0 ld8                     // ( *lo )
+    r 1 ld8                     // ( *lo, *hi )
+    r 0 st8                     // *lo = *hi (guard-free!)
+    r 1 st8                     // *hi = *lo (guard-free!)
+    r 0 # 1 add w 0             // r0++ (1-insn `add r8, 1`)
+    r 1 # 1 sub w 1             // r1-- (1-insn `sub r9, 1`)
   repeat
 )
 
 // Count flips for current perm1: copies perm1 -> perm via `v`, flips until perm[0] == 0
 \word do_flips (
   A_PERM1 A_PERM # 9 # 0 v              // memcpy(perm, perm1, 9)
-  # 0 G_FLIPS st64
+  # 0 w 2                               // flips = 0
   begin
     A_PERM ld8 dup # 0 gt               // ( k, k > 0 )
   while
     rev_prefix
-    G_FLIPS ld64 # 1 add G_FLIPS st64
+    r 2 # 1 add w 2                     // flips++ (1-insn `add r10, 1`)
   repeat
   drop                                  // drop final k == 0
 )
 
 // Update max_flips and alternating checksum
 \word update_stats (
-  G_FLIPS ld64 G_MAX ld64 gt if
-    G_FLIPS ld64 G_MAX st64
+  r 2 r 4 gt if
+    r 2 w 4
   then
-  G_PCNT ld64 # 1 and # 1 lt if         // (perm_count & 1) == 0 -> += flips
-    G_CHK ld64 G_FLIPS ld64 add G_CHK st64
+  r 6 # 1 and # 1 lt if                 // (perm_count & 1) == 0 -> += flips
+    r 5 r 2 add w 5
   else
-    G_CHK ld64 G_FLIPS ld64 sub G_CHK st64
+    r 5 r 2 sub w 5
   then
-  G_PCNT ld64 # 1 add G_PCNT st64
+  r 6 # 1 add w 6
 )
 
 // Fill count[r-1] = r while r > 1
 \word fill_count (
   begin
-    G_R ld64 # 1 gt
+    r 3 # 1 gt
   while
-    G_R ld64 dup # 1 sub A_COUNT add st8
-    G_R ld64 # 1 sub G_R st64
+    r 3 dup # 1 sub A_COUNT add st8
+    r 3 # 1 sub w 3
   repeat
 )
 
 // Rotate perm1[0..=r] left by 1, decrement count[r], return done mask (-1 if count[r]>0 else 0)
 \word rotate_step (
   A_PERM1 ld8                           // save p0 = perm1[0]
-  A_PERM1 # 1 add A_PERM1 G_R ld64 # 0 v // memmove(perm1, perm1+1, r)
-  A_PERM1 G_R ld64 add st8              // perm1[r] = p0
-  A_COUNT G_R ld64 add ld8 # 1 sub      // c = count[r] - 1
-  dup A_COUNT G_R ld64 add st8          // count[r] = c
+  A_PERM1 # 1 add A_PERM1 r 3 # 0 v     // memmove(perm1, perm1+1, r)
+  A_PERM1 r 3 add st8                   // perm1[r] = p0
+  A_COUNT r 3 add ld8 # 1 sub           // c = count[r] - 1
+  dup A_COUNT r 3 add st8               // count[r] = c
   # 0 gt if
     # 0 # 1 sub                         // count[r] > 0 -> break
   else
-    G_R ld64 # 1 add G_R st64           // r++
+    r 3 # 1 add w 3                     // r++
     # 0                                 // continue
   then
 )
 
-// Advance perm1 to next permutation (sets G_DONE = -1 when r == 9)
+// Advance perm1 to next permutation (sets r7 = -1 when r == 9)
 \word next_perm (
   begin
-    G_R ld64 # 8 gt if                  // r == 9 -> all permutations done!
-      # 0 # 1 sub G_DONE st64
+    r 3 # 8 gt if                       // r == 9 -> all permutations done!
+      # 0 # 1 sub w 7
       # 0 # 1 sub                       // exit inner loop
     else
       rotate_step
@@ -107,12 +100,12 @@
   until
 )
 
-// Initialize perm1[0..9] = 0..8 and globals
-# 0 G_MAX st64
-# 0 G_CHK st64
-# 0 G_PCNT st64
-# 9 G_R st64
-# 0 G_DONE st64
+// Initialize perm1[0..9] = 0..8 and registers
+# 0 w 4                                 // max_flips = 0
+# 0 w 5                                 // checksum = 0
+# 0 w 6                                 // perm_count = 0
+# 9 w 3                                 // r = 9
+# 0 w 7                                 // done = 0
 # 0
 begin
   dup dup A_PERM1 add st8               // perm1[i] = i
@@ -126,9 +119,9 @@ begin
   do_flips
   update_stats
   next_perm
-  G_DONE ld64
+  r 7
 until
 
 // Leave packed result: (checksum << 16) | max_flips
-G_CHK ld64 # 16 shl G_MAX ld64 xor
+r 5 # 16 shl r 4 xor
 ;

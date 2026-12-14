@@ -23,13 +23,15 @@
 \macro ctx   ( % )
 \macro heap  ( % # 40 + [ )
 \macro ret   ( ; )
+\macro over  ( o )
+\macro hook  ( k )
+\macro poke  ( q )
+\macro tor   ( t )
+\macro fromr ( f )
 
 // Forth-style signed comparisons: -1 = TRUE, 0 = FALSE
 \macro lt    ( - # 63 > )
 \macro gt    ( x - # 63 > )
-
-// Standard `over` (a b -- a b a) as a fast 1-byte auto-hooked word
-\word over   ( % # 8 + [ # 8 - [ )
 
 // --- Bootstrap compile-time meta VM helpers ---
 // Inside meta_vm:

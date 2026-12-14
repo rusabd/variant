@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use crate::vm::{HaltReason, Vm};
 
 const WORD_SLOT_START: u8 = 0x80;
-const WORD_SLOT_END: u8 = 0xF7; // (8 + slot) <= 255 -> fits in single `#` byte!
+const WORD_SLOT_END: u8 = 0xFE; // 127 auto-allocated slots via native `k` (Hook) primitive
 const META_BUF_OFFSET: usize = 64;
 const META_STEP_LIMIT: u64 = 10_000_000;
 
@@ -567,35 +567,16 @@ impl Assembler {
                         }
                         chunk.out[jmp_pos + 1] = body_len as u8;
 
-                        // Position-independent hook installer using core ops only:
+                        // Position-independent hook installer using native `k` (Hook) primitive:
                         //   &body_start = $ - ((install + 1) - body_start)
-                        //   &ctx.ivt[slot] = ctx + ((8 + slot) << 3)
-                        //   ]
+                        //   # <slot> k
                         let mut delta = (body_end + 1) - body_start;
                         chunk.emit_byte(b'$');
                         while delta > 255 {
                             chunk.emit_bytes(&[b'#', 255, b'-']);
                             delta -= 255;
                         }
-                        chunk.emit_bytes(&[b'#', delta as u8, b'-']);
-                        // % # 0 # (8 + slot) # 0 # 3 - > - - ]
-                        let shifted_slot = (8u16 + slot as u16) as u8;
-                        chunk.emit_bytes(&[
-                            b'%',
-                            b'#',
-                            0,
-                            b'#',
-                            shifted_slot,
-                            b'#',
-                            0,
-                            b'#',
-                            3,
-                            b'-',
-                            b'>',
-                            b'-',
-                            b'-',
-                            b']',
-                        ]);
+                        chunk.emit_bytes(&[b'#', delta as u8, b'-', b'#', slot, b'k']);
                     }
                     "meta_run" => {
                         let dir_line = line;

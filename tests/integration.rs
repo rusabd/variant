@@ -434,8 +434,8 @@ fn jit_invalidates_on_opcode_mutation_and_ivt_hooking() {
         :main
           $ # {$ - 1 - morph} - # 'M' H
           M                          // pushes 10 (slot is '.')
-          // Mutate compiled opcode byte :slot from '.' to ';'
-          # ';' $ # {$ - 1 - slot} - !
+          // Mutate compiled opcode byte :slot from '.' to ';' using explicit `q` (Poke)
+          # ';' $ # {$ - 1 - slot} - q
           M                          // pushes 7 (slot is now ';', returns early!)
           +                          // 10 + 7 = 17
         "#,
@@ -629,6 +629,46 @@ fn repl_persistent_metaprogramming_and_dict() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("[1] 42 (0x2a)"), "stdout:\n{}", stdout);
     assert!(stdout.contains("99 (0x63)"), "stdout:\n{}", stdout);
-    assert!(stdout.contains("triple(0x81)"), "stdout:\n{}", stdout);
+    assert!(stdout.contains("triple(0x80)"), "stdout:\n{}", stdout);
     assert!(stdout.contains("if"), "stdout:\n{}", stdout);
+}
+
+#[test]
+fn non_aliasing_registers_and_new_primitives_match_jit() {
+    // Tests k (Hook), r/w (VM registers r0..r15 including hardware-pinned r0..r3 and L1 r4..r15),
+    // o (Over), t/f (ToR/FromR), and q (Poke) across BOTH interpreter and JIT!
+    let src = r#"
+        \include("forth.var")
+        // Exercise hardware regs r0..r3 and L1 regs r4..r7 + fused add/sub/move/branch peepholes
+        # 10 w 0
+        # 20 w 1
+        # 100 w 5
+        r 0 # 5 add w 0          // r0 = 15
+        r 1 # 3 sub w 1          // r1 = 17
+        r 0 r 1 add w 2          // r2 = 32
+        r 5 r 2 add w 6          // r6 = 132
+        r 6 w 3                  // r3 = 132
+        // Exercise t/f (rstack) + o (over)
+        # 7 t # 40 # 2 o add add f add  // 40 + 2 + 40 + 7 = 89
+        r 3 add                  // 89 + 132 = 221
+        // Exercise loop with hardware registers r0 (i) and r1 (limit) and r2 (acc)
+        # 0 w 0
+        # 10 w 1
+        # 0 w 2
+        begin
+          r 0 r 1 lt
+        while
+          r 2 r 0 add w 2
+          r 0 # 1 add w 0
+        repeat
+        r 2 add                  // 221 + 45 = 266
+        ;
+    "#;
+    let (_, res_interp) = run_var(src);
+    assert_eq!(res_interp, HaltReason::Returned(Some(266)));
+    #[cfg(target_arch = "x86_64")]
+    {
+        let (_, _, res_jit) = run_var_jit(src);
+        assert_eq!(res_jit, HaltReason::Returned(Some(266)));
+    }
 }
