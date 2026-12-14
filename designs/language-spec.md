@@ -242,7 +242,7 @@ Variant executes raw binary files (`.vbin`) directly, and ships with a paired 1:
    - `\align(n)`: emits `0x00` bytes until current offset is a multiple of `n`.
    - `\include("path")`: textually splices another `.var` file relative to the current file.
    - `\macro name ( body... )`: defines a compile-time inline macro with automatic hygienic local labels. Invoked whenever identifier `name` appears in source.
-   - `\word name ( body... )`: defines a named subroutine, automatically allocates an unused IVT slot in `0x80..0xFE`, emits a position-independent hook installer (works without `std.var`), and binds `name` to emit that 1-byte opcode.
+   - `\word name ( body... )`: defines a named subroutine, automatically allocates an unused IVT slot in `0x80..0xF7` (capped at `0xF7` so `8 + slot <= 255` fits in a single `#` literal byte), emits a position-independent hook installer (works without `std.var`), and binds `name` to emit that 1-byte opcode.
    - `\meta_run ( variant_code... )`: executes Variant bytecode immediately in the persistent compile-time `meta_vm` (used to bootstrap compile-time helpers like `E` emit, `C` here, `P` patch).
    - `\meta name ( variant_code... )`: defines a Forth-style `IMMEDIATE` compile-time word executed by the embedded `meta_vm` whenever `name` is encountered during assembly. Inside `meta_vm`, `heap_base + 0` holds `here` (`u64`), `heap_base + 8` holds `out_ptr` (`heap_base + 64`), and `heap_base + 64..` holds the live output bytecode buffer (`out[0..here]`), allowing compile-time Variant code to emit bytes and backpatch earlier offsets (`if`/`else`/`then`, `begin`/`until`, etc.).
 8. **Identifiers & Single-Byte Opcodes**: An ASCII identifier `[A-Za-z_][A-Za-z0-9_]*` is first looked up in the active compile-time dictionary (`\meta`, `\macro`, `\word`). If found, it is expanded/executed; otherwise each character emits its exact ASCII byte 1:1 (preserving full compatibility with concatenated golfed opcodes like `%[[@&#1+%[[+%[];` and `xO+`).
@@ -254,28 +254,60 @@ Variant executes raw binary files (`.vbin`) directly, and ships with a paired 1:
 
 ---
 
-## 7. Rust Implementation Plan
+## 7. Implementation Architecture, JIT & Formal Verification
 
-### Crate Layout
+### Repository & Crate Layout
+
+Zero external third-party Rust crates are used; the main `variant` crate depends only on the local `#![forbid(unsafe_code)]` path crate `variant-core`.
 
 ```text
+variant-core/                 // Pure safe core semantics (#![forbid(unsafe_code)]), hax-verified
+  src/
+    lib.rs                    // Core primitive IDs (0..19), DEFAULT_OPS, is_primitive_entry
+    alu.rs                    // Wrapping subtraction & saturated/signed shift semantics
+    guard.rs                  // Unified VmCtx range check (2112 B) & heap_has_code guard elision
+    viral.rs                  // Overlap-safe copy direction & XOR-copy / XOR-in-place semantics
+    semantics.rs              // Pure stack/ALU model for verified JIT peephole & loop rewrites
+  proofs/lean/                // Auto-extracted via `cargo hax into lean` + Lean 4 proofs
+    VariantCore/Verification/ProofObligations.lean  // 32 sorry-free theorems (`lake build`)
 src/
-  main.rs     // CLI: `variant run [--jit]`, `variant asm`, `variant repl [--jit]`, `-e`
-  vm.rs       // VmCtx, IVT initialization, core dispatch loop, raw memory & stack operations
-  jit.rs      // x86-64 adaptive operand-live baseline JIT (RWX mmap, TOS caching, opcode bitmap)
-  sys.rs      // `~` host traps: POSIX read/write, mmap/munmap, raw syscall, dlopen/dlsym/ccall
-  asm.rs      // Two-pass `.var` zero-abstraction byte-assembler
+  lib.rs                      // Library exports (`asm`, `jit`, `sys`, `vm`)
+  main.rs                     // CLI (`run`, `asm`, `repl`, `-e`) + persistent REPL
+  vm.rs                       // VmCtx, mmap arenas, IVT initialization, interpreter dispatch loop
+  jit.rs                      // x86-64 optimizing JIT, SMC/IVT guards, hot-loop compilers, profiler
+  sys.rs                      // `~` host traps: POSIX read/write, mmap/munmap, raw syscall, dlopen/dlsym/ccall
+  asm.rs                      // Two-pass `.var` byte-assembler, `\macro`/`\word`, embedded `meta_vm`
+tests/
+  integration.rs              // 20 end-to-end tests (primitives, viral idioms, FFI, Forth, JIT parity)
 examples/
-  std.var     // Reusable extension hooks (`+`, `<`, `H`, `?`, `L`, `S`)
-  hello.var   // Hello world via `~` write
-  if_loop.var // Self-modifying `if` + inline mutable counter loop
-  poly.var    // Self-decrypting `\xor` payload using `v`
-  closure.var // Viral closure replication + mutation
-  ffi_strlen.var // Raw C FFI calling libc `strlen`
-  fib.var     // 31-byte self-modifying Fibonacci (`O`, `F`, `P`)
+  std.var                     // Reusable extension hooks (`+`, `<`, `H`, `?`, `L`, `S`)
+  forth.var                   // Forth-style metaprogramming library (`if`/`else`/`then`, `begin`/`until`, etc.)
+  hello.var                   // Hello world via `~` write
+  if_loop.var                 // Self-modifying `if` + inline mutable counter loop
+  poly.var                    // Self-decrypting `\xor` payload using `v`
+  closure.var                 // Viral closure replication + mutation
+  ffi_strlen.var              // Raw C FFI calling libc `strlen`
+  fib.var                     // 31-byte self-modifying Fibonacci (`O`, `F`, `P`)
+  fib_forth.var               // Readable Forth-style Fibonacci using `forth.var`
+course/
+  01..08-*.md                 // 8-lesson step-by-step interactive course
+  exercises/, solutions/      // Hands-on exercises and reference solutions
+  verify.py                   // Automated lesson verifier
+bench/
+  run.py, fib.{var,rs,go}     // Fibonacci benchmark harness (Variant vs Rust vs Go)
+  shootout/                   // Shootout suite (`nsieve`, `binary_trees`, `fannkuch`) + `run.py`
 ```
 
-### Interpreter Performance & Coherency Rules
+### CLI & Interactive REPL
+
+- **CLI commands**:
+  - `variant` / `variant repl [--jit] [--trace] [--load <file>]`
+  - `variant run <file> [--jit] [--profile] [--dump-jit] [--raw] [--trace] [--stack]`
+  - `variant asm <in.var> [-o <out.vbin>]`
+  - `variant -e <code> [--jit] [--profile] [--trace] [--stack]`
+- **REPL commands**: `/stack` (`/s`), `/ivt`, `/dict`, `/jit`, `/trace`, `/clear`, `/reset`, `/load <file>`, `/asm <code>`, `/mem <addr> [len]`, `/help` (`/h`), `/quit` (`/q`, `/exit`).
+
+### Interpreter Performance, Memory Arenas & Coherency Rules
 
 - **Dispatch loop**:
   ```rust
@@ -290,21 +322,32 @@ examples/
       }
   }
   ```
-- **Stack pointer coherency**: `ctx.sp` and `ctx.rp` live directly in `VmCtx` (pinned on the heap via `Box<VmCtx>`). Because `VmCtx` is hot in L1 cache, reads/writes to `ctx.sp`/`ctx.rp` cost ~1 cycle while guaranteeing **100% coherency** whenever user code directly mutates `ctx.rp`, `ctx.sp`, `*ctx.rp`, or `ctx.ivt` via raw `@`/`!`/`[`/`]`/`v`!
-- **Auto-vectorization of `v`**: Implemented with explicit non-overlapping / forward / backward byte loops using `slice::from_raw_parts_mut` when non-overlapping so LLVM vectorizes XOR-copy with SIMD instructions.
-- **Writable code buffer**: Programs are loaded into an `mmap`-backed (or `Vec<u8>`) RW buffer so self-modification (`m`, `v`, `!`, `]`) works natively without memory-protection faults.
-- **Debug trace mode (`--trace`)**: Optional separate cold dispatch path (so hot loop pays zero branching cost when tracing is off) that dumps `IP`, opcode byte, IVT target, and top of stacks.
+- **Memory arenas**: `Vm::new()` allocates `mmap`-backed RW buffers: a **4 MiB** code arena (`code_base`), a **1 MiB** scratch heap arena (`heap_base`, `heap_size`), and **8192-word** (+ 16-word guard) data and return stacks. Because the code arena is writable, self-modification (`m`, `v`, `!`, `]`) works natively without memory-protection faults.
+- **Stack pointer coherency**: `ctx.sp` and `ctx.rp` live directly in `VmCtx` (pinned via `Box<VmCtx>`). Because `VmCtx` is hot in L1 cache, reads/writes cost ~1 cycle while guaranteeing **100% coherency** whenever user code directly mutates `ctx.rp`, `ctx.sp`, `*ctx.rp`, or `ctx.ivt` via raw `@`/`!`/`[`/`]`/`v`.
+- **Auto-vectorization of `v`**: Implemented in `variant-core::viral` with explicit non-overlapping, forward, backward, and in-place loops so LLVM vectorizes XOR-copy with SIMD instructions.
+- **Debug trace mode (`--trace`)**: Separate cold dispatch path (zero branching cost when tracing is off) dumping `IP`, opcode byte, IVT target, and top of stacks.
 
-### Verification Plan
+### x86-64 Optimizing JIT (`src/jit.rs`)
 
-1. **Unit tests (`cargo test`)**:
-   - All 20 core primitives (wrapping sub, arithmetic/logical shift edge cases `>= 64`, unaligned 64-bit load/store, overlap-safe `v` forward/backward/in-place).
-   - Assembler tests (1:1 golfed output, label offsets `{->label}`, `{end - start}`, `{{u64}}`, `\xor`, `\pad`, `\align`, out-of-range error reporting).
-2. **End-to-end viral idiom tests**:
-   - Re-entrant self-modifying `if` inside a loop.
-   - Inline mutable counter stored in a `# 0` literal byte.
-   - Hooking `+`, `<`, `?`, `L` into the IVT and executing them as 1-byte opcodes.
-   - Core opcode hooking & chaining (wrapping `!` while forwarding to moved ID `7`).
-   - Polymorphic `\xor` self-decrypting & re-encrypting payload using `v`.
-   - Viral closure cloning + literal patching.
-   - Raw C FFI test via `~` (`dlopen(0)` + `dlsym("strlen")` + `ccall`).
+Activated with `--jit` (or `/jit` in REPL), executing compiled native code from an `mmap` RWX buffer while preserving exact Variant self-modifying and IVT-hooking semantics:
+
+- **Fixed register allocation**: `R12 = &mut VmCtx`, `R13 = sp`, `R14 = rp`, `R15 = ctx.heap_base`, `RBX = &mut JitRuntime`, `RBP = TOS` (top-of-stack cache, carried live across intra-block loop back-edges).
+- **SMC & IVT coherency guards**:
+  - Every dynamic store checks a **unified `VmCtx` range guard** (`addr - ctx < 2112`, covering both the 64-byte header and all 256 IVT entries) and triggers an out-of-line `ColdStub` / `jit_helper_check_store` when writing into `VmCtx` or compiled code pages (tracked via an executable-page bitmap).
+  - **Compile-time `heap_has_code == 0` specialization**: When no code has ever executed from the heap arena, proven-heap accesses (`hp [# off +] ! / ] / @ / [`) compile directly off `R15` with zero store-guard overhead; if execution ever jumps into the heap, `heap_has_code` flips to `1` and `flush_all()` invalidates all specialized blocks.
+- **Subroutine call/return optimization**: Native hardware RSB `call`/`ret 8` with return-cache fallback, straight-line `PRIM_RET` with out-of-line `ColdStub::RetEmpty`/`RetSlow`, and inlined `;` / `drop` skip tails for `forth.var` branches.
+- **Peepholes & specialized hot-loop compilers**:
+  - Immediate ALU/shift folding (`# k -`, `# k ^`, `# k &`, `# k s`, `# 0 -` negate, `dup ^` zero, `forth.var` conditional skip patterns).
+  - 8-byte fast path for `PRIM_VIRAL` (`v`) when length is 8 and key is 0.
+  - Closed-loop register-promoting 4× unrolled hot-loop compiler (`fib`), hoisted 4× unrolled strided byte-fill loop (`mark_multiples` / `nsieve`), and hoisted register-promoted two-pointer byte-swap loop (`rev_prefix` / `fannkuch`).
+- **Built-in profiler & disassembler (`--profile`, `--dump-jit`)**: 20 kHz `SIGPROF` sampling profiler + per-block execution counters + JIT exit telemetry, with optional `objdump` disassembly of the hottest compiled blocks.
+
+### Verification & Formal Proofs
+
+1. **Formal Verification (`variant-core` → `hax` → Lean 4)**:
+   - Core semantics in `variant-core/src/` are extracted to Lean 4 via `cargo hax into lean` and checked by `lake build` in `variant-core/proofs/lean/`.
+   - **32 `sorry`-free Lean 4 theorems** (`ProofObligations.lean`) prove ALU shift saturation/bounds, unified `VmCtx` store-guard soundness, `heap_has_code == 0` guard-elision soundness, `v` overlap copy direction and XOR involution, and semantic equivalence of JIT peephole/unroll rewrites.
+2. **Unit & Integration Tests (`cargo test --workspace`)**:
+   - `variant-core` unit tests (4 tests) and `tests/integration.rs` (20 end-to-end tests) verifying all 20 primitives, assembler & metaprogramming directives, self-modifying `if`, inline mutable counters, IVT hooking & chaining, polymorphic `\xor` payloads, viral closures, raw C FFI (`dlopen`/`dlsym`/`ccall`), `forth.var`, and interpreter-vs-JIT parity.
+3. **Interactive Course Verification (`python3 course/verify.py --solutions`)**:
+   - Verifies all 8 lessons end-to-end across both interpreter and JIT modes.
