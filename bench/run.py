@@ -41,6 +41,19 @@ def main():
 
         targets = []
 
+        if shutil.which("gcc"):
+            c_gcc_opt = tmp / "fib_c_gcc_o3"
+            c_gcc_unopt = tmp / "fib_c_gcc_o0"
+            run_cmd(["gcc", "-O3", str(BENCH / "fib.c"), "-o", str(c_gcc_opt)])
+            run_cmd(["gcc", "-O0", str(BENCH / "fib.c"), "-o", str(c_gcc_unopt)])
+            targets.append(("C (gcc -O3)", [str(c_gcc_opt)]))
+            targets.append(("C (gcc -O0)", [str(c_gcc_unopt)]))
+
+        if shutil.which("clang"):
+            c_clang_opt = tmp / "fib_c_clang_o3"
+            run_cmd(["clang", "-O3", str(BENCH / "fib.c"), "-o", str(c_clang_opt)])
+            targets.append(("C (clang -O3)", [str(c_clang_opt)]))
+
         if shutil.which("go"):
             run_cmd(["go", "build", "-o", str(g_def), str(BENCH / "fib.go")])
             run_cmd(["go", "build", "-gcflags=all=-N -l", "-o", str(g_unopt), str(BENCH / "fib.go")])

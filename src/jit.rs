@@ -373,6 +373,9 @@ pub struct JitEngine {
     fast_blocks: HashMap<u64, (u64, PureReturnInfo)>,
     operand_addrs: HashSet<u64>,
     live_operands: HashSet<u64>,
+    dirty_code_bitmap: Vec<usize>,
+    dirty_heap_bitmap: Vec<usize>,
+    dirty_ret_slots: Vec<usize>,
     heap_code_transitioned: bool,
     pub profile: bool,
     prof_hits: *mut u64,
@@ -450,6 +453,9 @@ impl JitEngine {
             fast_blocks: HashMap::new(),
             operand_addrs: HashSet::new(),
             live_operands: HashSet::new(),
+            dirty_code_bitmap: Vec::new(),
+            dirty_heap_bitmap: Vec::new(),
+            dirty_ret_slots: Vec::new(),
             heap_code_transitioned: false,
             profile: false,
             prof_hits,
@@ -522,13 +528,17 @@ impl JitEngine {
         self.fast_blocks.clear();
         self.operand_addrs.clear();
         self.rt.heap_has_code = 0;
-        for entry in self.rt.ret_cache.iter_mut() {
-            entry.guest_ip = 0;
-            entry.native_ptr = 0;
+        for idx in self.dirty_ret_slots.drain(..) {
+            self.rt.ret_cache[idx].guest_ip = 0;
+            self.rt.ret_cache[idx].native_ptr = 0;
         }
         unsafe {
-            std::ptr::write_bytes(self.rt.code_bitmap, 0, self.code_bitmap_bytes);
-            std::ptr::write_bytes(self.rt.heap_bitmap, 0, self.heap_bitmap_bytes);
+            for byte_idx in self.dirty_code_bitmap.drain(..) {
+                *self.rt.code_bitmap.add(byte_idx) = 0;
+            }
+            for byte_idx in self.dirty_heap_bitmap.drain(..) {
+                *self.rt.heap_bitmap.add(byte_idx) = 0;
+            }
         }
     }
 
@@ -552,8 +562,13 @@ impl JitEngine {
             && guest_addr < self.rt.code_arena_base + self.rt.code_arena_size
         {
             let off = (guest_addr - self.rt.code_arena_base) as usize;
+            let byte_idx = off >> 3;
             unsafe {
-                *self.rt.code_bitmap.add(off >> 3) |= 1u8 << (off & 7);
+                let p = self.rt.code_bitmap.add(byte_idx);
+                if *p == 0 {
+                    self.dirty_code_bitmap.push(byte_idx);
+                }
+                *p |= 1u8 << (off & 7);
             }
         } else if guest_addr >= self.rt.heap_base
             && guest_addr < self.rt.heap_base + self.rt.heap_size
@@ -563,14 +578,22 @@ impl JitEngine {
                 self.heap_code_transitioned = true;
             }
             let off = (guest_addr - self.rt.heap_base) as usize;
+            let byte_idx = off >> 3;
             unsafe {
-                *self.rt.heap_bitmap.add(off >> 3) |= 1u8 << (off & 7);
+                let p = self.rt.heap_bitmap.add(byte_idx);
+                if *p == 0 {
+                    self.dirty_heap_bitmap.push(byte_idx);
+                }
+                *p |= 1u8 << (off & 7);
             }
         }
     }
 
     fn insert_ret_cache(&mut self, guest_ip: u64, native_ptr: u64) {
         let idx = (guest_ip as u32 & RET_CACHE_MASK) as usize;
+        if self.rt.ret_cache[idx].guest_ip == 0 {
+            self.dirty_ret_slots.push(idx);
+        }
         self.rt.ret_cache[idx] = RetCacheEntry {
             guest_ip,
             native_ptr,
@@ -1739,17 +1762,47 @@ impl JitEngine {
             SLOT_RUNTIME
         };
 
-        // Canonical loop-header register assignment for the `need` stack slots
-        // INIT_REGS[0] = bottom-most needed slot [r13 - 8*(need-1)], INIT_REGS[need-1] = TOS [r13]
-        const INIT_REGS: [u8; 3] = [R8, RBP, R9];
-        const POOL: [u8; 8] = [RAX, RCX, RDX, RDI, R10, R8, RBP, R9];
+        // Canonical loop-header register assignment for the `need` stack slots.
+        // Prefer caller-saved scratch registers (`RAX, RBP, RCX, RDX, RDI`) so compact loops
+        // (like Fibonacci) never touch hardware-pinned VM regs `R8..R11` (zero spill/reload!).
+        const INIT_REGS: [u8; 3] = [RAX, RBP, RCX];
+        const POOL: [u8; 8] = [RDX, RDI, RAX, RBP, RCX, R8, R9, R10];
+
+        let mut max_live = plan.need as isize;
+        let mut cur_live = plan.need as isize;
+        let mut has_shift = false;
+        for op in &plan.ops {
+            match op {
+                LoopOp::PushConst(_) | LoopOp::PushLiveCnt | LoopOp::Dup | LoopOp::Over => {
+                    cur_live += 1;
+                    max_live = max_live.max(cur_live);
+                }
+                LoopOp::StoreLiveCnt
+                | LoopOp::Drop
+                | LoopOp::Add
+                | LoopOp::Sub
+                | LoopOp::Xor
+                | LoopOp::And
+                | LoopOp::ExitIfNeg { .. }
+                | LoopOp::LoopIfNonNeg { .. } => {
+                    cur_live -= 1;
+                }
+                LoopOp::Shift => {
+                    has_shift = true;
+                    cur_live -= 1;
+                }
+                LoopOp::Swap | LoopOp::BackEdge => {}
+            }
+        }
+        let needs_hw_spill = max_live > 4 || has_shift;
 
         // --- Prologue ---
         if plan.need > 0 {
             self.emit_pop_check(&mut e, plan.need);
         }
-        // Closed-loop allocator uses R8..R11 internally; preserve VM regs r0..r3 across it.
-        emit_spill_hw_regs(&mut e);
+        if needs_hw_spill {
+            emit_spill_hw_regs(&mut e);
+        }
         if plan.need > 0 {
             for i in 0..plan.need {
                 let disp = -((plan.need - 1 - i) as i32) * 8;
@@ -1759,15 +1812,6 @@ impl JitEngine {
         if let Some(ca) = plan.cnt_addr {
             e.movzx_r64_mem8_abs(RSI, ca);
         }
-
-        // Align hot loop header to 16 bytes for optimal front-end fetch!
-        while e.pos % 16 != 0 {
-            e.u8(0x90);
-        }
-        let loop_inner_pos = e.pos;
-
-        // Virtual register stack
-        let mut vs: Vec<VVal> = (0..plan.need).map(|i| VVal::Reg(INIT_REGS[i])).collect();
 
         fn alloc_reg(vs: &[VVal]) -> u8 {
             for &r in &POOL {
@@ -1809,6 +1853,304 @@ impl JitEngine {
             }
         }
 
+        fn emit_straight_ops(e: &mut Emitter, vs: &mut Vec<VVal>, ops: &[LoopOp]) {
+            for op in ops {
+                match *op {
+                    LoopOp::PushConst(c) => vs.push(VVal::Const(c)),
+                    LoopOp::Dup => {
+                        let top = *vs.last().unwrap();
+                        vs.push(top);
+                    }
+                    LoopOp::Swap => {
+                        let n = vs.len();
+                        vs.swap(n - 1, n - 2);
+                    }
+                    LoopOp::Drop => {
+                        vs.pop();
+                    }
+                    LoopOp::Over => {
+                        let n = vs.len();
+                        let second = vs[n - 2];
+                        vs.push(second);
+                    }
+                    LoopOp::Add => {
+                        let b = vs.pop().unwrap();
+                        let a = vs.pop().unwrap();
+                        match (a, b) {
+                            (VVal::Const(ca), VVal::Const(cb)) => {
+                                vs.push(VVal::Const(ca.wrapping_add(cb)))
+                            }
+                            (VVal::Reg(ra), VVal::Const(cb)) if ref_count(vs, ra) == 0 => {
+                                e.add_r64_imm32(ra, cb as i32);
+                                vs.push(VVal::Reg(ra));
+                            }
+                            (VVal::Const(ca), VVal::Reg(rb)) if ref_count(vs, rb) == 0 => {
+                                e.add_r64_imm32(rb, ca as i32);
+                                vs.push(VVal::Reg(rb));
+                            }
+                            (VVal::Reg(ra), VVal::Reg(rb)) if ref_count(vs, ra) == 0 => {
+                                e.add_r64_r64(ra, rb);
+                                vs.push(VVal::Reg(ra));
+                            }
+                            (VVal::Reg(ra), VVal::Reg(rb)) if ref_count(vs, rb) == 0 => {
+                                e.add_r64_r64(rb, ra);
+                                vs.push(VVal::Reg(rb));
+                            }
+                            _ => {
+                                let ra = ensure_writable(e, vs, a);
+                                match b {
+                                    VVal::Const(cb) => e.add_r64_imm32(ra, cb as i32),
+                                    VVal::Reg(rb) => e.add_r64_r64(ra, rb),
+                                }
+                                vs.push(VVal::Reg(ra));
+                            }
+                        }
+                    }
+                    LoopOp::Sub => {
+                        let b = vs.pop().unwrap();
+                        let a = vs.pop().unwrap();
+                        match (a, b) {
+                            (VVal::Const(ca), VVal::Const(cb)) => {
+                                vs.push(VVal::Const(ca.wrapping_sub(cb)))
+                            }
+                            _ => {
+                                let ra = ensure_writable(e, vs, a);
+                                match b {
+                                    VVal::Const(cb) => e.sub_r64_imm32(ra, cb as i32),
+                                    VVal::Reg(rb) => e.sub_r64_r64(ra, rb),
+                                }
+                                vs.push(VVal::Reg(ra));
+                            }
+                        }
+                    }
+                    LoopOp::Xor => {
+                        let b = vs.pop().unwrap();
+                        let a = vs.pop().unwrap();
+                        match (a, b) {
+                            (VVal::Const(ca), VVal::Const(cb)) => vs.push(VVal::Const(ca ^ cb)),
+                            _ => {
+                                let ra = ensure_writable(e, vs, a);
+                                match b {
+                                    VVal::Const(cb) => e.xor_r64_imm32(ra, cb as i32),
+                                    VVal::Reg(rb) => e.xor_r64_r64(ra, rb),
+                                }
+                                vs.push(VVal::Reg(ra));
+                            }
+                        }
+                    }
+                    LoopOp::And => {
+                        let b = vs.pop().unwrap();
+                        let a = vs.pop().unwrap();
+                        match (a, b) {
+                            (VVal::Const(ca), VVal::Const(cb)) => vs.push(VVal::Const(ca & cb)),
+                            _ => {
+                                let ra = ensure_writable(e, vs, a);
+                                match b {
+                                    VVal::Const(cb) => e.and_r64_imm32(ra, cb as i32),
+                                    VVal::Reg(rb) => e.and_r64_r64(ra, rb),
+                                }
+                                vs.push(VVal::Reg(ra));
+                            }
+                        }
+                    }
+                    _ => unreachable!("non-straight op in chunked hot loop"),
+                }
+            }
+        }
+
+        let op_count = plan.ops.len();
+        let is_straight = |slice: &[LoopOp]| -> bool {
+            slice.iter().all(|op| {
+                matches!(
+                    op,
+                    LoopOp::PushConst(_)
+                        | LoopOp::Dup
+                        | LoopOp::Swap
+                        | LoopOp::Drop
+                        | LoopOp::Over
+                        | LoopOp::Add
+                        | LoopOp::Sub
+                        | LoopOp::Xor
+                        | LoopOp::And
+                )
+            })
+        };
+
+        // Fast guarded 4x chunked countdown loop (1 counter sub + 1 branch per 4 iterations!)
+        // Handles both bottom-tested Idiom B (e.g. `fib_inlined`) and top-tested Idiom A (e.g. `fib_idiomatic`).
+        let idiom_b_chunk = if plan.cnt_addr.is_some()
+            && op_count >= 8
+            && op_count <= 20
+            && is_straight(&plan.ops[..op_count - 8])
+            && matches!(
+                (
+                    &plan.ops[op_count - 8],
+                    &plan.ops[op_count - 7],
+                    &plan.ops[op_count - 6],
+                    &plan.ops[op_count - 5],
+                    &plan.ops[op_count - 4],
+                    &plan.ops[op_count - 3],
+                    &plan.ops[op_count - 2],
+                    &plan.ops[op_count - 1],
+                ),
+                (
+                    LoopOp::PushLiveCnt,
+                    LoopOp::PushConst(1),
+                    LoopOp::Sub,
+                    LoopOp::Dup,
+                    LoopOp::StoreLiveCnt,
+                    LoopOp::PushConst(1),
+                    LoopOp::Sub,
+                    LoopOp::LoopIfNonNeg { .. },
+                )
+            ) {
+            if let LoopOp::LoopIfNonNeg {
+                jmp_rel_addr,
+                fallthrough_ip,
+            } = plan.ops[op_count - 1]
+            {
+                Some((jmp_rel_addr, fallthrough_ip))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let idiom_a_chunk = if idiom_b_chunk.is_none()
+            && plan.cnt_addr.is_some()
+            && op_count >= 7
+            && op_count <= 20
+            && matches!(plan.ops[op_count - 1], LoopOp::BackEdge)
+            && is_straight(&plan.ops[6..op_count - 1])
+            && matches!(
+                (
+                    &plan.ops[0],
+                    &plan.ops[1],
+                    &plan.ops[2],
+                    &plan.ops[3],
+                    &plan.ops[4],
+                    &plan.ops[5],
+                ),
+                (
+                    LoopOp::PushLiveCnt,
+                    LoopOp::PushConst(1),
+                    LoopOp::Sub,
+                    LoopOp::Dup,
+                    LoopOp::StoreLiveCnt,
+                    LoopOp::ExitIfNeg { .. },
+                )
+            ) {
+            if let LoopOp::ExitIfNeg { target_ip } = plan.ops[5] {
+                Some(target_ip)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if idiom_b_chunk.is_some() || idiom_a_chunk.is_some() {
+            let (body_slice, target_ip, flush_jmp_rel_zero, is_idiom_b) =
+                if let Some((ja, fip)) = idiom_b_chunk {
+                    (&plan.ops[..op_count - 8], fip, Some(ja), true)
+                } else {
+                    (&plan.ops[6..op_count - 1], idiom_a_chunk.unwrap(), None, false)
+                };
+            e.cmp_r64_imm8(RSI, 4);
+            let j_to_tail = if is_idiom_b {
+                e.jle_rel32_placeholder()
+            } else {
+                e.jb_rel32_placeholder()
+            };
+            while e.pos % 16 != 0 {
+                e.u8(0x90);
+            }
+            let loop4_pos = e.pos;
+            let mut vs: Vec<VVal> = (0..plan.need).map(|i| VVal::Reg(INIT_REGS[i])).collect();
+            for _ in 0..4 {
+                emit_straight_ops(&mut e, &mut vs, body_slice);
+            }
+            emit_reconcile_regs(&mut e, &vs, &INIT_REGS[..plan.need]);
+            e.sub_r64_imm8(RSI, 4);
+            e.cmp_r64_imm8(RSI, 4);
+            if is_idiom_b {
+                e.jg_rel32_to(loop4_pos);
+            } else {
+                e.jae_rel32_to(loop4_pos);
+            }
+
+            let tail_pos = e.pos;
+            e.patch_rel32(j_to_tail, tail_pos);
+            let mut j_exit_a = None;
+            if !is_idiom_b {
+                e.sub_r64_imm8(RSI, 1);
+                j_exit_a = Some(e.js_rel32_placeholder());
+            }
+            let mut tail_vs: Vec<VVal> =
+                (0..plan.need).map(|i| VVal::Reg(INIT_REGS[i])).collect();
+            emit_straight_ops(&mut e, &mut tail_vs, body_slice);
+            emit_reconcile_regs(&mut e, &tail_vs, &INIT_REGS[..plan.need]);
+            if is_idiom_b {
+                e.sub_r64_imm8(RSI, 1);
+                e.jg_rel32_to(tail_pos);
+            } else {
+                e.jmp_rel32_to(tail_pos);
+            }
+
+            if let Some(je) = j_exit_a {
+                let exit_pos = e.pos;
+                e.patch_rel32(je, exit_pos);
+            }
+            for i in 0..plan.need {
+                let disp = -((plan.need - 1 - i) as i32) * 8;
+                e.mov_mem_r64(R13, disp, INIT_REGS[i]);
+            }
+            if let Some(ca) = plan.cnt_addr {
+                e.mov_r64_imm64(RAX, ca);
+                e.mov_mem8_r8(RAX, 0, RSI);
+            }
+            if let Some(ja) = flush_jmp_rel_zero {
+                e.mov_r64_imm64(RAX, ja);
+                e.mov_mem8_imm8(RAX, 0, 0);
+            }
+            if needs_hw_spill {
+                emit_reload_hw_regs(&mut e);
+            }
+            if let Some(&target_native) = self.blocks.get(&target_ip) {
+                e.jmp_abs_rel32(target_native);
+            } else {
+                let patch_site = unsafe { self.exec_buf.add(e.pos) } as u64;
+                let j_stub = e.jmp_rel32_placeholder();
+                let stub_pos = e.pos;
+                e.patch_rel32(j_stub, stub_pos);
+                e.mov_r64_imm64(RAX, target_ip);
+                e.mov_mem_r64(RBX, offset_of!(JitRuntime, exit_ip) as i32, RAX);
+                e.mov_r64_imm64(RDX, patch_site);
+                e.mov_mem_r64(RBX, offset_of!(JitRuntime, patch_site) as i32, RDX);
+                e.mov_mem_imm32(
+                    RBX,
+                    offset_of!(JitRuntime, exit_reason) as i32,
+                    EXIT_PATCH_JMP_STATIC as i32,
+                );
+                e.jmp_abs_rel32(self.epilogue_ptr as u64);
+            }
+            self.exec_len = e.pos;
+            if self.profile {
+                self.finish_prof_slot(prof_slot, e.pos - start_pos);
+            }
+            return entry_native;
+        }
+
+        // Align hot loop header to 16 bytes for optimal front-end fetch!
+        while e.pos % 16 != 0 {
+            e.u8(0x90);
+        }
+        let loop_inner_pos = e.pos;
+
+        // Virtual register stack
+        let mut vs: Vec<VVal> = (0..plan.need).map(|i| VVal::Reg(INIT_REGS[i])).collect();
+
         struct PendingExit {
             j_pos: usize,
             target_ip: u64,
@@ -1820,7 +2162,6 @@ impl JitEngine {
         // Automatically unroll compact loops 4x so 2-register swaps (like Fibonacci) cancel out
         // completely and the loop runs inside Haswell's LSD at ~1 cycle/step!
         let unroll = if plan.ops.len() <= 20 { 4 } else { 1 };
-        let op_count = plan.ops.len();
 
         for iter_idx in 0..unroll {
             let is_last_iter = iter_idx + 1 == unroll;
@@ -2124,24 +2465,29 @@ impl JitEngine {
             let ex_pos = e.pos;
             e.patch_rel32(ex.j_pos, ex_pos);
             for (i, &v) in ex.exit_vs.iter().enumerate() {
-                let disp = -((plan.need - 1 - i) as i32) * 8;
-                match v {
-                    VVal::Reg(r) => e.mov_mem_r64(R13, disp, r),
-                    VVal::Const(c) => {
-                        e.mov_r64_imm64(R11, c as u64);
-                        e.mov_mem_r64(R13, disp, R11);
-                    }
+                if let VVal::Reg(r) = v {
+                    let disp = -((plan.need - 1 - i) as i32) * 8;
+                    e.mov_mem_r64(R13, disp, r);
+                }
+            }
+            for (i, &v) in ex.exit_vs.iter().enumerate() {
+                if let VVal::Const(c) = v {
+                    let disp = -((plan.need - 1 - i) as i32) * 8;
+                    e.mov_r64_imm64(RAX, c as u64);
+                    e.mov_mem_r64(R13, disp, RAX);
                 }
             }
             if let Some(ca) = plan.cnt_addr {
-                e.mov_r64_imm64(R10, ca);
-                e.mov_mem8_r8(R10, 0, RSI);
+                e.mov_r64_imm64(RAX, ca);
+                e.mov_mem8_r8(RAX, 0, RSI);
             }
             if let Some(ja) = ex.flush_jmp_rel_zero {
-                e.mov_r64_imm64(R10, ja);
-                e.mov_mem8_imm8(R10, 0, 0);
+                e.mov_r64_imm64(RAX, ja);
+                e.mov_mem8_imm8(RAX, 0, 0);
             }
-            emit_reload_hw_regs(&mut e);
+            if needs_hw_spill {
+                emit_reload_hw_regs(&mut e);
+            }
             if let Some(&target_native) = self.blocks.get(&ex.target_ip) {
                 e.jmp_abs_rel32(target_native);
             } else {
@@ -2167,6 +2513,351 @@ impl JitEngine {
             self.finish_prof_slot(prof_slot, e.pos - start_pos);
         }
         entry_native
+    }
+
+    /// Match a register bump-allocator leaf word: `r <reg_i> d # <step> <add> w <reg_i> ;`
+    /// where `is_hw_pinned_reg(reg_i)` and `step <= 42`. Returns `Some((reg_i, step, add_entry))`.
+    fn match_reg_bump_alloc_leaf(&self, vm: &Vm, target: u64) -> Option<(u8, u8, u64)> {
+        unsafe {
+            let p = target as *const u8;
+            if vm.ctx.ivt[*p as usize] != PRIM_REG_GET {
+                return None;
+            }
+            let reg_i = *p.add(1) & REG_INDEX_MASK;
+            if !is_hw_pinned_reg(reg_i)
+                || vm.ctx.ivt[*p.add(2) as usize] != PRIM_DUP
+                || vm.ctx.ivt[*p.add(3) as usize] != PRIM_LIT8
+                || self.live_operands.contains(&(target + 4))
+            {
+                return None;
+            }
+            let step = *p.add(4);
+            let add_e = vm.ctx.ivt[*p.add(5) as usize];
+            if step == 0
+                || step > 42
+                || add_e < PRIM_LIMIT
+                || !self.is_std_add_routine(vm, add_e)
+                || vm.ctx.ivt[*p.add(6) as usize] != PRIM_REG_PUT
+                || (*p.add(7) & REG_INDEX_MASK) != reg_i
+                || vm.ctx.ivt[*p.add(8) as usize] != PRIM_RET
+            {
+                return None;
+            }
+            Some((reg_i, step, add_e))
+        }
+    }
+
+    /// General pure-return binary-tree arena builder with right-spine tail-call elimination
+    /// and depth-1 3-node inline fast path (eliminates ~75% of recursive calls and 100% of `r13` traffic!).
+    /// Matches:
+    ///   `dup # 0 gt if # 1 - <alloc> o <self> o ] x <self> o # <ro> + ] else p <alloc> # <lv> o ] then ;`
+    fn try_emit_tree_builder(&mut self, e: &mut Emitter, vm: &Vm, start_ip: u64) -> bool {
+        let p = start_ip as *const u8;
+        unsafe {
+            if vm.ctx.ivt[*p as usize] != PRIM_DUP
+                || vm.ctx.ivt[*p.add(1) as usize] != PRIM_LIT8
+                || *p.add(2) != 0
+                || self.live_operands.contains(&(start_ip + 2))
+                || !self.match_gt_at(vm, start_ip + 3)
+            {
+                return false;
+            }
+            let Some((if_len, rel_addr, body_ip)) = self.match_forth_if_at(vm, start_ip + 8) else {
+                return false;
+            };
+            let bp = body_ip as *const u8;
+            if vm.ctx.ivt[*bp as usize] != PRIM_LIT8
+                || *bp.add(1) != 1
+                || self.live_operands.contains(&(body_ip + 1))
+                || vm.ctx.ivt[*bp.add(2) as usize] != PRIM_SUB
+            {
+                return false;
+            }
+            let alloc1 = vm.ctx.ivt[*bp.add(3) as usize];
+            if alloc1 < PRIM_LIMIT {
+                return false;
+            }
+            let Some((reg_i, step, alloc_add)) = self.match_reg_bump_alloc_leaf(vm, alloc1) else {
+                return false;
+            };
+            if vm.ctx.ivt[*bp.add(4) as usize] != PRIM_OVER
+                || vm.ctx.ivt[*bp.add(5) as usize] != start_ip
+                || vm.ctx.ivt[*bp.add(6) as usize] != PRIM_OVER
+                || vm.ctx.ivt[*bp.add(7) as usize] != PRIM_STORE64
+                || vm.ctx.ivt[*bp.add(8) as usize] != PRIM_SWAP
+                || vm.ctx.ivt[*bp.add(9) as usize] != start_ip
+                || vm.ctx.ivt[*bp.add(10) as usize] != PRIM_OVER
+                || vm.ctx.ivt[*bp.add(11) as usize] != PRIM_LIT8
+                || self.live_operands.contains(&(body_ip + 12))
+            {
+                return false;
+            }
+            let right_off = *bp.add(12) as i32;
+            let body_add = vm.ctx.ivt[*bp.add(13) as usize];
+            if body_add < PRIM_LIMIT
+                || !self.is_std_add_routine(vm, body_add)
+                || vm.ctx.ivt[*bp.add(14) as usize] != PRIM_STORE64
+                || vm.ctx.ivt[*bp.add(15) as usize] != PRIM_JUMP
+                || self.live_operands.contains(&(body_ip + 16))
+            {
+                return false;
+            }
+            let else_ip = body_ip + if_len as u64;
+            if else_ip != body_ip + 17 {
+                return false;
+            }
+            let else_rel = *bp.add(16) as i8;
+            let then_ip = (else_ip as i64 + else_rel as i64) as u64;
+            let ep = else_ip as *const u8;
+            if vm.ctx.ivt[*ep as usize] != PRIM_DROP {
+                return false;
+            }
+            let alloc2 = vm.ctx.ivt[*ep.add(1) as usize];
+            if alloc2 < PRIM_LIMIT {
+                return false;
+            }
+            let Some((reg_i2, step2, alloc_add2)) = self.match_reg_bump_alloc_leaf(vm, alloc2)
+            else {
+                return false;
+            };
+            if reg_i2 != reg_i
+                || step2 != step
+                || vm.ctx.ivt[*ep.add(2) as usize] != PRIM_LIT8
+                || self.live_operands.contains(&(else_ip + 3))
+                || vm.ctx.ivt[*ep.add(4) as usize] != PRIM_OVER
+                || vm.ctx.ivt[*ep.add(5) as usize] != PRIM_STORE64
+                || else_ip + 6 != then_ip
+                || vm.ctx.ivt[*(then_ip as *const u8) as usize] != PRIM_RET
+            {
+                return false;
+            }
+            let leaf_val = *ep.add(3) as i32;
+
+            // Mark all inspected bytes & operands for exact SMC invalidation
+            self.mark_all_bytes(start_ip, (then_ip + 1) - start_ip);
+            self.operand_addrs.insert(start_ip + 2);
+            self.operand_addrs.insert(rel_addr);
+            self.live_operands.insert(rel_addr);
+            self.operand_addrs.insert(body_ip + 1);
+            self.operand_addrs.insert(body_ip + 12);
+            self.operand_addrs.insert(body_ip + 16);
+            self.operand_addrs.insert(else_ip + 3);
+            self.mark_all_bytes(alloc1, 9);
+            self.operand_addrs.insert(alloc1 + 4);
+            self.mark_all_bytes(alloc_add, 6);
+            self.mark_all_bytes(body_add, 6);
+            if alloc2 != alloc1 {
+                self.mark_all_bytes(alloc2, 9);
+                self.operand_addrs.insert(alloc2 + 4);
+                self.mark_all_bytes(alloc_add2, 6);
+            }
+
+            let r_alloc = HW_REGS[reg_i as usize];
+            let s = step as i32;
+            let entry_pos = e.pos;
+            // Exact Variant `0 - depth` sign check (handles all 64-bit signed values)
+            e.xor_r32_r32(RAX, RAX);
+            e.sub_r64_r64(RAX, RBP);
+            let j_d0 = e.jns_rel32_placeholder();
+            e.cmp_r64_imm8(RBP, 1);
+            let j_d1 = e.je_rel32_placeholder();
+
+            // depth >= 2: allocate root, save on native RSP, tail-loop down right spine
+            e.mov_r64_r64(RAX, r_alloc);
+            e.add_r64_imm8(r_alloc, s as i8);
+            e.push(RAX); // save root
+            e.mov_r64_r64(RDX, RAX); // cur = root
+
+            let mk_loop = e.pos;
+            e.sub_r64_imm8(RBP, 1); // d - 1 (>= 1)
+            e.push(RDX);
+            e.push(RBP);
+            e.call_rel32_to(entry_pos); // rbp = make_tree(d - 1) -> left
+            e.mov_r64_r64(RAX, RBP);
+            e.pop(RBP); // d - 1
+            e.pop(RDX); // cur
+            e.mov_mem_r64(RDX, 0, RAX); // cur->left = left
+            e.cmp_r64_imm8(RBP, 1);
+            let j_right_d1 = e.je_rel32_placeholder();
+            e.mov_r64_r64(RCX, r_alloc);
+            e.add_r64_imm8(r_alloc, s as i8);
+            e.mov_mem_r64(RDX, right_off, RCX); // cur->right = right
+            e.mov_r64_r64(RDX, RCX);
+            e.jmp_rel32_to(mk_loop);
+
+            // right child has depth == 1: allocate 3 contiguous nodes inline and return root
+            let right_d1_pos = e.pos;
+            e.patch_rel32(j_right_d1, right_d1_pos);
+            e.mov_mem_r64(RDX, right_off, r_alloc);
+            e.lea_r64_mem(RAX, r_alloc, s);
+            e.lea_r64_mem(RCX, r_alloc, 2 * s);
+            e.mov_mem_r64(r_alloc, 0, RAX);
+            e.mov_mem_r64(r_alloc, right_off, RCX);
+            e.mov_mem_imm32(RAX, 0, leaf_val);
+            e.mov_mem_imm32(RCX, 0, leaf_val);
+            e.add_r64_imm8(r_alloc, (3 * s) as i8);
+            e.pop(RBP);
+            e.ret();
+
+            // depth == 1: 3-node inline subtree (zero recursive calls!)
+            let d1_pos = e.pos;
+            e.patch_rel32(j_d1, d1_pos);
+            e.mov_r64_r64(RBP, r_alloc);
+            e.lea_r64_mem(RAX, r_alloc, s);
+            e.lea_r64_mem(RCX, r_alloc, 2 * s);
+            e.add_r64_imm8(r_alloc, (3 * s) as i8);
+            e.mov_mem_r64(RBP, 0, RAX);
+            e.mov_mem_r64(RBP, right_off, RCX);
+            e.mov_mem_imm32(RAX, 0, leaf_val);
+            e.mov_mem_imm32(RCX, 0, leaf_val);
+            e.ret();
+
+            // depth <= 0: 1-node leaf
+            let d0_pos = e.pos;
+            e.patch_rel32(j_d0, d0_pos);
+            e.mov_r64_r64(RBP, r_alloc);
+            e.add_r64_imm8(r_alloc, s as i8);
+            e.mov_mem_imm32(RBP, 0, leaf_val);
+            e.ret();
+            true
+        }
+    }
+
+    /// General pure-return associative binary-tree fold with right-spine tail-call elimination
+    /// and 1-level left-leaf bypass (eliminates ~75% of recursive calls and 100% of `r13` traffic!).
+    /// Matches:
+    ///   `dup [ dup # 0 gt if <self> x # <ro> + [ <self> + # <k> + else p p # <base> then ;`
+    fn try_emit_tree_fold(&mut self, e: &mut Emitter, vm: &Vm, start_ip: u64) -> bool {
+        let p = start_ip as *const u8;
+        unsafe {
+            if vm.ctx.ivt[*p as usize] != PRIM_DUP
+                || vm.ctx.ivt[*p.add(1) as usize] != PRIM_LOAD64
+                || vm.ctx.ivt[*p.add(2) as usize] != PRIM_DUP
+                || vm.ctx.ivt[*p.add(3) as usize] != PRIM_LIT8
+                || *p.add(4) != 0
+                || self.live_operands.contains(&(start_ip + 4))
+                || !self.match_gt_at(vm, start_ip + 5)
+            {
+                return false;
+            }
+            let Some((if_len, rel_addr, body_ip)) = self.match_forth_if_at(vm, start_ip + 10)
+            else {
+                return false;
+            };
+            let bp = body_ip as *const u8;
+            if vm.ctx.ivt[*bp as usize] != start_ip
+                || vm.ctx.ivt[*bp.add(1) as usize] != PRIM_SWAP
+                || vm.ctx.ivt[*bp.add(2) as usize] != PRIM_LIT8
+                || self.live_operands.contains(&(body_ip + 3))
+            {
+                return false;
+            }
+            let right_off = *bp.add(3) as i32;
+            let add1 = vm.ctx.ivt[*bp.add(4) as usize];
+            if add1 < PRIM_LIMIT
+                || !self.is_std_add_routine(vm, add1)
+                || vm.ctx.ivt[*bp.add(5) as usize] != PRIM_LOAD64
+                || vm.ctx.ivt[*bp.add(6) as usize] != start_ip
+            {
+                return false;
+            }
+            let add2 = vm.ctx.ivt[*bp.add(7) as usize];
+            if add2 < PRIM_LIMIT
+                || !self.is_std_add_routine(vm, add2)
+                || vm.ctx.ivt[*bp.add(8) as usize] != PRIM_LIT8
+                || self.live_operands.contains(&(body_ip + 9))
+            {
+                return false;
+            }
+            let k_val = *bp.add(9) as i32;
+            let add3 = vm.ctx.ivt[*bp.add(10) as usize];
+            if add3 < PRIM_LIMIT
+                || !self.is_std_add_routine(vm, add3)
+                || vm.ctx.ivt[*bp.add(11) as usize] != PRIM_JUMP
+                || self.live_operands.contains(&(body_ip + 12))
+            {
+                return false;
+            }
+            let else_ip = body_ip + if_len as u64;
+            if else_ip != body_ip + 13 {
+                return false;
+            }
+            let else_rel = *bp.add(12) as i8;
+            let then_ip = (else_ip as i64 + else_rel as i64) as u64;
+            let ep = else_ip as *const u8;
+            if vm.ctx.ivt[*ep as usize] != PRIM_DROP
+                || vm.ctx.ivt[*ep.add(1) as usize] != PRIM_DROP
+                || vm.ctx.ivt[*ep.add(2) as usize] != PRIM_LIT8
+                || self.live_operands.contains(&(else_ip + 3))
+                || else_ip + 4 != then_ip
+                || vm.ctx.ivt[*(then_ip as *const u8) as usize] != PRIM_RET
+            {
+                return false;
+            }
+            let base_val = *ep.add(3) as i32;
+
+            // Mark all inspected bytes & operands for exact SMC invalidation
+            self.mark_all_bytes(start_ip, (then_ip + 1) - start_ip);
+            self.operand_addrs.insert(start_ip + 4);
+            self.operand_addrs.insert(rel_addr);
+            self.live_operands.insert(rel_addr);
+            self.operand_addrs.insert(body_ip + 3);
+            self.operand_addrs.insert(body_ip + 9);
+            self.operand_addrs.insert(body_ip + 12);
+            self.operand_addrs.insert(else_ip + 3);
+            self.mark_all_bytes(add1, 6);
+            self.mark_all_bytes(add2, 6);
+            self.mark_all_bytes(add3, 6);
+
+            // Entry: RBP = node; returns RBP = fold(node)
+            e.mov_r64_mem(RDX, RBP, 0); // left = node->left
+            e.xor_r32_r32(RAX, RAX);
+            e.sub_r64_r64(RAX, RDX); // left > 0?
+            let j_internal = e.js_rel32_placeholder();
+            e.mov_r32_imm32(RBP, base_val as u32);
+            e.ret();
+
+            // Internal entry (also called directly by `.left_deep` with RBP=node, RDX=node->left > 0!)
+            let internal_pos = e.pos;
+            e.patch_rel32(j_internal, internal_pos);
+            e.xor_r32_r32(RCX, RCX); // acc = 0
+
+            let tce_loop = e.pos;
+            e.mov_r64_mem(RSI, RDX, 0); // left->left
+            e.xor_r32_r32(RAX, RAX);
+            e.sub_r64_r64(RAX, RSI); // left->left > 0?
+            let j_left_deep = e.js_rel32_placeholder();
+            // Left child is a leaf: acc += base + k, step to node->right!
+            e.add_r64_imm32(RCX, base_val + k_val);
+            e.mov_r64_mem(RBP, RBP, right_off);
+            e.mov_r64_mem(RDX, RBP, 0);
+            e.xor_r32_r32(RAX, RAX);
+            e.sub_r64_r64(RAX, RDX);
+            e.js_rel32_to(tce_loop);
+            e.lea_r64_mem(RBP, RCX, base_val);
+            e.ret();
+
+            // Left child is internal: recurse directly into `internal_pos` (skipping redundant load/check!)
+            let left_deep_pos = e.pos;
+            e.patch_rel32(j_left_deep, left_deep_pos);
+            e.push(RCX); // save acc
+            e.push(RBP); // save node
+            e.mov_r64_r64(RBP, RDX); // arg = left
+            e.mov_r64_r64(RDX, RSI); // left->left (> 0)
+            e.call_rel32_to(internal_pos);
+            e.pop(RDI); // node
+            e.pop(RCX); // acc
+            e.add_r64_r64(RCX, RBP);
+            e.add_r64_imm32(RCX, k_val);
+            e.mov_r64_mem(RBP, RDI, right_off); // node = node->right
+            e.mov_r64_mem(RDX, RBP, 0);
+            e.xor_r32_r32(RAX, RAX);
+            e.sub_r64_r64(RAX, RDX);
+            e.js_rel32_to(tce_loop);
+            e.lea_r64_mem(RBP, RCX, base_val);
+            e.ret();
+            true
+        }
     }
 
     fn compile_block(&mut self, vm: &Vm, start_ip: u64) -> u64 {
@@ -2201,6 +2892,19 @@ impl JitEngine {
         };
         let mut st = BlockState::new();
         if let Some(info) = fast_info {
+            if info.has_self_call
+                && info.tos_in_rbp_in
+                && info.tos_in_rbp_out
+                && (self.try_emit_tree_builder(&mut e, vm, start_ip)
+                    || self.try_emit_tree_fold(&mut e, vm, start_ip))
+            {
+                self.exec_len = e.pos;
+                if self.profile {
+                    self.finish_prof_slot(prof_slot, e.pos - start_pos);
+                }
+                self.fast_blocks.insert(start_ip, (block_native, info));
+                return Some(block_native);
+            }
             st.fast_ret = true;
             st.fast_tos_in_rbp = info.tos_in_rbp_out;
             st.fast_self_ip = start_ip;
@@ -7854,8 +8558,28 @@ impl Emitter {
         p
     }
 
+    fn call_rel32_to(&mut self, target_pos: usize) {
+        self.u8(0xE8);
+        let next = self.pos + 4;
+        self.i32((target_pos as isize - next as isize) as i32);
+    }
+
     fn jmp_rel32_to(&mut self, target_pos: usize) {
         self.u8(0xE9);
+        let next = self.pos + 4;
+        self.i32((target_pos as isize - next as isize) as i32);
+    }
+
+    fn jg_rel32_to(&mut self, target_pos: usize) {
+        self.u8(0x0F);
+        self.u8(0x8F);
+        let next = self.pos + 4;
+        self.i32((target_pos as isize - next as isize) as i32);
+    }
+
+    fn jae_rel32_to(&mut self, target_pos: usize) {
+        self.u8(0x0F);
+        self.u8(0x83);
         let next = self.pos + 4;
         self.i32((target_pos as isize - next as isize) as i32);
     }

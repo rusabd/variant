@@ -24,6 +24,7 @@ BENCHMARKS = [
         "id": "nsieve",
         "title": "nsieve (n=8: 2.56M/1.28M/640K)",
         "var": "nsieve.var",
+        "c": "nsieve.c",
         "rs": "nsieve.rs",
         "go": "nsieve.go",
         "check_var": "0x000000000005279a",
@@ -33,6 +34,7 @@ BENCHMARKS = [
         "id": "binary_trees",
         "title": "binary-trees (depth=14, arena)",
         "var": "binary_trees.var",
+        "c": "binary_trees.c",
         "rs": "binary_trees.rs",
         "go": "binary_trees.go",
         "check_var": "0x0000000000312aae",
@@ -42,6 +44,7 @@ BENCHMARKS = [
         "id": "fannkuch",
         "title": "fannkuch-redux (N=9, 362,880 perms)",
         "var": "fannkuch.var",
+        "c": "fannkuch.c",
         "rs": "fannkuch.rs",
         "go": "fannkuch.go",
         "check_var": "0x0000000021b5001e",
@@ -85,6 +88,19 @@ def main():
                     stderr=subprocess.DEVNULL)
 
             targets = []
+            if shutil.which("gcc"):
+                c_gcc_opt = tmp / f"{b['id']}_gcc_o3"
+                c_gcc_unopt = tmp / f"{b['id']}_gcc_o0"
+                run_cmd(["gcc", "-O3", str(DIR / b["c"]), "-o", str(c_gcc_opt)])
+                run_cmd(["gcc", "-O0", str(DIR / b["c"]), "-o", str(c_gcc_unopt)])
+                targets.append(("C (gcc -O3)", [str(c_gcc_opt)], b["check_native"]))
+                targets.append(("C (gcc -O0, unopt)", [str(c_gcc_unopt)], b["check_native"]))
+
+            if shutil.which("clang"):
+                c_clang_opt = tmp / f"{b['id']}_clang_o3"
+                run_cmd(["clang", "-O3", str(DIR / b["c"]), "-o", str(c_clang_opt)])
+                targets.append(("C (clang -O3)", [str(c_clang_opt)], b["check_native"]))
+
             if shutil.which("rustc"):
                 r_opt = tmp / f"{b['id']}_rs_opt"
                 r_unopt = tmp / f"{b['id']}_rs_unopt"

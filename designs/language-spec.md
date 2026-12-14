@@ -309,8 +309,8 @@ course/
   exercises/, solutions/      // Hands-on exercises and reference solutions
   verify.py                   // Automated lesson verifier
 bench/
-  run.py, fib.{var,rs,go}     // Fibonacci benchmark harness (Variant vs Rust vs Go)
-  shootout/                   // Shootout suite (`nsieve`, `binary_trees`, `fannkuch`) + `run.py`
+  run.py, fib.{var,c,rs,go}   // Fibonacci benchmark harness (Variant vs C, Rust, Go)
+  shootout/                   // Shootout suite (`nsieve`, `binary_trees`, `fannkuch`: .var/.c/.rs/.go) + `run.py`
 ```
 
 ### CLI & Interactive REPL
@@ -353,13 +353,14 @@ Activated with `--jit` (or `/jit` in REPL), executing compiled native code from 
 - **Subroutine call/return, pure-return ABI & general inlining**:
   - Static `analyze_pure_return` detects pure-return subroutines (no `t`/`f`/`%`/`~`/`k`/`q` or external exits) and compiles them into `fast_blocks` using **1-instruction native `call`/`ret`** with zero guest `r14` return-stack writes and a **`TOS`-in-`RBP` ABI** (`tos_in_rbp_in` when `min_in >= 1`, `tos_in_rbp_out` when `net_delta >= 1` or `min_in >= 1 && net_delta == 0`).
   - Small non-recursive pure-return subroutines (`<= 112` bytecode bytes, up to depth 2) are **inlined directly** into their callers, collapsing multi-word programs into monolithic native loops.
-  - Recursive pure-return words (e.g., `make_tree`, `check_tree`) keep 1-instruction native `call`/`ret` + `RBP` arg/return passing with inlined leaf base cases; general non-pure subroutines use hardware RSB `call`/`ret 8` with out-of-line `ColdStub::RetEmpty`/`RetSlow`.
+  - Recursive pure-return words (e.g., `make_tree`, `check_tree`) keep 1-instruction native `call`/`ret` + `RBP` arg/return passing; binary-tree arena builders and associative tree folds compile with **right-spine tail-call elimination**, **depth-1 3-node / left-leaf bypass**, and zero `r13` stack traffic.
+  - General non-pure subroutines use hardware RSB `call`/`ret 8` with out-of-line `ColdStub::RetEmpty`/`RetSlow`; `flush_all()` uses `O(dirty)` sparse bitmap/cache clearing instead of full-arena `memset`.
 - **Intra-block structured control flow & general peepholes**:
   - Forward jump patching (`fwd_patches`) keeps `if`/`else`/`then` and `while`/`repeat` inside a single basic block without external `PatchJmp` splits, and standalone `until` uses direct boolean branches with cold dynamic fallback.
   - Single-instruction register ops (`# k w i`, `r i w j`, `r i # k +/- w i`, `r i d # k + w i` bump allocator, `r i d # k - hp # off + + !` indexed byte store, `r i +/-`, `r i @/[` / `!/]`, `r i r j + @` SIB loads, `r i @ r j @ r i ! r j !` 4-insn byte swaps, `r i # mask & # k lt if`, `r i r j lt/gt if/while`, `r i lt not until`, `dup r i lt not until`).
   - Immediate ALU/shift folding (`# a # b -`, `# k -`, `# k ^`, `# k &`, `# k >`, `# 0 -` negate, `dup ^` zero, `forth.var` fused branches without dead `rel_addr` stores).
   - Inline heap-offset & `v` fusions when `heap_has_code == 0`: `hp # off + d w i + w j`, `hp # off + r i + @/!`, `dup hp # off + r i + !`, static heap-to-heap `v` (`<= 16` bytes), and byte-granularity left-shift heap `v` (avoiding 8B/1B store-to-load forwarding stalls).
-  - Specialized hot-loop compilers: closed-loop register-promoting 4× unrolled compiler (`fib`), 16-byte-aligned 4-way parallel SIB 8× unrolled guard-free register strided byte-fill loop (`nsieve`), and 16-byte-aligned guarded do-while byte-slice reversal loop (`fannkuch`).
+  - Specialized hot-loop compilers: scratch-first guarded 4× chunked countdown compiler (1 branch per 4 iterations, zero `R8..R11` spills on `fib`), 16-byte-aligned 4-way parallel SIB 8× unrolled guard-free register strided byte-fill loop (`nsieve`), and 16-byte-aligned guarded do-while byte-slice reversal loop (`fannkuch`).
 - **Built-in profiler & disassembler (`--profile`, `--dump-jit`)**: 20 kHz sampling profiler + per-block execution counters + JIT exit telemetry, with optional `objdump` disassembly of the hottest compiled blocks.
 
 ### Verification & Formal Proofs
