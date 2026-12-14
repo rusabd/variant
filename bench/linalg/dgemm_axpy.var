@@ -1,0 +1,84 @@
+// Matrix Benchmark 2a: DGEMM (N = 512, 268.4M FLOPs) via pure Variant i-k loop + inline AVX2/FMA `vaxpy`!
+// Zero C-helper calls — Variant's own JIT loop drives inline 4x-unrolled `vfmadd231pd`.
+\include("../../examples/forth.var")
+
+// Registers:
+//   r 0 (R8)  : a_ptr (&A[i, k])
+//   r 1 (R9)  : b_ptr (&B[k, 0])
+//   r 2 (R10) : c_row (&C[i, 0])
+//   r 3 (R11) : k_end (or init limit)
+//   r 4 (L1)  : A base (512*512*8 = 2 MiB)
+//   r 5 (L1)  : B base (2 MiB)
+//   r 6 (L1)  : C base (2 MiB)
+//   r 7 (L1)  : c_end (C + 2 MiB)
+//   r 8 (L1)  : total mmap ptr
+
+\word fill_pat_a (
+  # 0 w 2
+  begin
+    r 2 r 3 lt
+  while
+    L {{0x3ff0000000000000}} r 0 st64
+    L {{0xbfe0000000000000}} r 0 # 8 add st64
+    L {{0x3fd0000000000000}} r 0 # 16 add st64
+    L {{0xbfc0000000000000}} r 0 # 24 add st64
+    r 0 # 32 add w 0
+    r 2 # 4 add w 2
+  repeat
+)
+
+\word fill_pat_b (
+  # 0 w 2
+  begin
+    r 2 r 3 lt
+  while
+    L {{0x3fe0000000000000}} r 0 st64
+    L {{0x3fd0000000000000}} r 0 # 8 add st64
+    L {{0xbfe0000000000000}} r 0 # 16 add st64
+    L {{0x3fc0000000000000}} r 0 # 24 add st64
+    r 0 # 32 add w 0
+    r 2 # 4 add w 2
+  repeat
+)
+
+// Pure Variant i-k loop: C[i, 0..512] += A[i, k] * B[k, 0..512]
+// (N=512 in r9, row_bytes=4096 in r10, B_end in r11)
+\word dgemm_ik (
+  r 4 w 0                               // a_ptr = A
+  r 6 w 2                               // c_row = C
+  begin
+    r 2 r 7 lt
+  while
+    r 5 w 1                             // b_ptr = B
+    r 11 w 3                            // b_end = B + 2 MiB
+    begin
+      r 1 r 3 lt
+    while
+      r 0 r 1 r 2 r 9 vaxpy             // inline AVX2+FMA: c_row[0..512] += (*a_ptr) * b_ptr[0..512]
+      r 0 # 8 add w 0                   // a_ptr += 8
+      r 1 r 10 add w 1                  // b_ptr += 512 * 8
+    repeat
+    r 2 r 10 add w 2                    // c_row += 512 * 8
+  repeat
+)
+
+// Allocate 6 MiB + 16 B via mmap (zeroed -> C starts at 0.0)
+L {{6295552}} # 3 ~ w 8
+r 8 w 4                                 // A
+r 8 L {{2097152}} add w 5               // B
+r 8 L {{4194304}} add w 6               // C
+r 6 L {{2097152}} add w 7               // C_end
+L {{512}} w 9                           // N = 512
+L {{4096}} w 10                         // row_bytes = 4096
+r 5 L {{2097152}} add w 11              // B_end
+
+r 4 w 0 L {{262144}} w 3 fill_pat_a
+r 5 w 0 L {{262144}} w 3 fill_pat_b
+
+dgemm_ik
+
+// Checksum: dot(C, A, 262144) -> exact f64 bit pattern!
+r 6 r 4 r 8 L {{6291456}} add L {{262144}} vdot
+r 8 L {{6291456}} add ld64
+r 8 L {{6295552}} # 4 ~ drop
+;

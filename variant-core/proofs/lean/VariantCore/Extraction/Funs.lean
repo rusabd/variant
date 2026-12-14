@@ -354,8 +354,51 @@ def guard.reg_ctx_offset (idx : Std.U8) : RustM Std.U64 := do
   let i2 ← i1 * 8#u64
   guard.VMCTX_REGS_OFFSET + i2
 
+/-- [variant_core::guard::GEMM_DIM_MASK]
+    Source: 'src/guard.rs', lines 59:0-59:43
+    Visibility: public -/
+@[global_simps, irreducible] def guard.GEMM_DIM_MASK : Std.U64 := 1048575#u64
+
+/-- [variant_core::guard::GEMM_SQUARE_LIMIT]
+    Source: 'src/guard.rs', lines 60:0-60:43
+    Visibility: public -/
+@[global_simps, irreducible]
+def guard.GEMM_SQUARE_LIMIT : RustM Std.U64 := 1#u64 <<< 20#i32
+
+/-- [variant_core::guard::decode_gemm_dims]:
+    Source: 'src/guard.rs', lines 66:0-75:1
+    Visibility: public -/
+def guard.decode_gemm_dims
+  (packed : Std.U64) : RustM (Std.U64 × Std.U64 × Std.U64) := do
+  let i ← guard.GEMM_SQUARE_LIMIT
+  if packed < i
+  then ok (packed, packed, packed)
+  else
+    let m ← lift (packed &&& guard.GEMM_DIM_MASK)
+    let i1 ← packed >>> 20#i32
+    let n ← lift (i1 &&& guard.GEMM_DIM_MASK)
+    let i2 ← packed >>> 40#i32
+    let k ← lift (i2 &&& guard.GEMM_DIM_MASK)
+    ok (m, n, k)
+
+/-- [variant_core::guard::vec_elem_bytes]:
+    Source: 'src/guard.rs', lines 80:0-88:1
+    Visibility: public -/
+def guard.vec_elem_bytes (op : Std.U64) : RustM Std.U64 := do
+  if op <= 6#u64
+  then ok 8#u64
+  else if op <= 9#u64
+       then ok 4#u64
+       else ok 0#u64
+
+/-- [variant_core::guard::vec_is_valid_op]:
+    Source: 'src/guard.rs', lines 92:0-94:1
+    Visibility: public -/
+def guard.vec_is_valid_op (op : Std.U64) : RustM Bool := do
+  ok (op <= 9#u64)
+
 /-- [variant_core::guard::store_may_overlap_region]:
-    Source: 'src/guard.rs', lines 65:0-70:1
+    Source: 'src/guard.rs', lines 103:0-108:1
     Visibility: public -/
 def guard.store_may_overlap_region
   (addr : Std.U64) (width : Std.U64) (base : Std.U64) (size : Std.U64) :
@@ -368,14 +411,14 @@ def guard.store_may_overlap_region
   ok (rel < i)
 
 /-- [variant_core::guard::store_may_overlap_vmctx]:
-    Source: 'src/guard.rs', lines 75:0-77:1
+    Source: 'src/guard.rs', lines 113:0-115:1
     Visibility: public -/
 def guard.store_may_overlap_vmctx
   (addr : Std.U64) (width : Std.U64) (ctx_base : Std.U64) : RustM Bool := do
   guard.store_may_overlap_region addr width ctx_base guard.VMCTX_SIZE
 
 /-- [variant_core::guard::is_guard_free_heap_store]:
-    Source: 'src/guard.rs', lines 83:0-90:1
+    Source: 'src/guard.rs', lines 121:0-128:1
     Visibility: public -/
 def guard.is_guard_free_heap_store
   (off : Std.U64) (width : Std.U64) (heap_size : Std.U64)
@@ -391,7 +434,7 @@ def guard.is_guard_free_heap_store
     else ok false
 
 /-- [variant_core::guard::interval_disjoint]:
-    Source: 'src/guard.rs', lines 96:0-98:1
+    Source: 'src/guard.rs', lines 134:0-136:1
     Visibility: public -/
 def guard.interval_disjoint
   (lo : Std.U64) (hi : Std.U64) (base : Std.U64) (size : Std.U64) :
@@ -403,13 +446,13 @@ def guard.interval_disjoint
        ok (lo >= i)
 
 /-- [variant_core::guard::MAX_HOIST_SPAN]
-    Source: 'src/guard.rs', lines 102:0-102:44
+    Source: 'src/guard.rs', lines 140:0-140:44
     Visibility: public -/
 @[global_simps, irreducible]
 def guard.MAX_HOIST_SPAN : Std.U64 := 1073741824#u64
 
 /-- [variant_core::guard::strided_loop_guard]:
-    Source: 'src/guard.rs', lines 110:0-127:1
+    Source: 'src/guard.rs', lines 148:0-165:1
     Visibility: public -/
 def guard.strided_loop_guard
   (ptr0 : Std.U64) («end» : Std.U64) (stride : Std.U64) (ctx_base : Std.U64)
@@ -443,7 +486,7 @@ def guard.strided_loop_guard
     else ok false
 
 /-- [variant_core::guard::two_ptr_swap_guard]:
-    Source: 'src/guard.rs', lines 135:0-149:1
+    Source: 'src/guard.rs', lines 173:0-187:1
     Visibility: public -/
 def guard.two_ptr_swap_guard
   (lo : Std.U64) (hi : Std.U64) (ctx_base : Std.U64) (code_base : Std.U64)
@@ -604,33 +647,93 @@ def guard.two_ptr_swap_guard
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_FROM_R : Std.U64 := 26#u64
 
+/-- [variant_core::PRIM_VEC]
+    Source: 'src/lib.rs', lines 35:0-35:29
+    Visibility: public -/
+@[global_simps, irreducible] def PRIM_VEC : Std.U64 := 27#u64
+
 /-- [variant_core::PRIM_LIMIT]
-    Source: 'src/lib.rs', lines 36:0-36:31
+    Source: 'src/lib.rs', lines 37:0-37:31
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_LIMIT : Std.U64 := 32#u64
 
 /-- [variant_core::NUM_REGS]
-    Source: 'src/lib.rs', lines 37:0-37:31
+    Source: 'src/lib.rs', lines 38:0-38:31
     Visibility: public -/
 @[global_simps, irreducible] def NUM_REGS : Std.Usize := 16#usize
 
 /-- [variant_core::HW_REG_COUNT]
-    Source: 'src/lib.rs', lines 38:0-38:34
+    Source: 'src/lib.rs', lines 39:0-39:34
     Visibility: public -/
 @[global_simps, irreducible] def HW_REG_COUNT : Std.Usize := 4#usize
 
 /-- [variant_core::REG_INDEX_MASK]
-    Source: 'src/lib.rs', lines 39:0-39:36
+    Source: 'src/lib.rs', lines 40:0-40:36
     Visibility: public -/
 @[global_simps, irreducible] def REG_INDEX_MASK : Std.U8 := 15#u8
 
+/-- [variant_core::VEC_F64_ADD]
+    Source: 'src/lib.rs', lines 43:0-43:31
+    Visibility: public -/
+@[global_simps, irreducible] def VEC_F64_ADD : Std.U64 := 0#u64
+
+/-- [variant_core::VEC_F64_MUL]
+    Source: 'src/lib.rs', lines 44:0-44:31
+    Visibility: public -/
+@[global_simps, irreducible] def VEC_F64_MUL : Std.U64 := 1#u64
+
+/-- [variant_core::VEC_F64_AXPY]
+    Source: 'src/lib.rs', lines 45:0-45:32
+    Visibility: public -/
+@[global_simps, irreducible] def VEC_F64_AXPY : Std.U64 := 2#u64
+
+/-- [variant_core::VEC_F64_DOT]
+    Source: 'src/lib.rs', lines 46:0-46:31
+    Visibility: public -/
+@[global_simps, irreducible] def VEC_F64_DOT : Std.U64 := 3#u64
+
+/-- [variant_core::VEC_F64_SCALE]
+    Source: 'src/lib.rs', lines 47:0-47:33
+    Visibility: public -/
+@[global_simps, irreducible] def VEC_F64_SCALE : Std.U64 := 4#u64
+
+/-- [variant_core::VEC_F64_RELU]
+    Source: 'src/lib.rs', lines 48:0-48:32
+    Visibility: public -/
+@[global_simps, irreducible] def VEC_F64_RELU : Std.U64 := 5#u64
+
+/-- [variant_core::VEC_F64_GEMM]
+    Source: 'src/lib.rs', lines 49:0-49:32
+    Visibility: public -/
+@[global_simps, irreducible] def VEC_F64_GEMM : Std.U64 := 6#u64
+
+/-- [variant_core::VEC_F32_AXPY]
+    Source: 'src/lib.rs', lines 50:0-50:32
+    Visibility: public -/
+@[global_simps, irreducible] def VEC_F32_AXPY : Std.U64 := 7#u64
+
+/-- [variant_core::VEC_F32_DOT]
+    Source: 'src/lib.rs', lines 51:0-51:31
+    Visibility: public -/
+@[global_simps, irreducible] def VEC_F32_DOT : Std.U64 := 8#u64
+
+/-- [variant_core::VEC_F32_GEMM]
+    Source: 'src/lib.rs', lines 52:0-52:32
+    Visibility: public -/
+@[global_simps, irreducible] def VEC_F32_GEMM : Std.U64 := 9#u64
+
+/-- [variant_core::VEC_OP_COUNT]
+    Source: 'src/lib.rs', lines 53:0-53:33
+    Visibility: public -/
+@[global_simps, irreducible] def VEC_OP_COUNT : Std.U64 := 10#u64
+
 /-- [variant_core::DEFAULT_OPS]
-    Source: 'src/lib.rs', lines 41:0-70:2
+    Source: 'src/lib.rs', lines 55:0-85:2
     Visibility: public -/
 @[global_simps, irreducible]
 def DEFAULT_OPS : RustM (Slice (Std.U8 × Std.U64)) :=
   core.array.Array.as_slice
-    (Array.make 28#usize [
+    (Array.make 29#usize [
       (0#u8, PRIM_NOP), (46#u8, PRIM_NOP), (35#u8, PRIM_LIT8), (45#u8,
       PRIM_SUB), (94#u8, PRIM_XOR), (38#u8, PRIM_AND), (62#u8, PRIM_SHIFT),
       (64#u8, PRIM_LOAD8), (33#u8, PRIM_STORE8), (91#u8, PRIM_LOAD64), (93#u8,
@@ -639,11 +742,11 @@ def DEFAULT_OPS : RustM (Slice (Std.U8 × Std.U64)) :=
       PRIM_RET), (100#u8, PRIM_DUP), (120#u8, PRIM_SWAP), (112#u8, PRIM_DROP),
       (126#u8, PRIM_SYS), (107#u8, PRIM_HOOK), (114#u8, PRIM_REG_GET), (119#u8,
       PRIM_REG_PUT), (111#u8, PRIM_OVER), (113#u8, PRIM_POKE), (116#u8,
-      PRIM_TO_R), (102#u8, PRIM_FROM_R)
+      PRIM_TO_R), (102#u8, PRIM_FROM_R), (86#u8, PRIM_VEC)
       ])
 
 /-- [variant_core::is_primitive_entry]:
-    Source: 'src/lib.rs', lines 75:0-77:1
+    Source: 'src/lib.rs', lines 90:0-92:1
     Visibility: public -/
 def is_primitive_entry (ivt_entry : Std.U64) : RustM Bool := do
   ok (ivt_entry < PRIM_LIMIT)

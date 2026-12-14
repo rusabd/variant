@@ -55,6 +55,44 @@ pub fn reg_ctx_offset(idx: u8) -> u64 {
     VMCTX_REGS_OFFSET + ((idx & 0x0F) as u64) * 8
 }
 
+/// Mask for 20-bit packed GEMM dimensions (`M | (N << 20) | (K << 40)`).
+pub const GEMM_DIM_MASK: u64 = 0x000F_FFFF;
+pub const GEMM_SQUARE_LIMIT: u64 = 1 << 20;
+
+/// Decode packed GEMM dimensions for `PRIM_VEC` (`VEC_F64_GEMM` / `VEC_F32_GEMM`):
+/// - If `packed < 2^20`, returns square `(packed, packed, packed)`.
+/// - Otherwise unpacks 20-bit `(M, N, K)` from bits `[0..20)`, `[20..40)`, `[40..60)`.
+#[inline(always)]
+pub fn decode_gemm_dims(packed: u64) -> (u64, u64, u64) {
+    if packed < GEMM_SQUARE_LIMIT {
+        (packed, packed, packed)
+    } else {
+        let m = packed & GEMM_DIM_MASK;
+        let n = (packed >> 20) & GEMM_DIM_MASK;
+        let k = (packed >> 40) & GEMM_DIM_MASK;
+        (m, n, k)
+    }
+}
+
+/// Element byte width for `PRIM_VEC` operation `op`:
+/// `8` for `f64` modes (`0..=6`), `4` for `f32` modes (`7..=9`), `0` for unknown modes.
+#[inline(always)]
+pub fn vec_elem_bytes(op: u64) -> u64 {
+    if op <= 6 {
+        8
+    } else if op <= 9 {
+        4
+    } else {
+        0
+    }
+}
+
+/// Returns `true` iff `op` is a defined `PRIM_VEC` mode (`0..=9`).
+#[inline(always)]
+pub fn vec_is_valid_op(op: u64) -> bool {
+    op <= 9
+}
+
 /// Unified single-range unsigned wraparound check for an unaligned store of `width` bytes
 /// at `addr` against a protected region `[base, base + size)`.
 ///

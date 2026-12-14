@@ -672,3 +672,173 @@ fn non_aliasing_registers_and_new_primitives_match_jit() {
         assert_eq!(res_jit, HaltReason::Returned(Some(266)));
     }
 }
+
+#[test]
+fn vec_primitive_all_modes_and_jit_parity() {
+    // Tests all 10 `V` modes (f64 add/mul/axpy/dot/scale/relu/gemm + f32 axpy/dot/gemm)
+    // across odd non-multiple-of-16 vector lengths (23) and non-aligned rectangular GEMM (13x19x17),
+    // verifying exact numerical accuracy and interpreter-vs-JIT parity.
+    let src = r#"
+        \include("forth.var")
+        // Heap layout (all f64 unless noted):
+        //   r0 = a_ptr, r1 = b_ptr, r2 = dst_ptr, r3 = alpha_ptr
+        //   r4 = out_dot_ptr, r5 = mat_a, r6 = mat_b, r7 = mat_c
+        //   r8 = f32_a, r9 = f32_b, r10 = f32_c, r11 = f32_dot
+        // 1. f64 ADD (len=23): dst = a + b
+        r 0 r 1 r 2 # 23 # 0 V
+        // 2. f64 AXPY (len=23): dst += (*alpha) * b
+        r 3 r 1 r 2 # 23 # 2 V
+        // 3. f64 MUL (len=23): dst = dst * a
+        r 2 r 0 r 2 # 23 # 1 V
+        // 4. f64 SCALE (len=23): dst = (*alpha) * dst
+        r 3 r 2 r 2 # 23 # 4 V
+        // 5. f64 RELU (len=23): dst = max(0, dst)
+        r 2 # 0 r 2 # 23 # 5 V
+        // 6. f64 DOT (len=23): *out_dot = dot(dst, b)
+        r 2 r 1 r 4 # 23 # 3 V
+        // 7. f64 GEMM (13 x 19 x 17 packed = 13 | (19<<20) | (17<<40))
+        r 5 r 6 r 7 L {{18691717595149}} # 6 V
+        // 8. f32 AXPY (len=37): f32_c += (*f32_a) * f32_b
+        r 8 r 9 r 10 # 37 # 7 V
+        // 9. f32 DOT (len=37): *f32_dot = dot(f32_c, f32_b)
+        r 10 r 9 r 11 # 37 # 8 V
+        // 10. f32 GEMM (13 x 19 x 17) -> reuse f32 buffers at offset +1024
+        r 8 L {{1024}} add r 9 L {{1024}} add r 10 L {{1024}} add L {{18691717595149}} # 9 V
+        r 4 [
+        ;
+    "#;
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let code = assemble_str(src, Some(&base)).expect("assemble vec test");
+
+    let run_once = |use_jit: bool| -> (f64, Vec<f64>, f32, Vec<f32>) {
+        let mut vm = Vm::new();
+        let entry = vm.load_chunk(&code).expect("load_chunk");
+        let hp = vm.ctx.heap_base as usize;
+
+        // Allocate non-overlapping buffers inside 1 MiB heap
+        let a_ptr = (hp + 0x1000) as *mut f64;
+        let b_ptr = (hp + 0x2000) as *mut f64;
+        let dst_ptr = (hp + 0x3000) as *mut f64;
+        let alpha_ptr = (hp + 0x4000) as *mut f64;
+        let out_dot_ptr = (hp + 0x4008) as *mut f64;
+        let mat_a = (hp + 0x10000) as *mut f64;
+        let mat_b = (hp + 0x20000) as *mut f64;
+        let mat_c = (hp + 0x30000) as *mut f64;
+        let f32_a = (hp + 0x40000) as *mut f32;
+        let f32_b = (hp + 0x44000) as *mut f32;
+        let f32_c = (hp + 0x48000) as *mut f32;
+        let f32_dot = (hp + 0x4C000) as *mut f32;
+
+        unsafe {
+            *alpha_ptr = 1.5f64;
+            for i in 0..23 {
+                *a_ptr.add(i) = (i as f64) - 10.0;
+                *b_ptr.add(i) = 0.25 * (i as f64) + 1.0;
+                *dst_ptr.add(i) = 0.0;
+            }
+            for i in 0..(13 * 17) {
+                *mat_a.add(i) = ((i % 7) as f64) - 3.0;
+            }
+            for i in 0..(17 * 19) {
+                *mat_b.add(i) = ((i % 5) as f64) * 0.5 - 1.0;
+            }
+            for i in 0..(13 * 19) {
+                *mat_c.add(i) = 0.0;
+            }
+            for i in 0..37 {
+                *f32_a.add(i) = 2.0f32;
+                *f32_b.add(i) = (i as f32) * 0.5 - 5.0;
+                *f32_c.add(i) = 1.0f32;
+            }
+            let ma32 = (hp + 0x40000 + 1024) as *mut f32;
+            let mb32 = (hp + 0x44000 + 1024) as *mut f32;
+            let mc32 = (hp + 0x48000 + 1024) as *mut f32;
+            for i in 0..(13 * 17) {
+                *ma32.add(i) = ((i % 7) as f32) - 3.0;
+            }
+            for i in 0..(17 * 19) {
+                *mb32.add(i) = ((i % 5) as f32) * 0.5 - 1.0;
+            }
+            for i in 0..(13 * 19) {
+                *mc32.add(i) = 0.0;
+            }
+        }
+
+        vm.ctx.regs[0] = a_ptr as u64;
+        vm.ctx.regs[1] = b_ptr as u64;
+        vm.ctx.regs[2] = dst_ptr as u64;
+        vm.ctx.regs[3] = alpha_ptr as u64;
+        vm.ctx.regs[4] = out_dot_ptr as u64;
+        vm.ctx.regs[5] = mat_a as u64;
+        vm.ctx.regs[6] = mat_b as u64;
+        vm.ctx.regs[7] = mat_c as u64;
+        vm.ctx.regs[8] = f32_a as u64;
+        vm.ctx.regs[9] = f32_b as u64;
+        vm.ctx.regs[10] = f32_c as u64;
+        vm.ctx.regs[11] = f32_dot as u64;
+
+        let res = if use_jit {
+            #[cfg(target_arch = "x86_64")]
+            {
+                let mut jit = variant::jit::JitEngine::new(&mut vm);
+                jit.run(&mut vm, entry)
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                vm.run_from(entry)
+            }
+        } else {
+            vm.run_from(entry)
+        };
+        let top_bits = match res {
+            HaltReason::Returned(Some(v)) => v,
+            other => panic!("unexpected halt: {:?}", other),
+        };
+        let dot_f64 = f64::from_bits(top_bits);
+        let c64 = unsafe { std::slice::from_raw_parts(mat_c, 13 * 19).to_vec() };
+        let d32 = unsafe { *f32_dot };
+        let c32 = unsafe {
+            std::slice::from_raw_parts((hp + 0x48000 + 1024) as *const f32, 13 * 19).to_vec()
+        };
+        (dot_f64, c64, d32, c32)
+    };
+
+    // Reference scalar check
+    let mut ref_dot = 0.0f64;
+    for i in 0..23 {
+        let a = (i as f64) - 10.0;
+        let b = 0.25 * (i as f64) + 1.0;
+        let mut d = a + b;
+        d += 1.5 * b;
+        d *= a;
+        d *= 1.5;
+        if d < 0.0 {
+            d = 0.0;
+        }
+        ref_dot += d * b;
+    }
+    let mut ref_c64 = vec![0.0f64; 13 * 19];
+    for i in 0..13 {
+        for k in 0..17 {
+            let aik = (((i * 17 + k) % 7) as f64) - 3.0;
+            for j in 0..19 {
+                let bkj = (((k * 19 + j) % 5) as f64) * 0.5 - 1.0;
+                ref_c64[i * 19 + j] += aik * bkj;
+            }
+        }
+    }
+
+    let (id64, ic64, id32, ic32) = run_once(false);
+    let (jd64, jc64, jd32, jc32) = run_once(true);
+
+    assert!((id64 - ref_dot).abs() < 1e-9, "interp dot={id64} ref={ref_dot}");
+    assert!((jd64 - ref_dot).abs() < 1e-9, "jit dot={jd64} ref={ref_dot}");
+    assert!((id64 - jd64).abs() < 1e-12, "interp vs jit dot mismatch: {id64} vs {jd64}");
+    for idx in 0..ref_c64.len() {
+        assert!((ic64[idx] - ref_c64[idx]).abs() < 1e-9);
+        assert!((jc64[idx] - ref_c64[idx]).abs() < 1e-9);
+        assert!((ic32[idx] as f64 - ref_c64[idx]).abs() < 1e-4);
+        assert!((jc32[idx] as f64 - ref_c64[idx]).abs() < 1e-4);
+    }
+    assert!((id32 - jd32).abs() < 1e-4);
+}

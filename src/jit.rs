@@ -5,12 +5,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::sys::{TrapOutcome, alloc_rw, alloc_rwx, dispatch_trap, free_rw};
+use crate::vec_ops::exec_vec_op;
 use crate::vm::{
     HaltReason, PRIM_AND, PRIM_CTX, PRIM_DROP, PRIM_DUP, PRIM_FROM_R, PRIM_HERE, PRIM_HOOK,
     PRIM_JUMP, PRIM_LIMIT, PRIM_LIT8, PRIM_LOAD8, PRIM_LOAD64, PRIM_MUTATE, PRIM_NOP, PRIM_OVER,
     PRIM_POKE, PRIM_REG_GET, PRIM_REG_PUT, PRIM_RET, PRIM_SHIFT, PRIM_STORE8, PRIM_STORE64,
-    PRIM_SUB, PRIM_SWAP, PRIM_SYS, PRIM_TO_R, PRIM_VIRAL, PRIM_XOR, REG_INDEX_MASK, Vm, VmCtx,
-    viral_copy_xor,
+    PRIM_SUB, PRIM_SWAP, PRIM_SYS, PRIM_TO_R, PRIM_VEC, PRIM_VIRAL, PRIM_XOR, REG_INDEX_MASK, Vm,
+    VmCtx, viral_copy_xor,
+};
+use variant_core::{
+    VEC_F64_ADD, VEC_F64_AXPY, VEC_F64_DOT, VEC_F64_MUL, VEC_F64_RELU, VEC_F64_SCALE,
 };
 use variant_core::guard::{
     MAX_HOIST_SPAN, StoreKind, VMCTX_REGS_OFFSET, VMCTX_SIZE, is_guard_free_heap_store,
@@ -143,6 +147,7 @@ pub struct JitRuntime {
     pub helper_viral: u64,
     pub helper_sys: u64,
     pub helper_check_store: u64,
+    pub helper_vec: u64,
     pub tramp_rsp: u64,
     pub current_slot: u64,
     pub viral_slow_calls: u64,
@@ -377,6 +382,7 @@ pub struct JitEngine {
     dirty_heap_bitmap: Vec<usize>,
     dirty_ret_slots: Vec<usize>,
     heap_code_transitioned: bool,
+    has_avx2_fma: bool,
     pub profile: bool,
     prof_hits: *mut u64,
     guest_to_slot: HashMap<u64, u32>,
@@ -433,6 +439,7 @@ impl JitEngine {
             helper_viral: jit_helper_viral as usize as u64,
             helper_sys: jit_helper_sys as usize as u64,
             helper_check_store: jit_helper_check_store as usize as u64,
+            helper_vec: jit_helper_vec as usize as u64,
             tramp_rsp: 0,
             current_slot: SLOT_RUNTIME as u64,
             viral_slow_calls: 0,
@@ -457,6 +464,8 @@ impl JitEngine {
             dirty_heap_bitmap: Vec::new(),
             dirty_ret_slots: Vec::new(),
             heap_code_transitioned: false,
+            has_avx2_fma: std::is_x86_feature_detected!("avx2")
+                && std::is_x86_feature_detected!("fma"),
             profile: false,
             prof_hits,
             guest_to_slot: HashMap::new(),
@@ -1225,8 +1234,20 @@ impl JitEngine {
                             if self.live_operands.contains(&(ip + 1)) {
                                 return None;
                             }
-                            d += 1;
-                            ip += 2;
+                            let imm = unsafe { *((ip + 1) as *const u8) };
+                            let next_b = unsafe { *((ip + 2) as *const u8) };
+                            if self.has_avx2_fma
+                                && imm <= 5
+                                && vm.ctx.ivt[next_b as usize] == PRIM_VEC
+                            {
+                                // Inline AVX2+FMA `# <op> V` (zero C calls, pops 4 args!)
+                                min_d = min_d.min(d - 4);
+                                d -= 4;
+                                ip += 3;
+                            } else {
+                                d += 1;
+                                ip += 2;
+                            }
                         }
                         PRIM_REG_GET => {
                             d += 1;
@@ -4687,6 +4708,26 @@ impl JitEngine {
                                 continue;
                             }
                         }
+                        // `# <const_op> V` (inline 4x-unrolled AVX2+FMA `f64` vector kernel, zero C calls!)
+                        if self.has_avx2_fma && entry2 == PRIM_VEC && imm <= 5 {
+                            self.mark_all_bytes(cur_ip, 3);
+                            self.operand_addrs.insert(imm_addr);
+                            self.ensure_depth(&mut e, &mut st, 4);
+                            if st.tos_in_rbp {
+                                e.mov_r64_r64(RCX, RBP); // len
+                                st.tos_in_rbp = false;
+                            } else {
+                                e.mov_r64_mem(RCX, R13, 0);
+                            }
+                            e.mov_r64_mem(RDX, R13, -8); // dst
+                            e.mov_r64_mem(RSI, R13, -16); // b
+                            e.mov_r64_mem(RAX, R13, -24); // a
+                            e.sub_r64_imm8(R13, 32);
+                            st.known_depth = (st.known_depth - 4).max(0);
+                            emit_inline_vec_f64(&mut e, imm as u64);
+                            cur_ip += 3;
+                            continue;
+                        }
                         // `# a # b -` (e.g. `# 0 # 1 -` = `-1` literal!) -> single imm load!
                         if entry2 == PRIM_LIT8
                             && !self.live_operands.contains(&(cur_ip + 3))
@@ -7563,6 +7604,28 @@ impl JitEngine {
                 st.known_depth += 1;
                 false
             }
+            PRIM_VEC => {
+                // ( a, b, dst, len, op -- ) -> pure data SIMD/GEMM helper (zero SMC guards!)
+                self.ensure_depth(e, st, 5);
+                if st.tos_in_rbp {
+                    e.mov_r64_r64(RAX, RBP); // op
+                    st.tos_in_rbp = false;
+                } else {
+                    e.mov_r64_mem(RAX, R13, 0);
+                }
+                e.mov_r64_mem(RCX, R13, -8); // len (4th C-ABI arg)
+                e.mov_r64_mem(RDX, R13, -16); // dst (3rd C-ABI arg)
+                e.mov_r64_mem(RSI, R13, -24); // b   (2nd C-ABI arg)
+                e.mov_r64_mem(RDI, R13, -32); // a   (1st C-ABI arg)
+                e.sub_r64_imm8(R13, 40);
+                st.known_depth = (st.known_depth - 5).max(0);
+                emit_spill_hw_regs(e);
+                e.mov_r64_r64(R8, RAX); // op (5th C-ABI arg)
+                e.mov_r64_mem(RAX, RBX, offset_of!(JitRuntime, helper_vec) as i32);
+                e.call_r64(RAX);
+                emit_reload_hw_regs(e);
+                false
+            }
             _ => false,
         }
     }
@@ -7878,6 +7941,309 @@ extern "C" fn jit_helper_check_store(rt: *mut JitRuntime, addr: u64, width: u64)
         }
     }
     0
+}
+
+extern "C" fn jit_helper_vec(a: u64, b: u64, dst: u64, len: u64, op: u64) {
+    unsafe {
+        exec_vec_op(a, b, dst, len, op);
+    }
+}
+
+/// Emit direct inline 4x-unrolled AVX2+FMA x86-64 code for `V` (`op` in `0..=5`):
+/// Inputs: `RAX = a`, `RSI = b`, `RDX = dst`, `RCX = len` (f64 count).
+/// Preserves `RBP`, `RBX`, `R8..R15` (zero C-ABI call, zero hardware-reg spills!).
+fn emit_inline_vec_f64(e: &mut Emitter, op: u64) {
+    match op {
+        VEC_F64_ADD | VEC_F64_MUL => {
+            let is_add = op == VEC_F64_ADD;
+            e.cmp_r64_imm8(RCX, 16);
+            let j_t4 = e.jb_rel32_placeholder();
+            while e.pos % 16 != 0 {
+                e.u8(0x90);
+            }
+            let l16 = e.pos;
+            for u in 0..4 {
+                let d = (u * 32) as i32;
+                let y = u as u8;
+                e.vmovupd_ymm_mem(y, RAX, d);
+                if is_add {
+                    e.vaddpd_ymm_mem(y, y, RSI, d);
+                } else {
+                    e.vmulpd_ymm_mem(y, y, RSI, d);
+                }
+                e.vmovupd_mem_ymm(RDX, d, y);
+            }
+            e.add_r64_imm32(RAX, 128);
+            e.add_r64_imm32(RSI, 128);
+            e.add_r64_imm32(RDX, 128);
+            e.sub_r64_imm8(RCX, 16);
+            e.cmp_r64_imm8(RCX, 16);
+            e.jae_rel32_to(l16);
+
+            let t4_pos = e.pos;
+            e.patch_rel32(j_t4, t4_pos);
+            e.cmp_r64_imm8(RCX, 4);
+            let j_t1 = e.jb_rel32_placeholder();
+            let l4 = e.pos;
+            e.vmovupd_ymm_mem(0, RAX, 0);
+            if is_add {
+                e.vaddpd_ymm_mem(0, 0, RSI, 0);
+            } else {
+                e.vmulpd_ymm_mem(0, 0, RSI, 0);
+            }
+            e.vmovupd_mem_ymm(RDX, 0, 0);
+            e.add_r64_imm8(RAX, 32);
+            e.add_r64_imm8(RSI, 32);
+            e.add_r64_imm8(RDX, 32);
+            e.sub_r64_imm8(RCX, 4);
+            e.cmp_r64_imm8(RCX, 4);
+            e.jae_rel32_to(l4);
+
+            let t1_pos = e.pos;
+            e.patch_rel32(j_t1, t1_pos);
+            e.test_r64_r64(RCX, RCX);
+            let j_done = e.jz_rel32_placeholder();
+            let l1 = e.pos;
+            e.vmovsd_xmm_mem(0, RAX, 0);
+            if is_add {
+                e.vaddsd_xmm_mem(0, 0, RSI, 0);
+            } else {
+                e.vmulsd_xmm_mem(0, 0, RSI, 0);
+            }
+            e.vmovsd_mem_xmm(RDX, 0, 0);
+            e.add_r64_imm8(RAX, 8);
+            e.add_r64_imm8(RSI, 8);
+            e.add_r64_imm8(RDX, 8);
+            e.sub_r64_imm8(RCX, 1);
+            let j_back = e.jne_rel32_placeholder();
+            e.patch_rel32(j_back, l1);
+
+            let done_pos = e.pos;
+            e.patch_rel32(j_done, done_pos);
+            e.vzeroupper();
+        }
+        VEC_F64_AXPY => {
+            // dst[i] += (*a) * b[i]
+            e.vbroadcastsd_ymm_mem(0, RAX, 0);
+            e.cmp_r64_imm8(RCX, 16);
+            let j_t4 = e.jb_rel32_placeholder();
+            while e.pos % 16 != 0 {
+                e.u8(0x90);
+            }
+            let l16 = e.pos;
+            for u in 0..4 {
+                let d = (u * 32) as i32;
+                let y = (u + 1) as u8;
+                e.vmovupd_ymm_mem(y, RDX, d);
+                e.vfmadd231pd_ymm_mem(y, 0, RSI, d);
+                e.vmovupd_mem_ymm(RDX, d, y);
+            }
+            e.add_r64_imm32(RSI, 128);
+            e.add_r64_imm32(RDX, 128);
+            e.sub_r64_imm8(RCX, 16);
+            e.cmp_r64_imm8(RCX, 16);
+            e.jae_rel32_to(l16);
+
+            let t4_pos = e.pos;
+            e.patch_rel32(j_t4, t4_pos);
+            e.cmp_r64_imm8(RCX, 4);
+            let j_t1 = e.jb_rel32_placeholder();
+            let l4 = e.pos;
+            e.vmovupd_ymm_mem(1, RDX, 0);
+            e.vfmadd231pd_ymm_mem(1, 0, RSI, 0);
+            e.vmovupd_mem_ymm(RDX, 0, 1);
+            e.add_r64_imm8(RSI, 32);
+            e.add_r64_imm8(RDX, 32);
+            e.sub_r64_imm8(RCX, 4);
+            e.cmp_r64_imm8(RCX, 4);
+            e.jae_rel32_to(l4);
+
+            let t1_pos = e.pos;
+            e.patch_rel32(j_t1, t1_pos);
+            e.test_r64_r64(RCX, RCX);
+            let j_done = e.jz_rel32_placeholder();
+            let l1 = e.pos;
+            e.vmovsd_xmm_mem(1, RDX, 0);
+            e.vfmadd231sd_xmm_mem(1, 0, RSI, 0);
+            e.vmovsd_mem_xmm(RDX, 0, 1);
+            e.add_r64_imm8(RSI, 8);
+            e.add_r64_imm8(RDX, 8);
+            e.sub_r64_imm8(RCX, 1);
+            let j_back = e.jne_rel32_placeholder();
+            e.patch_rel32(j_back, l1);
+
+            let done_pos = e.pos;
+            e.patch_rel32(j_done, done_pos);
+            e.vzeroupper();
+        }
+        VEC_F64_DOT => {
+            // *dst = sum_{i=0..len-1} a[i] * b[i] (4 independent YMM accumulators!)
+            e.vxorpd_ymm(0, 0, 0);
+            e.vxorpd_ymm(1, 1, 1);
+            e.vxorpd_ymm(2, 2, 2);
+            e.vxorpd_ymm(3, 3, 3);
+            e.cmp_r64_imm8(RCX, 16);
+            let j_t4 = e.jb_rel32_placeholder();
+            while e.pos % 16 != 0 {
+                e.u8(0x90);
+            }
+            let l16 = e.pos;
+            for u in 0..4 {
+                let d = (u * 32) as i32;
+                let acc = u as u8;
+                let tmp = (u + 4) as u8;
+                e.vmovupd_ymm_mem(tmp, RAX, d);
+                e.vfmadd231pd_ymm_mem(acc, tmp, RSI, d);
+            }
+            e.add_r64_imm32(RAX, 128);
+            e.add_r64_imm32(RSI, 128);
+            e.sub_r64_imm8(RCX, 16);
+            e.cmp_r64_imm8(RCX, 16);
+            e.jae_rel32_to(l16);
+
+            let t4_pos = e.pos;
+            e.patch_rel32(j_t4, t4_pos);
+            e.vaddpd_ymm(0, 0, 1);
+            e.vaddpd_ymm(2, 2, 3);
+            e.vaddpd_ymm(0, 0, 2);
+
+            e.cmp_r64_imm8(RCX, 4);
+            let j_hsum = e.jb_rel32_placeholder();
+            let l4 = e.pos;
+            e.vmovupd_ymm_mem(4, RAX, 0);
+            e.vfmadd231pd_ymm_mem(0, 4, RSI, 0);
+            e.add_r64_imm8(RAX, 32);
+            e.add_r64_imm8(RSI, 32);
+            e.sub_r64_imm8(RCX, 4);
+            e.cmp_r64_imm8(RCX, 4);
+            e.jae_rel32_to(l4);
+
+            let hsum_pos = e.pos;
+            e.patch_rel32(j_hsum, hsum_pos);
+            e.vextractf128_xmm_ymm(1, 0, 1);
+            e.vaddpd_xmm(0, 0, 1);
+            e.vhaddpd_xmm(0, 0, 0);
+
+            e.test_r64_r64(RCX, RCX);
+            let j_done = e.jz_rel32_placeholder();
+            let l1 = e.pos;
+            e.vmovsd_xmm_mem(1, RAX, 0);
+            e.vfmadd231sd_xmm_mem(0, 1, RSI, 0);
+            e.add_r64_imm8(RAX, 8);
+            e.add_r64_imm8(RSI, 8);
+            e.sub_r64_imm8(RCX, 1);
+            let j_back = e.jne_rel32_placeholder();
+            e.patch_rel32(j_back, l1);
+
+            let done_pos = e.pos;
+            e.patch_rel32(j_done, done_pos);
+            e.vmovsd_mem_xmm(RDX, 0, 0);
+            e.vzeroupper();
+        }
+        VEC_F64_SCALE => {
+            // dst[i] = (*a) * b[i]
+            e.vbroadcastsd_ymm_mem(0, RAX, 0);
+            e.cmp_r64_imm8(RCX, 16);
+            let j_t4 = e.jb_rel32_placeholder();
+            while e.pos % 16 != 0 {
+                e.u8(0x90);
+            }
+            let l16 = e.pos;
+            for u in 0..4 {
+                let d = (u * 32) as i32;
+                let y = (u + 1) as u8;
+                e.vmulpd_ymm_mem(y, 0, RSI, d);
+                e.vmovupd_mem_ymm(RDX, d, y);
+            }
+            e.add_r64_imm32(RSI, 128);
+            e.add_r64_imm32(RDX, 128);
+            e.sub_r64_imm8(RCX, 16);
+            e.cmp_r64_imm8(RCX, 16);
+            e.jae_rel32_to(l16);
+
+            let t4_pos = e.pos;
+            e.patch_rel32(j_t4, t4_pos);
+            e.cmp_r64_imm8(RCX, 4);
+            let j_t1 = e.jb_rel32_placeholder();
+            let l4 = e.pos;
+            e.vmulpd_ymm_mem(1, 0, RSI, 0);
+            e.vmovupd_mem_ymm(RDX, 0, 1);
+            e.add_r64_imm8(RSI, 32);
+            e.add_r64_imm8(RDX, 32);
+            e.sub_r64_imm8(RCX, 4);
+            e.cmp_r64_imm8(RCX, 4);
+            e.jae_rel32_to(l4);
+
+            let t1_pos = e.pos;
+            e.patch_rel32(j_t1, t1_pos);
+            e.test_r64_r64(RCX, RCX);
+            let j_done = e.jz_rel32_placeholder();
+            let l1 = e.pos;
+            e.vmulsd_xmm_mem(1, 0, RSI, 0);
+            e.vmovsd_mem_xmm(RDX, 0, 1);
+            e.add_r64_imm8(RSI, 8);
+            e.add_r64_imm8(RDX, 8);
+            e.sub_r64_imm8(RCX, 1);
+            let j_back = e.jne_rel32_placeholder();
+            e.patch_rel32(j_back, l1);
+
+            let done_pos = e.pos;
+            e.patch_rel32(j_done, done_pos);
+            e.vzeroupper();
+        }
+        VEC_F64_RELU => {
+            // dst[i] = max(0.0, a[i])
+            e.vxorpd_ymm(0, 0, 0);
+            e.cmp_r64_imm8(RCX, 16);
+            let j_t4 = e.jb_rel32_placeholder();
+            while e.pos % 16 != 0 {
+                e.u8(0x90);
+            }
+            let l16 = e.pos;
+            for u in 0..4 {
+                let d = (u * 32) as i32;
+                let y = (u + 1) as u8;
+                e.vmaxpd_ymm_mem(y, 0, RAX, d);
+                e.vmovupd_mem_ymm(RDX, d, y);
+            }
+            e.add_r64_imm32(RAX, 128);
+            e.add_r64_imm32(RDX, 128);
+            e.sub_r64_imm8(RCX, 16);
+            e.cmp_r64_imm8(RCX, 16);
+            e.jae_rel32_to(l16);
+
+            let t4_pos = e.pos;
+            e.patch_rel32(j_t4, t4_pos);
+            e.cmp_r64_imm8(RCX, 4);
+            let j_t1 = e.jb_rel32_placeholder();
+            let l4 = e.pos;
+            e.vmaxpd_ymm_mem(1, 0, RAX, 0);
+            e.vmovupd_mem_ymm(RDX, 0, 1);
+            e.add_r64_imm8(RAX, 32);
+            e.add_r64_imm8(RDX, 32);
+            e.sub_r64_imm8(RCX, 4);
+            e.cmp_r64_imm8(RCX, 4);
+            e.jae_rel32_to(l4);
+
+            let t1_pos = e.pos;
+            e.patch_rel32(j_t1, t1_pos);
+            e.test_r64_r64(RCX, RCX);
+            let j_done = e.jz_rel32_placeholder();
+            let l1 = e.pos;
+            e.vmaxsd_xmm_mem(1, 0, RAX, 0);
+            e.vmovsd_mem_xmm(RDX, 0, 1);
+            e.add_r64_imm8(RAX, 8);
+            e.add_r64_imm8(RDX, 8);
+            e.sub_r64_imm8(RCX, 1);
+            let j_back = e.jne_rel32_placeholder();
+            e.patch_rel32(j_back, l1);
+
+            let done_pos = e.pos;
+            e.patch_rel32(j_done, done_pos);
+            e.vzeroupper();
+        }
+        _ => unreachable!(),
+    }
 }
 
 extern "C" fn jit_helper_viral(
@@ -8690,5 +9056,133 @@ impl Emitter {
         unsafe {
             (self.buf.add(patch_pos) as *mut i32).write_unaligned(disp);
         }
+    }
+
+    // --- x86-64 AVX2 + FMA3 VEX instruction encoders (for inline `PRIM_VEC` / `V`) ---
+    fn vex3(&mut self, mm: u8, w: bool, reg: u8, idx: u8, rm: u8, vvvv: u8, l256: bool, pp: u8) {
+        self.u8(0xC4);
+        let r_bit = if reg < 8 { 0x80 } else { 0 };
+        let x_bit = if idx < 8 { 0x40 } else { 0 };
+        let b_bit = if rm < 8 { 0x20 } else { 0 };
+        self.u8(r_bit | x_bit | b_bit | (mm & 0x1F));
+        let w_bit = if w { 0x80 } else { 0 };
+        let v_bits = ((!vvvv) & 0x0F) << 3;
+        let l_bit = if l256 { 0x04 } else { 0 };
+        self.u8(w_bit | v_bits | l_bit | (pp & 0x03));
+    }
+
+    fn vzeroupper(&mut self) {
+        self.u8(0xC5);
+        self.u8(0xF8);
+        self.u8(0x77);
+    }
+
+    fn vmovupd_ymm_mem(&mut self, dst: u8, base: u8, disp: i32) {
+        self.vex3(1, false, dst, 0, base, 0, true, 1);
+        self.u8(0x10);
+        self.emit_modrm_disp(dst, base, disp);
+    }
+
+    fn vmovupd_mem_ymm(&mut self, base: u8, disp: i32, src: u8) {
+        self.vex3(1, false, src, 0, base, 0, true, 1);
+        self.u8(0x11);
+        self.emit_modrm_disp(src, base, disp);
+    }
+
+    fn vmovsd_xmm_mem(&mut self, dst: u8, base: u8, disp: i32) {
+        self.vex3(1, false, dst, 0, base, 0, false, 3);
+        self.u8(0x10);
+        self.emit_modrm_disp(dst, base, disp);
+    }
+
+    fn vmovsd_mem_xmm(&mut self, base: u8, disp: i32, src: u8) {
+        self.vex3(1, false, src, 0, base, 0, false, 3);
+        self.u8(0x11);
+        self.emit_modrm_disp(src, base, disp);
+    }
+
+    fn vbroadcastsd_ymm_mem(&mut self, dst: u8, base: u8, disp: i32) {
+        self.vex3(2, false, dst, 0, base, 0, true, 1);
+        self.u8(0x19);
+        self.emit_modrm_disp(dst, base, disp);
+    }
+
+    fn vxorpd_ymm(&mut self, dst: u8, a: u8, b: u8) {
+        self.vex3(1, false, dst, 0, b, a, true, 1);
+        self.u8(0x57);
+        self.u8(0xC0 | ((dst & 7) << 3) | (b & 7));
+    }
+
+    fn vaddpd_ymm(&mut self, dst: u8, a: u8, b: u8) {
+        self.vex3(1, false, dst, 0, b, a, true, 1);
+        self.u8(0x58);
+        self.u8(0xC0 | ((dst & 7) << 3) | (b & 7));
+    }
+
+    fn vaddpd_ymm_mem(&mut self, dst: u8, a: u8, base: u8, disp: i32) {
+        self.vex3(1, false, dst, 0, base, a, true, 1);
+        self.u8(0x58);
+        self.emit_modrm_disp(dst, base, disp);
+    }
+
+    fn vmulpd_ymm_mem(&mut self, dst: u8, a: u8, base: u8, disp: i32) {
+        self.vex3(1, false, dst, 0, base, a, true, 1);
+        self.u8(0x59);
+        self.emit_modrm_disp(dst, base, disp);
+    }
+
+    fn vmaxpd_ymm_mem(&mut self, dst: u8, a: u8, base: u8, disp: i32) {
+        self.vex3(1, false, dst, 0, base, a, true, 1);
+        self.u8(0x5F);
+        self.emit_modrm_disp(dst, base, disp);
+    }
+
+    fn vfmadd231pd_ymm_mem(&mut self, dst: u8, a: u8, base: u8, disp: i32) {
+        self.vex3(2, true, dst, 0, base, a, true, 1);
+        self.u8(0xB8);
+        self.emit_modrm_disp(dst, base, disp);
+    }
+
+    fn vaddsd_xmm_mem(&mut self, dst: u8, a: u8, base: u8, disp: i32) {
+        self.vex3(1, false, dst, 0, base, a, false, 3);
+        self.u8(0x58);
+        self.emit_modrm_disp(dst, base, disp);
+    }
+
+    fn vmulsd_xmm_mem(&mut self, dst: u8, a: u8, base: u8, disp: i32) {
+        self.vex3(1, false, dst, 0, base, a, false, 3);
+        self.u8(0x59);
+        self.emit_modrm_disp(dst, base, disp);
+    }
+
+    fn vmaxsd_xmm_mem(&mut self, dst: u8, a: u8, base: u8, disp: i32) {
+        self.vex3(1, false, dst, 0, base, a, false, 3);
+        self.u8(0x5F);
+        self.emit_modrm_disp(dst, base, disp);
+    }
+
+    fn vfmadd231sd_xmm_mem(&mut self, dst: u8, a: u8, base: u8, disp: i32) {
+        self.vex3(2, true, dst, 0, base, a, false, 1);
+        self.u8(0xB9);
+        self.emit_modrm_disp(dst, base, disp);
+    }
+
+    fn vextractf128_xmm_ymm(&mut self, dst: u8, src: u8, imm8: u8) {
+        self.vex3(3, false, src, 0, dst, 0, true, 1);
+        self.u8(0x19);
+        self.u8(0xC0 | ((src & 7) << 3) | (dst & 7));
+        self.u8(imm8);
+    }
+
+    fn vaddpd_xmm(&mut self, dst: u8, a: u8, b: u8) {
+        self.vex3(1, false, dst, 0, b, a, false, 1);
+        self.u8(0x58);
+        self.u8(0xC0 | ((dst & 7) << 3) | (b & 7));
+    }
+
+    fn vhaddpd_xmm(&mut self, dst: u8, a: u8, b: u8) {
+        self.vex3(1, false, dst, 0, b, a, false, 1);
+        self.u8(0x7C);
+        self.u8(0xC0 | ((dst & 7) << 3) | (b & 7));
     }
 }

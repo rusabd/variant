@@ -1,18 +1,19 @@
 use crate::sys::{TrapOutcome, alloc_rw, dispatch_trap, free_rw};
+use crate::vec_ops::exec_vec_op;
 use variant_core::alu::eval_shift;
 use variant_core::viral::{CopyDir, overlap_copy_dir, viral_copy_xor_slice, viral_xor_inplace};
 pub use variant_core::{
     DEFAULT_OPS, HW_REG_COUNT, NUM_REGS, PRIM_AND, PRIM_CTX, PRIM_DROP, PRIM_DUP, PRIM_FROM_R,
     PRIM_HERE, PRIM_HOOK, PRIM_JUMP, PRIM_LIMIT, PRIM_LIT8, PRIM_LOAD8, PRIM_LOAD64, PRIM_MUTATE,
     PRIM_NOP, PRIM_OVER, PRIM_POKE, PRIM_REG_GET, PRIM_REG_PUT, PRIM_RET, PRIM_SHIFT, PRIM_STORE8,
-    PRIM_STORE64, PRIM_SUB, PRIM_SWAP, PRIM_SYS, PRIM_TO_R, PRIM_VIRAL, PRIM_XOR, REG_INDEX_MASK,
-    is_primitive_entry,
+    PRIM_STORE64, PRIM_SUB, PRIM_SWAP, PRIM_SYS, PRIM_TO_R, PRIM_VEC, PRIM_VIRAL, PRIM_XOR,
+    REG_INDEX_MASK, is_primitive_entry,
 };
 
-pub const PRIM_NAMES: [&str; 27] = [
+pub const PRIM_NAMES: [&str; 28] = [
     "NOP", "LIT8", "SUB", "XOR", "AND", "SHIFT", "LOAD8", "STORE8", "LOAD64", "STORE64", "HERE",
     "CTX", "MUTATE", "VIRAL", "JUMP", "RET", "DUP", "SWAP", "DROP", "SYS", "HOOK", "REG_GET",
-    "REG_PUT", "OVER", "POKE", "TO_R", "FROM_R",
+    "REG_PUT", "OVER", "POKE", "TO_R", "FROM_R", "VEC",
 ];
 
 const STACK_WORDS: usize = 8192;
@@ -481,6 +482,16 @@ impl Vm {
                         };
                         push!(val);
                     }
+                    PRIM_VEC => {
+                        let op = pop!();
+                        let len = pop!();
+                        let dst = pop!();
+                        let b = pop!();
+                        let a = pop!();
+                        unsafe {
+                            exec_vec_op(a, b, dst, len, op);
+                        }
+                    }
                     _ => {}
                 }
             } else {
@@ -732,6 +743,16 @@ impl Vm {
                             v
                         };
                         push!(val);
+                    }
+                    PRIM_VEC => {
+                        let op = pop!();
+                        let len = pop!();
+                        let dst = pop!();
+                        let b = pop!();
+                        let a = pop!();
+                        unsafe {
+                            exec_vec_op(a, b, dst, len, op);
+                        }
                     }
                     _ => {}
                 }

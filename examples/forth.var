@@ -28,6 +28,17 @@
 \macro poke  ( q )
 \macro tor   ( t )
 \macro fromr ( f )
+\macro vecop ( V )
+\macro vadd   ( # 0 V )
+\macro vmul   ( # 1 V )
+\macro vaxpy  ( # 2 V )
+\macro vdot   ( # 3 V )
+\macro vscale ( # 4 V )
+\macro vrelu  ( # 5 V )
+\macro dgemm  ( # 6 V )
+\macro saxpy  ( # 7 V )
+\macro sdot   ( # 8 V )
+\macro sgemm  ( # 9 V )
 
 // Forth-style signed comparisons: -1 = TRUE, 0 = FALSE
 \macro lt    ( - # 63 > )

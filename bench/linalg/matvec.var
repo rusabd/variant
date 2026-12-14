@@ -1,0 +1,93 @@
+// Vector/Matrix Benchmark 1: Dense Matrix-Vector + Bias + ReLU + Dot (N = 1024, 25 iters)
+// Computes 25x: y[i] = dot(A[i,:], x), y = relu(y + b), out = dot(y, x)
+// 100% JIT-inlined AVX2+FMA `V` primitives (zero C helper calls!).
+\include("../../examples/forth.var")
+
+// Registers:
+//   r 0 (R8)  : row pointer into A (or init cursor)
+//   r 1 (R9)  : x vector ptr (1024 x f64)
+//   r 2 (R10) : y element / output ptr
+//   r 3 (R11) : loop index / limit
+//   r 4 (L1)  : A matrix base (1024*1024 x f64 = 8 MiB)
+//   r 5 (L1)  : b vector base (1024 x f64 = 8 KiB)
+//   r 6 (L1)  : y vector base (1024 x f64 = 8 KiB)
+//   r 7 (L1)  : out scalar ptr (8 B)
+//   r 8 (L1)  : outer iter counter
+//   r 9 (L1)  : row end ptr
+//   r 10 (L1) : total alloc ptr (for munmap)
+
+// Fill a buffer of `r3` f64 elements at `r0` using exact dyadic pattern {1.0, -0.5, 0.25, -0.125}
+\word fill_pat_a (
+  # 0 w 2
+  begin
+    r 2 r 3 lt
+  while
+    L {{0x3ff0000000000000}} r 0 st64
+    L {{0xbfe0000000000000}} r 0 # 8 add st64
+    L {{0x3fd0000000000000}} r 0 # 16 add st64
+    L {{0xbfc0000000000000}} r 0 # 24 add st64
+    r 0 # 32 add w 0
+    r 2 # 4 add w 2
+  repeat
+)
+
+// Fill a buffer of `r3` f64 elements at `r0` using exact dyadic pattern {0.5, 0.25, -0.5, 0.125}
+\word fill_pat_b (
+  # 0 w 2
+  begin
+    r 2 r 3 lt
+  while
+    L {{0x3fe0000000000000}} r 0 st64
+    L {{0x3fd0000000000000}} r 0 # 8 add st64
+    L {{0xbfe0000000000000}} r 0 # 16 add st64
+    L {{0x3fc0000000000000}} r 0 # 24 add st64
+    r 0 # 32 add w 0
+    r 2 # 4 add w 2
+  repeat
+)
+
+// Compute one full matvec + bias + relu + dot pass (N = 1024 in r11, row_bytes = 8192 in r12)
+\word matvec_pass (
+  r 4 w 0                               // row_ptr = A
+  r 6 w 2                               // y_ptr = y
+  begin
+    r 0 r 9 lt
+  while
+    r 0 r 1 r 2 r 11 vdot               // *y_ptr = dot(row_ptr, x, 1024)
+    r 0 r 12 add w 0                    // row_ptr += 1024 * 8
+    r 2 # 8 add w 2                     // y_ptr += 8
+  repeat
+  r 6 r 5 r 6 r 11 vadd                 // y = y + b
+  r 6 # 0 r 6 r 11 vrelu                // y = relu(y)
+  r 6 r 1 r 7 r 11 vdot                 // *out = dot(y, x)
+)
+
+// Allocate 8.5 MiB via mmap (~3)
+L {{8912896}} # 3 ~ w 10
+r 10 w 4                                // A = base
+r 10 L {{8388608}} add w 1              // x = base + 8 MiB
+r 10 L {{8396800}} add w 5              // b = x + 8 KiB
+r 10 L {{8404992}} add w 6              // y = b + 8 KiB
+r 10 L {{8413184}} add w 7              // out = y + 8 KiB
+r 4 L {{8388608}} add w 9               // A_end = A + 8 MiB
+L {{1024}} w 11                         // N = 1024
+L {{8192}} w 12                         // row_bytes = 8192
+
+// Initialize A (1048576 f64), x (1024 f64), b (1024 f64)
+r 4 w 0 L {{1048576}} w 3 fill_pat_a
+r 1 w 0 L {{1024}} w 3 fill_pat_b
+r 5 w 0 L {{1024}} w 3 fill_pat_b
+
+// Run 25 passes (52.5M FLOPs)
+# 25 w 8
+begin
+  r 8 # 0 gt
+while
+  matvec_pass
+  r 8 # 1 sub w 8
+repeat
+
+// Read final IEEE-754 f64 bit pattern onto stack & unmap
+r 7 ld64
+r 10 L {{8912896}} # 4 ~ drop
+;

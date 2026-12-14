@@ -1101,4 +1101,84 @@ theorem reg4_sub_imm_equiv (r0 r1 r2 r3 k : Std.U64) (idx : Std.U8) :
     simp only [semantics.reg4_sub_imm, semantics.reg4_get, semantics.reg4_put,
           eval_sub_eq, wrapping_sub_u64_eq, lift, h, bind_ok]
 
+/-! ## 10. Block-Vector Primitive (`PRIM_VEC` / `V`) Semantics & Dimension Packing -/
+
+/-- `PRIM_VEC` (27) is a valid built-in VM primitive (`< PRIM_LIMIT = 32`). -/
+theorem prim_vec_is_primitive :
+    is_primitive_entry PRIM_VEC = ok true := by
+  unfold is_primitive_entry PRIM_VEC PRIM_LIMIT
+  apply congrArg ok
+  decide
+
+/-- Square GEMM encoding: any `n < 2^20` decodes to `(n, n, n)`. -/
+theorem decode_gemm_dims_square (n : Std.U64) (hn : n.val < 1048576) :
+    guard.decode_gemm_dims n = ok (n, n, n) := by
+  have hlim : guard.GEMM_SQUARE_LIMIT = ok 1048576#u64 := by
+    unfold guard.GEMM_SQUARE_LIMIT; rfl
+  have hlt : n < 1048576#u64 := by
+    change n.val < (1048576#u64).val
+    have : (1048576#u64).val = 1048576 := by decide
+    omega
+  simp only [guard.decode_gemm_dims, hlim, bind_ok, hlt, ↓reduceIte]
+
+/-- Rectangular GEMM decoding always returns 20-bit bounded dimensions `(m, n, k)` each `< 2^20`. -/
+theorem decode_gemm_dims_bounded (packed : Std.U64) :
+    ∃ m n k : Std.U64,
+      guard.decode_gemm_dims packed = ok (m, n, k) ∧
+      m.val < 1048576 ∧ n.val < 1048576 ∧ k.val < 1048576 := by
+  have hlim : guard.GEMM_SQUARE_LIMIT = ok 1048576#u64 := by
+    unfold guard.GEMM_SQUARE_LIMIT; rfl
+  have hmask : guard.GEMM_DIM_MASK = 1048575#u64 := by
+    unfold guard.GEMM_DIM_MASK; rfl
+  by_cases hlt : packed.val < 1048576
+  · refine ⟨packed, packed, packed, ?_, hlt, hlt, hlt⟩
+    exact decode_gemm_dims_square packed hlt
+  · have hnlt : ¬(packed < 1048576#u64) := by
+      change ¬(packed.val < (1048576#u64).val)
+      have : (1048576#u64).val = 1048576 := by decide
+      omega
+    have hshr20 : (packed >>> 20#i32) = ok (⟨packed.bv >>> (20 : Nat)⟩ : Std.U64) := by
+      rfl
+    have hshr40 : (packed >>> 40#i32) = ok (⟨packed.bv >>> (40 : Nat)⟩ : Std.U64) := by
+      rfl
+    let m : Std.U64 := packed &&& 1048575#u64
+    let n : Std.U64 := (⟨packed.bv >>> (20 : Nat)⟩ : Std.U64) &&& 1048575#u64
+    let k : Std.U64 := (⟨packed.bv >>> (40 : Nat)⟩ : Std.U64) &&& 1048575#u64
+    have hbound : ∀ x : Std.U64, (x &&& 1048575#u64).val < 1048576 := by
+      intro x
+      cases x with | mk xbv =>
+      dsimp only [UScalarTy.numBits] at xbv
+      change (xbv &&& 1048575#64).toNat < 1048576
+      have hb : (xbv &&& 1048575#64) < 1048576#64 := by bv_decide
+      exact hb
+    refine ⟨m, n, k, ?_, hbound _, hbound _, hbound _⟩
+    simp only [guard.decode_gemm_dims, hlim, hmask, bind_ok, hnlt, ↓reduceIte, lift, hshr20, hshr40]
+    rfl
+
+/-- Element byte width classification is exact: `f64` ops (`0..=6`) -> `8`, `f32` ops (`7..=9`) -> `4`,
+    and every valid op (`vec_is_valid_op op = ok true`) has positive width. -/
+theorem vec_elem_bytes_valid_spec (op : Std.U64) :
+    guard.vec_elem_bytes op =
+      ok (if op.val ≤ 6 then 8#u64 else if op.val ≤ 9 then 4#u64 else 0#u64) ∧
+    (guard.vec_is_valid_op op = ok true ↔ op.val ≤ 9) := by
+  constructor
+  · simp only [guard.vec_elem_bytes]
+    have h6 : (op ≤ 6#u64) ↔ op.val ≤ 6 := by
+      change (op.val ≤ (6#u64).val) ↔ op.val ≤ 6
+      have : (6#u64).val = 6 := by decide
+      omega
+    have h9 : (op ≤ 9#u64) ↔ op.val ≤ 9 := by
+      change (op.val ≤ (9#u64).val) ↔ op.val ≤ 9
+      have : (9#u64).val = 9 := by decide
+      omega
+    by_cases hc6 : op.val ≤ 6
+    · simp [h6.mpr hc6, hc6]
+    · by_cases hc9 : op.val ≤ 9
+      · simp [mt h6.mp hc6, hc6, h9.mpr hc9, hc9]
+      · simp [mt h6.mp hc6, hc6, mt h9.mp hc9, hc9]
+  · simp only [guard.vec_is_valid_op, ok.injEq, decide_eq_true_eq]
+    change (op.val ≤ (9#u64).val) ↔ op.val ≤ 9
+    have : (9#u64).val = 9 := by decide
+    omega
+
 end VariantCore.Verification

@@ -1,0 +1,47 @@
+// Matrix Benchmark 3: SGEMM (N = 512, 268.4M f32 FLOPs) via Variant `sgemm` (`V # 9`, 4x24 AVX2+FMA tile)!
+\include("../../examples/forth.var")
+
+// Pack pairs of exact dyadic f32 values into 64-bit stores:
+//   pat_a: {1.0f (0x3f800000), -0.5f (0xbf000000), 0.25f (0x3e800000), -0.125f (0xbe000000)}
+//   pat_b: {0.5f (0x3f000000), 0.25f (0x3e800000), -0.5f (0xbf000000), 0.125f (0x3e000000)}
+\word fill_pat_a32 (
+  # 0 w 2
+  begin
+    r 2 r 3 lt
+  while
+    L {{0xbf0000003f800000}} r 0 st64
+    L {{0xbe0000003e800000}} r 0 # 8 add st64
+    r 0 # 16 add w 0
+    r 2 # 4 add w 2
+  repeat
+)
+
+\word fill_pat_b32 (
+  # 0 w 2
+  begin
+    r 2 r 3 lt
+  while
+    L {{0x3e8000003f000000}} r 0 st64
+    L {{0x3e000000bf000000}} r 0 # 8 add st64
+    r 0 # 16 add w 0
+    r 2 # 4 add w 2
+  repeat
+)
+
+// Allocate 3 MiB + 4 KiB via mmap (A, B, C each 512*512*4 = 1 MiB)
+L {{3149824}} # 3 ~ w 8
+r 8 w 4                                 // A
+r 8 L {{1048576}} add w 5               // B
+r 8 L {{2097152}} add w 6               // C
+
+r 4 w 0 L {{262144}} w 3 fill_pat_a32
+r 5 w 0 L {{262144}} w 3 fill_pat_b32
+
+// C += A * B (512 x 512 f32)
+r 4 r 5 r 6 L {{512}} sgemm
+
+// Checksum: sdot(C, A, 262144) -> mask low 32 bits (exact IEEE-754 f32 bit pattern!)
+r 6 r 4 r 8 L {{3145728}} add L {{262144}} sdot
+r 8 L {{3145728}} add ld64 L {{0xffffffff}} and
+r 8 L {{3149824}} # 4 ~ drop
+;

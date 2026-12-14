@@ -47,7 +47,7 @@ To maximize both pure-interpreter and JIT throughput while preserving first-clas
 ### IVT Dispatch Semantics
 
 Every fetched opcode byte `op` (`0..255`) indexes `entry = ctx.ivt[op as usize]`:
-- **`entry < 32`**: Execute built-in core primitive `entry` directly (IDs `0..26` currently defined; `27..31` reserved as NOP).
+- **`entry < 32`**: Execute built-in core primitive `entry` directly (IDs `0..27` currently defined; `28..31` reserved as NOP).
 - **`entry >= 32`**: Treated as a raw host code pointer (`*mut u8`). The VM pushes the current `ip` (pointing to the byte immediately after `op`) onto the Return Stack and sets `ip = entry as *mut u8`.
 
 Because valid user-space pointers on 64-bit OSes are always `>= 0x1000`, primitive IDs (`0..31`) never collide with host code pointers. All uninitialized IVT slots are initialized to `0` (`NOP`), so every byte `0x00..0xFF` is safely executable as a NOP sled or metamorphic junk padding until hooked.
@@ -60,7 +60,7 @@ Because valid user-space pointers on 64-bit OSes are always `>= 0x1000`, primiti
 
 ---
 
-## 3. Core ISA (27 Primitives)
+## 3. Core ISA (28 Primitives)
 
 All operations operate on 64-bit stack cells. `ip` is incremented past the fetched opcode byte *before* the primitive executes (so inside every primitive, `ip` points to the byte immediately following the opcode).
 
@@ -93,6 +93,14 @@ All operations operate on 64-bit stack cells. `ip` is incremented past the fetch
 | `24` | `q` | **Poke** | `( val addr -- )` | Explicit arbitrary-address code/meta byte write `*(addr as *mut u8) = val as u8` with full JIT SMC invalidation. |
 | `25` | `t` | **ToR** | `( val -- )` | Move top of data stack onto return stack (`>r`). |
 | `26` | `f` | **FromR** | `( -- val )` | Move top of return stack onto data stack (`r>`). |
+| `27` | `V` | **Vec** | `( a b dst len op -- )` | Pure-data SIMD/matrix block primitive (`op = 0..5`: `f64` `add`/`mul`/`axpy`/`dot`/`scale`/`relu`; `6`: `f64` `gemm`; `7..9`: `f32` `axpy`/`dot`/`gemm`). |
+
+### Notes on `V` (Block-Vector & Matrix Primitive)
+
+Symmetric with `v` (viral block copy-XOR), `V` provides a single minimal, pure-data (`StoreKind::Data`, zero SMC guards) vector/matrix primitive over raw Variant pointers:
+- **`op = 0..5` (`f64` vector ops)**: `0` `add` (`dst = a + b`), `1` `mul` (`dst = a * b`), `2` `axpy` (`dst += (*a) * b`), `3` `dot` (`*dst = sum(a * b)`), `4` `scale` (`dst = (*a) * b`), `5` `relu` (`dst = max(0, a)`). Under `--jit` on AVX2+FMA CPUs, `# <op> V` emits direct **4×-unrolled inline x86-64 AVX2+FMA machine code** (`vfmadd231pd` / `vaddpd` / `vmulpd` / `vmaxpd` + `vzeroupper`) with zero C calls.
+- **`op = 6` (`f64` GEMM) & `op = 9` (`f32` GEMM)**: `C[M×N] += A[M×K] * B[K×N]` using cache-blocked 4×12 (`f64`) / 4×24 (`f32`) AVX2+FMA register-blocked micro-kernels. `len < 2^20` encodes square `(len, len, len)`; otherwise `M | (N << 20) | (K << 40)` packs arbitrary 20-bit rectangular dimensions (`decode_gemm_dims` proven in Lean 4).
+- **`op = 7..8` (`f32` vector ops)**: `7` `saxpy` and `8` `sdot` (8× `f32`/YMM).
 
 ### Notes on `v` (Viral Block Copy-XOR)
 
@@ -278,22 +286,23 @@ Zero external third-party Rust crates are used; the main `variant` crate depends
 ```text
 variant-core/                 // Pure safe core semantics (#![forbid(unsafe_code)]), hax-verified
   src/
-    lib.rs                    // Core primitive IDs (0..26), DEFAULT_OPS, NUM_REGS, is_primitive_entry
+    lib.rs                    // Core primitive IDs (0..27), DEFAULT_OPS, NUM_REGS, VEC_* modes
     alu.rs                    // Wrapping subtraction & saturated/signed shift semantics
-    guard.rs                  // Domain-separated StoreKind, VmCtx layout (2240 B), register indexing
+    guard.rs                  // Domain-separated StoreKind, VmCtx layout (2240 B), GEMM dim packing
     viral.rs                  // Overlap-safe copy direction & XOR-copy / XOR-in-place semantics
     semantics.rs              // Pure stack/ALU/register model for verified JIT peephole & loop rewrites
   proofs/lean/                // Auto-extracted via `cargo hax into lean` + Lean 4 proofs
-    VariantCore/Verification/ProofObligations.lean  // 40 sorry-free theorems (`lake build`)
+    VariantCore/Verification/ProofObligations.lean  // 44 sorry-free theorems (`lake build`)
 src/
-  lib.rs                      // Library exports (`asm`, `jit`, `sys`, `vm`)
+  lib.rs                      // Library exports (`asm`, `jit`, `sys`, `vec_ops`, `vm`)
   main.rs                     // CLI (`run`, `asm`, `repl`, `-e`) + persistent REPL
   vm.rs                       // VmCtx, mmap arenas, IVT initialization, register-cached dispatch loop
-  jit.rs                      // x86-64 optimizing JIT, pure-return fast ABI/inliner, hot-loop compilers, profiler
+  vec_ops.rs                  // AVX2+FMA vector ops & 4x12 DGEMM / 4x24 SGEMM kernels + scalar fallback
+  jit.rs                      // x86-64 optimizing JIT, inline AVX2+FMA `V`, pure-return ABI/inliner, TCE
   sys.rs                      // `~` host traps: POSIX read/write, mmap/munmap, raw syscall, dlopen/dlsym/ccall
   asm.rs                      // Two-pass `.var` byte-assembler, `\macro`/`\word`, embedded `meta_vm`
 tests/
-  integration.rs              // 21 end-to-end tests (primitives, registers, viral idioms, FFI, Forth, JIT parity)
+  integration.rs              // 22 end-to-end tests (primitives, registers, `V` AVX2 parity, FFI, Forth, JIT)
 examples/
   std.var                     // Reusable extension hooks (`+`, `<`, `H`, `?`, `L`, `S`)
   forth.var                   // Forth-style metaprogramming library (`if`/`else`/`then`, `begin`/`until`, etc.)
@@ -311,6 +320,7 @@ course/
 bench/
   run.py, fib.{var,c,rs,go}   // Fibonacci benchmark harness (Variant vs C, Rust, Go)
   shootout/                   // Shootout suite (`nsieve`, `binary_trees`, `fannkuch`: .var/.c/.rs/.go) + `run.py`
+  linalg/                     // Vector & matrix suite (`matvec`, `dgemm`, `sgemm`: .var/.c/.rs/.go) + `run.py`
 ```
 
 ### CLI & Interactive REPL
@@ -367,8 +377,8 @@ Activated with `--jit` (or `/jit` in REPL), executing compiled native code from 
 
 1. **Formal Verification (`variant-core` → `hax` → Lean 4)**:
    - Core semantics in `variant-core/src/` are extracted to Lean 4 via `cargo hax into lean` and checked by `lake build` in `variant-core/proofs/lean/`.
-   - **40 `sorry`-free Lean 4 theorems** (`ProofObligations.lean`) prove ALU shift saturation/bounds, domain-separated zero-guard data stores (`store_data_no_smc_guard`), unified `VmCtx` store-guard soundness, non-aliasing register index bounds/layout/read-after-write/non-interference/fused add-sub equivalence, `v` overlap copy direction and XOR involution, and semantic equivalence of JIT peephole/unroll rewrites.
+   - **44 `sorry`-free Lean 4 theorems** (`ProofObligations.lean`) prove ALU shift saturation/bounds, domain-separated zero-guard data stores (`store_data_no_smc_guard`), unified `VmCtx` store-guard soundness, non-aliasing register index bounds/layout/read-after-write/non-interference/fused add-sub equivalence, `PRIM_VEC` primitive bounds & GEMM dimension packing, `v` overlap copy direction and XOR involution, and semantic equivalence of JIT peephole/unroll rewrites.
 2. **Unit & Integration Tests (`cargo test --workspace`)**:
-   - `variant-core` unit tests (4 tests) and `tests/integration.rs` (21 end-to-end tests) verifying all 27 primitives, non-aliasing registers (`r0..r15`), assembler & metaprogramming directives, self-modifying `if`, inline mutable counters, IVT hooking & chaining, polymorphic `\xor` payloads, viral closures, raw C FFI (`dlopen`/`dlsym`/`ccall`), `forth.var`, and interpreter-vs-JIT parity.
+   - `variant-core` unit tests (4 tests) and `tests/integration.rs` (22 end-to-end tests) verifying all 28 primitives, non-aliasing registers (`r0..r15`), all 10 `V` vector/matrix AVX2+FMA modes, assembler & metaprogramming directives, self-modifying `if`, inline mutable counters, IVT hooking & chaining, polymorphic `\xor` payloads, viral closures, raw C FFI (`dlopen`/`dlsym`/`ccall`), `forth.var`, and interpreter-vs-JIT parity.
 3. **Interactive Course Verification (`python3 course/verify.py --solutions`)**:
    - Verifies all 8 lessons end-to-end across both interpreter and JIT modes.

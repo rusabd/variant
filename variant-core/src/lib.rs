@@ -32,11 +32,25 @@ pub const PRIM_OVER: u64 = 23;
 pub const PRIM_POKE: u64 = 24;
 pub const PRIM_TO_R: u64 = 25;
 pub const PRIM_FROM_R: u64 = 26;
+pub const PRIM_VEC: u64 = 27;
 
 pub const PRIM_LIMIT: u64 = 32;
 pub const NUM_REGS: usize = 16;
 pub const HW_REG_COUNT: usize = 4;
 pub const REG_INDEX_MASK: u8 = 0x0F;
+
+/// Block-vector (`V`) operation mode codes (`( a, b, dst, len, op -- )`):
+pub const VEC_F64_ADD: u64 = 0;
+pub const VEC_F64_MUL: u64 = 1;
+pub const VEC_F64_AXPY: u64 = 2;
+pub const VEC_F64_DOT: u64 = 3;
+pub const VEC_F64_SCALE: u64 = 4;
+pub const VEC_F64_RELU: u64 = 5;
+pub const VEC_F64_GEMM: u64 = 6;
+pub const VEC_F32_AXPY: u64 = 7;
+pub const VEC_F32_DOT: u64 = 8;
+pub const VEC_F32_GEMM: u64 = 9;
+pub const VEC_OP_COUNT: u64 = 10;
 
 pub const DEFAULT_OPS: &[(u8, u64)] = &[
     (0x00, PRIM_NOP),
@@ -67,6 +81,7 @@ pub const DEFAULT_OPS: &[(u8, u64)] = &[
     (b'q', PRIM_POKE),
     (b't', PRIM_TO_R),
     (b'f', PRIM_FROM_R),
+    (b'V', PRIM_VEC),
 ];
 
 /// Returns `true` iff an IVT entry encodes a built-in VM primitive sentinel
