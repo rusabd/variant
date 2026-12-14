@@ -7,6 +7,7 @@ Benchmarks (exact dyadic IEEE-754 inputs -> bit-exact checksum verification acro
   3. sgemm  : C += A * B, 512x512 f32 (268.4M FLOPs) — tiled `sgemm`
 """
 
+import os
 import re
 import shutil
 import statistics
@@ -65,12 +66,12 @@ def extract_hex_bits(out: str) -> str:
     return m.group(1).lower()
 
 
-def bench_cmd(cmd, runs=RUNS):
-    run_cmd(cmd, stdout=subprocess.DEVNULL)  # warmup
+def bench_cmd(cmd, runs=RUNS, env=None):
+    run_cmd(cmd, stdout=subprocess.DEVNULL, env=env)  # warmup
     times = []
     for _ in range(runs):
         t0 = time.perf_counter()
-        run_cmd(cmd, stdout=subprocess.DEVNULL)
+        run_cmd(cmd, stdout=subprocess.DEVNULL, env=env)
         times.append((time.perf_counter() - t0) * 1000.0)
     return statistics.median(times), min(times), max(times)
 
@@ -81,6 +82,16 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="variant_linalg_") as tmp:
         tmp = Path(tmp)
+
+        openblas_bin = None
+        if shutil.which("gcc") and (Path("/usr/include/cblas.h").exists() or Path("/usr/include/x86_64-linux-gnu/cblas.h").exists()):
+            b_ob = tmp / "linalg_openblas"
+            res = subprocess.run(
+                ["gcc", "-O3", "-march=native", str(DIR / "bench_openblas.c"), "-lopenblas", "-o", str(b_ob)],
+                stderr=subprocess.DEVNULL,
+            )
+            if res.returncode == 0:
+                openblas_bin = b_ob
 
         c_bins = []
         if shutil.which("gcc"):
@@ -115,12 +126,18 @@ def main():
 
         for b in BENCHMARKS:
             targets = []
+            if openblas_bin:
+                env_1t = dict(os.environ, OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1")
+                env_mt = dict(os.environ)
+                env_mt.pop("OPENBLAS_NUM_THREADS", None)
+                targets.append(("C (OpenBLAS 1-thread)", [str(openblas_bin), b["id"]], False, env_1t))
+                targets.append(("C (OpenBLAS multi-thread)", [str(openblas_bin), b["id"]], False, env_mt))
             for label, path in c_bins:
-                targets.append((label, [str(path), b["id"]], False))
+                targets.append((label, [str(path), b["id"]], False, None))
             for label, path in rs_bins:
-                targets.append((label, [str(path), b["id"]], False))
+                targets.append((label, [str(path), b["id"]], False, None))
             if go_bin:
-                targets.append(("Go (default)", [str(go_bin), b["id"]], False))
+                targets.append(("Go (default)", [str(go_bin), b["id"]], False, None))
 
             vbin_cache = {}
             for label, var_file, use_jit in b["var_targets"]:
@@ -131,22 +148,22 @@ def main():
                 cmd = [str(VARIANT), "run", str(vbin_cache[var_file])]
                 if use_jit:
                     cmd.append("--jit")
-                targets.append((label, cmd, True))
+                targets.append((label, cmd, True, None))
 
             print(f"\n=== {b['title']} (median of {RUNS} runs) ===")
             print(f"{'Target':<32} {'Median (ms)':>11} {'Min–Max (ms)':>17} {'GFLOP/s':>10}")
             print("-" * 74)
 
             expected_bits = None
-            for label, cmd, is_var in targets:
+            for label, cmd, is_var, env in targets:
                 check_cmd = cmd + (["--stack"] if is_var else [])
-                out = subprocess.check_output(check_cmd, text=True)
+                out = subprocess.check_output(check_cmd, text=True, env=env)
                 bits = extract_hex_bits(out)
                 if expected_bits is None:
                     expected_bits = bits
                 elif bits != expected_bits:
                     sys.exit(f"Checksum mismatch on {b['id']} / {label}: got 0x{bits}, expected 0x{expected_bits}")
-                med, mn, mx = bench_cmd(cmd)
+                med, mn, mx = bench_cmd(cmd, env=env)
                 gflops = (b["flops"] / (med * 1e-3)) / 1e9
                 print(f"{label:<32} {med:>11.2f} {mn:>7.2f}–{mx:<8.2f} {gflops:>10.2f}")
 

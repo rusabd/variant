@@ -955,6 +955,34 @@ impl JitEngine {
         }
     }
 
+    /// Match `std.var` inline 64-bit literal routine `L`: `f d [ x # 8 <add> t ;` (9 bytes).
+    /// Returns `Some(add_target)` if matched.
+    fn match_std_lit64_routine(&self, vm: &Vm, target: u64) -> Option<u64> {
+        unsafe {
+            let p = target as *const u8;
+            if vm.ctx.ivt[*p as usize] != PRIM_FROM_R
+                || vm.ctx.ivt[*p.add(1) as usize] != PRIM_DUP
+                || vm.ctx.ivt[*p.add(2) as usize] != PRIM_LOAD64
+                || vm.ctx.ivt[*p.add(3) as usize] != PRIM_SWAP
+                || vm.ctx.ivt[*p.add(4) as usize] != PRIM_LIT8
+                || *p.add(5) != 8
+                || self.live_operands.contains(&(target + 5))
+            {
+                return None;
+            }
+            let add_target = vm.ctx.ivt[*p.add(6) as usize];
+            if add_target >= PRIM_LIMIT
+                && self.is_std_add_routine(vm, add_target)
+                && vm.ctx.ivt[*p.add(7) as usize] == PRIM_TO_R
+                && vm.ctx.ivt[*p.add(8) as usize] == PRIM_RET
+            {
+                Some(add_target)
+            } else {
+                None
+            }
+        }
+    }
+
     /// Match read-only ctx-header field routine: `% # <off> <add> [ ;` (6 bytes, off >= 16).
     /// E.g., `\word hp ( % # 40 + [ )` -> loads `ctx.heap_base` in 1 instruction!
     fn match_std_ctx_field_routine(&self, vm: &Vm, target: u64) -> Option<(u8, u64)> {
@@ -1319,6 +1347,12 @@ impl JitEngine {
                     min_d = min_d.min(d - 2);
                     d += 1;
                     ip += 1;
+                } else if self.match_std_lit64_routine(vm, target).is_some() {
+                    if (1..=8u64).any(|off| self.live_operands.contains(&(ip + off))) {
+                        return None;
+                    }
+                    d += 1;
+                    ip += 9;
                 } else if let Some((40, _)) = self.match_std_ctx_field_routine(vm, target) {
                     d += 1;
                     ip += 1;
@@ -1380,11 +1414,18 @@ impl JitEngine {
                     _ => 1,
                 };
             } else {
+                if self.match_std_lit64_routine(vm, entry).is_some() {
+                    ip += 9;
+                    continue;
+                }
+                if self.match_std_if_routine(vm, entry).is_some() {
+                    ip += 2;
+                    continue;
+                }
                 if entry != start_ip
                     && !self.fast_blocks.contains_key(&entry)
                     && !self.is_std_add_routine(vm, entry)
                     && self.match_std_over_routine(vm, entry).is_none()
-                    && self.match_std_if_routine(vm, entry).is_none()
                     && self.match_std_ctx_field_routine(vm, entry).is_none()
                     && !self.is_inlinable_leaf(vm, entry, 0)
                 {
@@ -5253,6 +5294,96 @@ impl JitEngine {
             } else {
                 // Hooked user opcode call (target = entry)
                 let next_ip = cur_ip + 1;
+
+                // Fast specialization 1b: `L {{imm64}}` (`f d [ x # 8 + t ;`) -> 1-insn 64-bit imm load + store/reg fusions!
+                if let Some(add_target) = self.match_std_lit64_routine(vm, entry) {
+                    self.mark_all_bytes(entry, 9);
+                    self.operand_addrs.insert(entry + 5);
+                    self.mark_all_bytes(add_target, 6);
+                    let imm_start = cur_ip + 1;
+                    let any_live = (0..8u64).any(|off| self.live_operands.contains(&(imm_start + off)));
+                    if !any_live {
+                        let imm64 = unsafe { (imm_start as *const u64).read_unaligned() };
+                        self.mark_all_bytes(imm_start, 8);
+                        for off in 0..8u64 {
+                            self.operand_addrs.insert(imm_start + off);
+                        }
+                        let after_l = cur_ip + 9;
+                        let e_next = vm.ctx.ivt[unsafe { *(after_l as *const u8) } as usize];
+                        // Fused `L {{imm64}} w i` -> direct reg load (zero r13 traffic!)
+                        if e_next == PRIM_REG_PUT {
+                            let r_idx =
+                                unsafe { *((after_l + 1) as *const u8) } & REG_INDEX_MASK;
+                            self.mark_all_bytes(after_l, 2);
+                            if is_hw_pinned_reg(r_idx) {
+                                e.mov_r64_imm64(HW_REGS[r_idx as usize], imm64);
+                            } else {
+                                e.mov_r64_imm64(RAX, imm64);
+                                e.mov_mem_r64(R12, reg_ctx_offset(r_idx) as i32, RAX);
+                            }
+                            cur_ip = after_l + 2;
+                            continue;
+                        }
+                        // Fused `L {{imm64}} r i ]` or `L {{imm64}} r i # <off> <add> ]` (direct 64-bit store, zero r13 traffic!)
+                        if e_next == PRIM_REG_GET {
+                            let r_idx =
+                                unsafe { *((after_l + 1) as *const u8) } & REG_INDEX_MASK;
+                            let e_a2 = vm.ctx.ivt[unsafe { *((after_l + 2) as *const u8) } as usize];
+                            if e_a2 == PRIM_STORE64 {
+                                self.mark_all_bytes(after_l, 3);
+                                e.mov_r64_imm64(RAX, imm64);
+                                if is_hw_pinned_reg(r_idx) {
+                                    e.mov_mem_r64(HW_REGS[r_idx as usize], 0, RAX);
+                                } else {
+                                    e.mov_r64_mem(RDX, R12, reg_ctx_offset(r_idx) as i32);
+                                    e.mov_mem_r64(RDX, 0, RAX);
+                                }
+                                cur_ip = after_l + 3;
+                                continue;
+                            }
+                            if e_a2 == PRIM_LIT8 && !self.live_operands.contains(&(after_l + 3)) {
+                                let off8 = unsafe { *((after_l + 3) as *const u8) } as i32;
+                                let e_a4 =
+                                    vm.ctx.ivt[unsafe { *((after_l + 4) as *const u8) } as usize];
+                                let e_a5 =
+                                    vm.ctx.ivt[unsafe { *((after_l + 5) as *const u8) } as usize];
+                                if e_a4 >= PRIM_LIMIT
+                                    && self.is_std_add_routine(vm, e_a4)
+                                    && e_a5 == PRIM_STORE64
+                                {
+                                    self.mark_all_bytes(after_l, 6);
+                                    self.operand_addrs.insert(after_l + 3);
+                                    self.mark_all_bytes(e_a4, 6);
+                                    e.mov_r64_imm64(RAX, imm64);
+                                    if is_hw_pinned_reg(r_idx) {
+                                        e.mov_mem_r64(HW_REGS[r_idx as usize], off8, RAX);
+                                    } else {
+                                        e.mov_r64_mem(RDX, R12, reg_ctx_offset(r_idx) as i32);
+                                        e.mov_mem_r64(RDX, off8, RAX);
+                                    }
+                                    cur_ip = after_l + 6;
+                                    continue;
+                                }
+                            }
+                        }
+                        st.flush_tos(&mut e);
+                        e.mov_r64_imm64(RBP, imm64);
+                        e.add_r64_imm8(R13, 8);
+                        st.tos_in_rbp = true;
+                        st.known_depth += 1;
+                        cur_ip = after_l;
+                        continue;
+                    } else {
+                        st.flush_tos(&mut e);
+                        e.mov_r64_imm64(RAX, imm_start);
+                        e.mov_r64_mem(RBP, RAX, 0);
+                        e.add_r64_imm8(R13, 8);
+                        st.tos_in_rbp = true;
+                        st.known_depth += 1;
+                        cur_ip += 9;
+                        continue;
+                    }
+                }
 
                 // Fast specialization 1: `+` (`# 0 x - - ;`) -> 3-insn register add!
                 if self.is_std_add_routine(vm, entry) {
