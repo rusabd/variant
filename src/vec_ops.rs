@@ -299,7 +299,10 @@ unsafe fn exec_vec_op_avx2(a: u64, b: u64, dst: u64, len: u64, op: u64) {
             while i + 16 <= n {
                 for u in 0..4 {
                     let off = i + u * 4;
-                    _mm256_storeu_pd(pd.add(off), _mm256_max_pd(zero, _mm256_loadu_pd(pa.add(off))));
+                    _mm256_storeu_pd(
+                        pd.add(off),
+                        _mm256_max_pd(zero, _mm256_loadu_pd(pa.add(off))),
+                    );
                 }
                 i += 16;
             }
@@ -409,9 +412,216 @@ unsafe fn exec_vec_op_avx2(a: u64, b: u64, dst: u64, len: u64, op: u64) {
     }
 }
 
-/// Cache-blocked 4×12 AVX2+FMA `DGEMM`: `C[M×N] += A[M×K] * B[K×N]`.
-/// Keeps 12 `ymm` accumulators (`4 rows × 12 f64 cols`) resident in registers across `K`
-/// and packs L1-resident `KC × 12` panels of `B` for sustained dual-FMA throughput.
+// ============================================================================
+// Phase 2: GotoBLAS / BLIS 5-Loop Cache-Blocked AVX2+FMA GEMM
+//   - DGEMM (`f64`): MR=6, NR=8  (12 YMM accumulators, MC=72, KC=256, NC=256)
+//   - SGEMM (`f32`): MR=6, NR=16 (12 YMM accumulators, MC=96, KC=256, NC=512)
+//   - Both A and B packed into contiguous 64-byte-aligned micro-panels (zero 4 KiB L1 aliasing)
+//   - 4x K-unrolled micro-kernels with software prefetching
+// ============================================================================
+
+#[cfg(target_arch = "x86_64")]
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct Align64F64([f64; 8]);
+
+#[cfg(target_arch = "x86_64")]
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct Align64F32([f32; 16]);
+
+/// Pack `A[0..mb, 0..kb]` (row-major stride `lda`) into contiguous `MR=6` interleaved micro-panels:
+/// panel `p` holds `kb * 6` doubles where `panel[kk * 6 + r] = A[(p*6 + r) * lda + kk]`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn pack_a_f64(a: *const f64, lda: usize, mb: usize, kb: usize, mut dst: *mut f64) {
+    let mut i = 0;
+    while i + 6 <= mb {
+        let a0 = a.add(i * lda);
+        let a1 = a.add((i + 1) * lda);
+        let a2 = a.add((i + 2) * lda);
+        let a3 = a.add((i + 3) * lda);
+        let a4 = a.add((i + 4) * lda);
+        let a5 = a.add((i + 5) * lda);
+        let mut kk = 0;
+        while kk < kb {
+            *dst = *a0.add(kk);
+            *dst.add(1) = *a1.add(kk);
+            *dst.add(2) = *a2.add(kk);
+            *dst.add(3) = *a3.add(kk);
+            *dst.add(4) = *a4.add(kk);
+            *dst.add(5) = *a5.add(kk);
+            dst = dst.add(6);
+            kk += 1;
+        }
+        i += 6;
+    }
+    if i < mb {
+        let rem = mb - i;
+        for kk in 0..kb {
+            for r in 0..rem {
+                *dst.add(r) = *a.add((i + r) * lda + kk);
+            }
+            for r in rem..6 {
+                *dst.add(r) = 0.0;
+            }
+            dst = dst.add(6);
+        }
+    }
+}
+
+/// Pack `B[0..kb, 0..nb]` (row-major stride `ldb`) into contiguous `NR=8` micro-panels:
+/// panel `p` holds `kb * 8` doubles (32B aligned for `_mm256_load_pd`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn pack_b_f64(b: *const f64, ldb: usize, kb: usize, nb: usize, mut dst: *mut f64) {
+    use std::arch::x86_64::*;
+    let mut j = 0;
+    while j + 8 <= nb {
+        let mut kk = 0;
+        while kk < kb {
+            let src = b.add(kk * ldb + j);
+            _mm256_store_pd(dst, _mm256_loadu_pd(src));
+            _mm256_store_pd(dst.add(4), _mm256_loadu_pd(src.add(4)));
+            dst = dst.add(8);
+            kk += 1;
+        }
+        j += 8;
+    }
+    if j < nb {
+        let rem = nb - j;
+        for kk in 0..kb {
+            let src = b.add(kk * ldb + j);
+            for col in 0..rem {
+                *dst.add(col) = *src.add(col);
+            }
+            for col in rem..8 {
+                *dst.add(col) = 0.0;
+            }
+            dst = dst.add(8);
+        }
+    }
+}
+
+/// 6×8 AVX2+FMA `f64` micro-kernel: 12 `ymm` accumulators, 4× K-unroll, software prefetch.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[inline]
+unsafe fn microkernel_6x8_f64(
+    kb: usize,
+    mut ap: *const f64,
+    mut bp: *const f64,
+    c: *mut f64,
+    ldc: usize,
+    mr_rem: usize,
+    nr_rem: usize,
+) {
+    use std::arch::x86_64::*;
+
+    let mut c00 = _mm256_setzero_pd();
+    let mut c01 = _mm256_setzero_pd();
+    let mut c10 = _mm256_setzero_pd();
+    let mut c11 = _mm256_setzero_pd();
+    let mut c20 = _mm256_setzero_pd();
+    let mut c21 = _mm256_setzero_pd();
+    let mut c30 = _mm256_setzero_pd();
+    let mut c31 = _mm256_setzero_pd();
+    let mut c40 = _mm256_setzero_pd();
+    let mut c41 = _mm256_setzero_pd();
+    let mut c50 = _mm256_setzero_pd();
+    let mut c51 = _mm256_setzero_pd();
+
+    macro_rules! fma_step_6x8 {
+        ($a_off:expr, $b_off:expr) => {{
+            let b0 = _mm256_load_pd(bp.add($b_off));
+            let b1 = _mm256_load_pd(bp.add($b_off + 4));
+
+            let a0 = _mm256_broadcast_sd(&*ap.add($a_off));
+            let a1 = _mm256_broadcast_sd(&*ap.add($a_off + 1));
+            c00 = _mm256_fmadd_pd(a0, b0, c00);
+            c01 = _mm256_fmadd_pd(a0, b1, c01);
+            c10 = _mm256_fmadd_pd(a1, b0, c10);
+            c11 = _mm256_fmadd_pd(a1, b1, c11);
+
+            let a2 = _mm256_broadcast_sd(&*ap.add($a_off + 2));
+            let a3 = _mm256_broadcast_sd(&*ap.add($a_off + 3));
+            c20 = _mm256_fmadd_pd(a2, b0, c20);
+            c21 = _mm256_fmadd_pd(a2, b1, c21);
+            c30 = _mm256_fmadd_pd(a3, b0, c30);
+            c31 = _mm256_fmadd_pd(a3, b1, c31);
+
+            let a4 = _mm256_broadcast_sd(&*ap.add($a_off + 4));
+            let a5 = _mm256_broadcast_sd(&*ap.add($a_off + 5));
+            c40 = _mm256_fmadd_pd(a4, b0, c40);
+            c41 = _mm256_fmadd_pd(a4, b1, c41);
+            c50 = _mm256_fmadd_pd(a5, b0, c50);
+            c51 = _mm256_fmadd_pd(a5, b1, c51);
+        }};
+    }
+
+    let mut kk = 0;
+    while kk + 4 <= kb {
+        _mm_prefetch(ap.add(48) as *const i8, _MM_HINT_T0);
+        _mm_prefetch(bp.add(64) as *const i8, _MM_HINT_T0);
+        fma_step_6x8!(0, 0);
+        fma_step_6x8!(6, 8);
+        fma_step_6x8!(12, 16);
+        fma_step_6x8!(18, 24);
+        ap = ap.add(24);
+        bp = bp.add(32);
+        kk += 4;
+    }
+    while kk < kb {
+        fma_step_6x8!(0, 0);
+        ap = ap.add(6);
+        bp = bp.add(8);
+        kk += 1;
+    }
+
+    if mr_rem == 6 && nr_rem == 8 {
+        let r0 = c;
+        let r1 = c.add(ldc);
+        let r2 = c.add(2 * ldc);
+        let r3 = c.add(3 * ldc);
+        let r4 = c.add(4 * ldc);
+        let r5 = c.add(5 * ldc);
+        _mm256_storeu_pd(r0, _mm256_add_pd(_mm256_loadu_pd(r0), c00));
+        _mm256_storeu_pd(r0.add(4), _mm256_add_pd(_mm256_loadu_pd(r0.add(4)), c01));
+        _mm256_storeu_pd(r1, _mm256_add_pd(_mm256_loadu_pd(r1), c10));
+        _mm256_storeu_pd(r1.add(4), _mm256_add_pd(_mm256_loadu_pd(r1.add(4)), c11));
+        _mm256_storeu_pd(r2, _mm256_add_pd(_mm256_loadu_pd(r2), c20));
+        _mm256_storeu_pd(r2.add(4), _mm256_add_pd(_mm256_loadu_pd(r2.add(4)), c21));
+        _mm256_storeu_pd(r3, _mm256_add_pd(_mm256_loadu_pd(r3), c30));
+        _mm256_storeu_pd(r3.add(4), _mm256_add_pd(_mm256_loadu_pd(r3.add(4)), c31));
+        _mm256_storeu_pd(r4, _mm256_add_pd(_mm256_loadu_pd(r4), c40));
+        _mm256_storeu_pd(r4.add(4), _mm256_add_pd(_mm256_loadu_pd(r4.add(4)), c41));
+        _mm256_storeu_pd(r5, _mm256_add_pd(_mm256_loadu_pd(r5), c50));
+        _mm256_storeu_pd(r5.add(4), _mm256_add_pd(_mm256_loadu_pd(r5.add(4)), c51));
+    } else {
+        let mut tmp = [Align64F64([0.0; 8]); 6];
+        let tp = tmp.as_mut_ptr() as *mut f64;
+        _mm256_store_pd(tp, c00);
+        _mm256_store_pd(tp.add(4), c01);
+        _mm256_store_pd(tp.add(8), c10);
+        _mm256_store_pd(tp.add(12), c11);
+        _mm256_store_pd(tp.add(16), c20);
+        _mm256_store_pd(tp.add(20), c21);
+        _mm256_store_pd(tp.add(24), c30);
+        _mm256_store_pd(tp.add(28), c31);
+        _mm256_store_pd(tp.add(32), c40);
+        _mm256_store_pd(tp.add(36), c41);
+        _mm256_store_pd(tp.add(40), c50);
+        _mm256_store_pd(tp.add(44), c51);
+        for r in 0..mr_rem {
+            let crow = c.add(r * ldc);
+            let trow = tp.add(r * 8);
+            for col in 0..nr_rem {
+                *crow.add(col) += *trow.add(col);
+            }
+        }
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn gemm_f64_avx2(
@@ -422,155 +632,256 @@ unsafe fn gemm_f64_avx2(
     n: usize,
     k: usize,
 ) {
-    use std::arch::x86_64::*;
+    if m == 0 || n == 0 || k == 0 {
+        return;
+    }
+    const MR: usize = 6;
+    const NR: usize = 8;
+    const MC: usize = 72;  // 12 * MR  -> 72 * 256 * 8 = 144 KiB (L2)
+    const KC: usize = 256; // 256 * 8 * 8 = 16 KiB (L1d)
+    const NC: usize = 256; // 32 * NR  -> 256 * 256 * 8 = 512 KiB (L3)
 
-    const KC: usize = 64;
-    const NC: usize = 96; // 8 panels of 12 cols
-    const MC: usize = 64;
+    let mut a_pack = vec![Align64F64([0.0; 8]); (MC * KC + 7) / 8];
+    let mut b_pack = vec![Align64F64([0.0; 8]); (KC * NC + 7) / 8];
+    let ap_base = a_pack.as_mut_ptr() as *mut f64;
+    let bp_base = b_pack.as_mut_ptr() as *mut f64;
 
-    let mut b_pack = [0.0f64; KC * 12];
+    let mut jc = 0;
+    while jc < n {
+        let nb = (n - jc).min(NC);
+        let mut pc = 0;
+        while pc < k {
+            let kb = (k - pc).min(KC);
+            pack_b_f64(b.add(pc * n + jc), n, kb, nb, bp_base);
 
-    let mut k0 = 0;
-    while k0 < k {
-        let kb = (k - k0).min(KC);
-        let mut j0 = 0;
-        while j0 < n {
-            let nb = (n - j0).min(NC);
-            let mut j = j0;
-            let j_end = j0 + nb;
-            while j + 12 <= j_end {
-                // Pack B[k0..k0+kb, j..j+12] contiguously into L1
-                for kk in 0..kb {
-                    let src = b.add((k0 + kk) * n + j);
-                    let dst_p = b_pack.as_mut_ptr().add(kk * 12);
-                    _mm256_storeu_pd(dst_p, _mm256_loadu_pd(src));
-                    _mm256_storeu_pd(dst_p.add(4), _mm256_loadu_pd(src.add(4)));
-                    _mm256_storeu_pd(dst_p.add(8), _mm256_loadu_pd(src.add(8)));
-                }
-                let mut i0 = 0;
-                while i0 < m {
-                    let mb = (m - i0).min(MC);
-                    let mut i = i0;
-                    let i_end = i0 + mb;
-                    while i + 4 <= i_end {
-                        let c0 = c.add(i * n + j);
-                        let c1 = c.add((i + 1) * n + j);
-                        let c2 = c.add((i + 2) * n + j);
-                        let c3 = c.add((i + 3) * n + j);
+            let mut ic = 0;
+            while ic < m {
+                let mb = (m - ic).min(MC);
+                pack_a_f64(a.add(ic * k + pc), k, mb, kb, ap_base);
 
-                        let mut r00 = _mm256_loadu_pd(c0);
-                        let mut r01 = _mm256_loadu_pd(c0.add(4));
-                        let mut r02 = _mm256_loadu_pd(c0.add(8));
-                        let mut r10 = _mm256_loadu_pd(c1);
-                        let mut r11 = _mm256_loadu_pd(c1.add(4));
-                        let mut r12 = _mm256_loadu_pd(c1.add(8));
-                        let mut r20 = _mm256_loadu_pd(c2);
-                        let mut r21 = _mm256_loadu_pd(c2.add(4));
-                        let mut r22 = _mm256_loadu_pd(c2.add(8));
-                        let mut r30 = _mm256_loadu_pd(c3);
-                        let mut r31 = _mm256_loadu_pd(c3.add(4));
-                        let mut r32 = _mm256_loadu_pd(c3.add(8));
-
-                        let a0 = a.add(i * k + k0);
-                        let a1 = a.add((i + 1) * k + k0);
-                        let a2 = a.add((i + 2) * k + k0);
-                        let a3 = a.add((i + 3) * k + k0);
-                        let bp = b_pack.as_ptr();
-
-                        for kk in 0..kb {
-                            let b0 = _mm256_loadu_pd(bp.add(kk * 12));
-                            let b1 = _mm256_loadu_pd(bp.add(kk * 12 + 4));
-                            let b2 = _mm256_loadu_pd(bp.add(kk * 12 + 8));
-
-                            let va0 = _mm256_broadcast_sd(&*a0.add(kk));
-                            r00 = _mm256_fmadd_pd(va0, b0, r00);
-                            r01 = _mm256_fmadd_pd(va0, b1, r01);
-                            r02 = _mm256_fmadd_pd(va0, b2, r02);
-
-                            let va1 = _mm256_broadcast_sd(&*a1.add(kk));
-                            r10 = _mm256_fmadd_pd(va1, b0, r10);
-                            r11 = _mm256_fmadd_pd(va1, b1, r11);
-                            r12 = _mm256_fmadd_pd(va1, b2, r12);
-
-                            let va2 = _mm256_broadcast_sd(&*a2.add(kk));
-                            r20 = _mm256_fmadd_pd(va2, b0, r20);
-                            r21 = _mm256_fmadd_pd(va2, b1, r21);
-                            r22 = _mm256_fmadd_pd(va2, b2, r22);
-
-                            let va3 = _mm256_broadcast_sd(&*a3.add(kk));
-                            r30 = _mm256_fmadd_pd(va3, b0, r30);
-                            r31 = _mm256_fmadd_pd(va3, b1, r31);
-                            r32 = _mm256_fmadd_pd(va3, b2, r32);
-                        }
-
-                        _mm256_storeu_pd(c0, r00);
-                        _mm256_storeu_pd(c0.add(4), r01);
-                        _mm256_storeu_pd(c0.add(8), r02);
-                        _mm256_storeu_pd(c1, r10);
-                        _mm256_storeu_pd(c1.add(4), r11);
-                        _mm256_storeu_pd(c1.add(8), r12);
-                        _mm256_storeu_pd(c2, r20);
-                        _mm256_storeu_pd(c2.add(4), r21);
-                        _mm256_storeu_pd(c2.add(8), r22);
-                        _mm256_storeu_pd(c3, r30);
-                        _mm256_storeu_pd(c3.add(4), r31);
-                        _mm256_storeu_pd(c3.add(8), r32);
-                        i += 4;
+                let mut jr = 0;
+                let mut b_panel_idx = 0usize;
+                while jr < nb {
+                    let nr_rem = (nb - jr).min(NR);
+                    let bp = bp_base.add(b_panel_idx * kb * NR);
+                    let mut ir = 0;
+                    let mut a_panel_idx = 0usize;
+                    while ir < mb {
+                        let mr_rem = (mb - ir).min(MR);
+                        let ap = ap_base.add(a_panel_idx * kb * MR);
+                        microkernel_6x8_f64(
+                            kb,
+                            ap,
+                            bp,
+                            c.add((ic + ir) * n + jc + jr),
+                            n,
+                            mr_rem,
+                            nr_rem,
+                        );
+                        ir += MR;
+                        a_panel_idx += 1;
                     }
-                    // Tail rows (< 4)
-                    while i < i_end {
-                        let c0 = c.add(i * n + j);
-                        let mut r00 = _mm256_loadu_pd(c0);
-                        let mut r01 = _mm256_loadu_pd(c0.add(4));
-                        let mut r02 = _mm256_loadu_pd(c0.add(8));
-                        let a0 = a.add(i * k + k0);
-                        let bp = b_pack.as_ptr();
-                        for kk in 0..kb {
-                            let va0 = _mm256_broadcast_sd(&*a0.add(kk));
-                            r00 = _mm256_fmadd_pd(va0, _mm256_loadu_pd(bp.add(kk * 12)), r00);
-                            r01 = _mm256_fmadd_pd(va0, _mm256_loadu_pd(bp.add(kk * 12 + 4)), r01);
-                            r02 = _mm256_fmadd_pd(va0, _mm256_loadu_pd(bp.add(kk * 12 + 8)), r02);
-                        }
-                        _mm256_storeu_pd(c0, r00);
-                        _mm256_storeu_pd(c0.add(4), r01);
-                        _mm256_storeu_pd(c0.add(8), r02);
-                        i += 1;
-                    }
-                    i0 += mb;
+                    jr += NR;
+                    b_panel_idx += 1;
                 }
-                j += 12;
+                ic += MC;
             }
-            // Tail columns (< 12)
-            if j < j_end {
-                let rem = j_end - j;
-                for i in 0..m {
-                    let c_row = c.add(i * n + j);
-                    let a_row = a.add(i * k + k0);
-                    for kk in 0..kb {
-                        let aik = *a_row.add(kk);
-                        let b_row = b.add((k0 + kk) * n + j);
-                        let mut jj = 0;
-                        let va = _mm256_set1_pd(aik);
-                        while jj + 4 <= rem {
-                            let cur = _mm256_loadu_pd(c_row.add(jj));
-                            let bv = _mm256_loadu_pd(b_row.add(jj));
-                            _mm256_storeu_pd(c_row.add(jj), _mm256_fmadd_pd(va, bv, cur));
-                            jj += 4;
-                        }
-                        while jj < rem {
-                            *c_row.add(jj) = aik.mul_add(*b_row.add(jj), *c_row.add(jj));
-                            jj += 1;
-                        }
-                    }
-                }
-            }
-            j0 += nb;
+            pc += KC;
         }
-        k0 += kb;
+        jc += NC;
     }
 }
 
-/// Cache-blocked 4×24 AVX2+FMA `SGEMM`: `C[M×N] += A[M×K] * B[K×N]`.
+/// Pack `A[0..mb, 0..kb]` (f32, row-major stride `lda`) into contiguous `MR=6` interleaved panels.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn pack_a_f32(a: *const f32, lda: usize, mb: usize, kb: usize, mut dst: *mut f32) {
+    let mut i = 0;
+    while i + 6 <= mb {
+        let a0 = a.add(i * lda);
+        let a1 = a.add((i + 1) * lda);
+        let a2 = a.add((i + 2) * lda);
+        let a3 = a.add((i + 3) * lda);
+        let a4 = a.add((i + 4) * lda);
+        let a5 = a.add((i + 5) * lda);
+        let mut kk = 0;
+        while kk < kb {
+            *dst = *a0.add(kk);
+            *dst.add(1) = *a1.add(kk);
+            *dst.add(2) = *a2.add(kk);
+            *dst.add(3) = *a3.add(kk);
+            *dst.add(4) = *a4.add(kk);
+            *dst.add(5) = *a5.add(kk);
+            dst = dst.add(6);
+            kk += 1;
+        }
+        i += 6;
+    }
+    if i < mb {
+        let rem = mb - i;
+        for kk in 0..kb {
+            for r in 0..rem {
+                *dst.add(r) = *a.add((i + r) * lda + kk);
+            }
+            for r in rem..6 {
+                *dst.add(r) = 0.0;
+            }
+            dst = dst.add(6);
+        }
+    }
+}
+
+/// Pack `B[0..kb, 0..nb]` (f32, row-major stride `ldb`) into contiguous `NR=16` panels (64B aligned).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn pack_b_f32(b: *const f32, ldb: usize, kb: usize, nb: usize, mut dst: *mut f32) {
+    use std::arch::x86_64::*;
+    let mut j = 0;
+    while j + 16 <= nb {
+        let mut kk = 0;
+        while kk < kb {
+            let src = b.add(kk * ldb + j);
+            _mm256_store_ps(dst, _mm256_loadu_ps(src));
+            _mm256_store_ps(dst.add(8), _mm256_loadu_ps(src.add(8)));
+            dst = dst.add(16);
+            kk += 1;
+        }
+        j += 16;
+    }
+    if j < nb {
+        let rem = nb - j;
+        for kk in 0..kb {
+            let src = b.add(kk * ldb + j);
+            for col in 0..rem {
+                *dst.add(col) = *src.add(col);
+            }
+            for col in rem..16 {
+                *dst.add(col) = 0.0;
+            }
+            dst = dst.add(16);
+        }
+    }
+}
+
+/// 6×16 AVX2+FMA `f32` micro-kernel: 12 `ymm` accumulators (96 f32s), 4× K-unroll, software prefetch.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[inline]
+unsafe fn microkernel_6x16_f32(
+    kb: usize,
+    mut ap: *const f32,
+    mut bp: *const f32,
+    c: *mut f32,
+    ldc: usize,
+    mr_rem: usize,
+    nr_rem: usize,
+) {
+    use std::arch::x86_64::*;
+
+    let mut c00 = _mm256_setzero_ps();
+    let mut c01 = _mm256_setzero_ps();
+    let mut c10 = _mm256_setzero_ps();
+    let mut c11 = _mm256_setzero_ps();
+    let mut c20 = _mm256_setzero_ps();
+    let mut c21 = _mm256_setzero_ps();
+    let mut c30 = _mm256_setzero_ps();
+    let mut c31 = _mm256_setzero_ps();
+    let mut c40 = _mm256_setzero_ps();
+    let mut c41 = _mm256_setzero_ps();
+    let mut c50 = _mm256_setzero_ps();
+    let mut c51 = _mm256_setzero_ps();
+
+    macro_rules! fma_step_6x16 {
+        ($a_off:expr, $b_off:expr) => {{
+            let b0 = _mm256_load_ps(bp.add($b_off));
+            let b1 = _mm256_load_ps(bp.add($b_off + 8));
+
+            let a0 = _mm256_broadcast_ss(&*ap.add($a_off));
+            let a1 = _mm256_broadcast_ss(&*ap.add($a_off + 1));
+            c00 = _mm256_fmadd_ps(a0, b0, c00);
+            c01 = _mm256_fmadd_ps(a0, b1, c01);
+            c10 = _mm256_fmadd_ps(a1, b0, c10);
+            c11 = _mm256_fmadd_ps(a1, b1, c11);
+
+            let a2 = _mm256_broadcast_ss(&*ap.add($a_off + 2));
+            let a3 = _mm256_broadcast_ss(&*ap.add($a_off + 3));
+            c20 = _mm256_fmadd_ps(a2, b0, c20);
+            c21 = _mm256_fmadd_ps(a2, b1, c21);
+            c30 = _mm256_fmadd_ps(a3, b0, c30);
+            c31 = _mm256_fmadd_ps(a3, b1, c31);
+
+            let a4 = _mm256_broadcast_ss(&*ap.add($a_off + 4));
+            let a5 = _mm256_broadcast_ss(&*ap.add($a_off + 5));
+            c40 = _mm256_fmadd_ps(a4, b0, c40);
+            c41 = _mm256_fmadd_ps(a4, b1, c41);
+            c50 = _mm256_fmadd_ps(a5, b0, c50);
+            c51 = _mm256_fmadd_ps(a5, b1, c51);
+        }};
+    }
+
+    let mut kk = 0;
+    while kk + 4 <= kb {
+        _mm_prefetch(ap.add(48) as *const i8, _MM_HINT_T0);
+        _mm_prefetch(bp.add(128) as *const i8, _MM_HINT_T0);
+        fma_step_6x16!(0, 0);
+        fma_step_6x16!(6, 16);
+        fma_step_6x16!(12, 32);
+        fma_step_6x16!(18, 48);
+        ap = ap.add(24);
+        bp = bp.add(64);
+        kk += 4;
+    }
+    while kk < kb {
+        fma_step_6x16!(0, 0);
+        ap = ap.add(6);
+        bp = bp.add(16);
+        kk += 1;
+    }
+
+    if mr_rem == 6 && nr_rem == 16 {
+        let r0 = c;
+        let r1 = c.add(ldc);
+        let r2 = c.add(2 * ldc);
+        let r3 = c.add(3 * ldc);
+        let r4 = c.add(4 * ldc);
+        let r5 = c.add(5 * ldc);
+        _mm256_storeu_ps(r0, _mm256_add_ps(_mm256_loadu_ps(r0), c00));
+        _mm256_storeu_ps(r0.add(8), _mm256_add_ps(_mm256_loadu_ps(r0.add(8)), c01));
+        _mm256_storeu_ps(r1, _mm256_add_ps(_mm256_loadu_ps(r1), c10));
+        _mm256_storeu_ps(r1.add(8), _mm256_add_ps(_mm256_loadu_ps(r1.add(8)), c11));
+        _mm256_storeu_ps(r2, _mm256_add_ps(_mm256_loadu_ps(r2), c20));
+        _mm256_storeu_ps(r2.add(8), _mm256_add_ps(_mm256_loadu_ps(r2.add(8)), c21));
+        _mm256_storeu_ps(r3, _mm256_add_ps(_mm256_loadu_ps(r3), c30));
+        _mm256_storeu_ps(r3.add(8), _mm256_add_ps(_mm256_loadu_ps(r3.add(8)), c31));
+        _mm256_storeu_ps(r4, _mm256_add_ps(_mm256_loadu_ps(r4), c40));
+        _mm256_storeu_ps(r4.add(8), _mm256_add_ps(_mm256_loadu_ps(r4.add(8)), c41));
+        _mm256_storeu_ps(r5, _mm256_add_ps(_mm256_loadu_ps(r5), c50));
+        _mm256_storeu_ps(r5.add(8), _mm256_add_ps(_mm256_loadu_ps(r5.add(8)), c51));
+    } else {
+        let mut tmp = [Align64F32([0.0; 16]); 6];
+        let tp = tmp.as_mut_ptr() as *mut f32;
+        _mm256_store_ps(tp, c00);
+        _mm256_store_ps(tp.add(8), c01);
+        _mm256_store_ps(tp.add(16), c10);
+        _mm256_store_ps(tp.add(24), c11);
+        _mm256_store_ps(tp.add(32), c20);
+        _mm256_store_ps(tp.add(40), c21);
+        _mm256_store_ps(tp.add(48), c30);
+        _mm256_store_ps(tp.add(56), c31);
+        _mm256_store_ps(tp.add(64), c40);
+        _mm256_store_ps(tp.add(72), c41);
+        _mm256_store_ps(tp.add(80), c50);
+        _mm256_store_ps(tp.add(88), c51);
+        for r in 0..mr_rem {
+            let crow = c.add(r * ldc);
+            let trow = tp.add(r * 16);
+            for col in 0..nr_rem {
+                *crow.add(col) += *trow.add(col);
+            }
+        }
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn gemm_f32_avx2(
@@ -581,147 +892,62 @@ unsafe fn gemm_f32_avx2(
     n: usize,
     k: usize,
 ) {
-    use std::arch::x86_64::*;
+    if m == 0 || n == 0 || k == 0 {
+        return;
+    }
+    const MR: usize = 6;
+    const NR: usize = 16;
+    const MC: usize = 96;  // 16 * MR -> 96 * 256 * 4 = 96 KiB (L2)
+    const KC: usize = 256; // 256 * 16 * 4 = 16 KiB (L1d)
+    const NC: usize = 512; // 32 * NR -> 512 * 256 * 4 = 512 KiB (L3)
 
-    const KC: usize = 64;
-    const NC: usize = 192;
-    const MC: usize = 64;
+    let mut a_pack = vec![Align64F32([0.0; 16]); (MC * KC + 15) / 16];
+    let mut b_pack = vec![Align64F32([0.0; 16]); (KC * NC + 15) / 16];
+    let ap_base = a_pack.as_mut_ptr() as *mut f32;
+    let bp_base = b_pack.as_mut_ptr() as *mut f32;
 
-    let mut b_pack = [0.0f32; KC * 24];
+    let mut jc = 0;
+    while jc < n {
+        let nb = (n - jc).min(NC);
+        let mut pc = 0;
+        while pc < k {
+            let kb = (k - pc).min(KC);
+            pack_b_f32(b.add(pc * n + jc), n, kb, nb, bp_base);
 
-    let mut k0 = 0;
-    while k0 < k {
-        let kb = (k - k0).min(KC);
-        let mut j0 = 0;
-        while j0 < n {
-            let nb = (n - j0).min(NC);
-            let mut j = j0;
-            let j_end = j0 + nb;
-            while j + 24 <= j_end {
-                for kk in 0..kb {
-                    let src = b.add((k0 + kk) * n + j);
-                    let dst_p = b_pack.as_mut_ptr().add(kk * 24);
-                    _mm256_storeu_ps(dst_p, _mm256_loadu_ps(src));
-                    _mm256_storeu_ps(dst_p.add(8), _mm256_loadu_ps(src.add(8)));
-                    _mm256_storeu_ps(dst_p.add(16), _mm256_loadu_ps(src.add(16)));
-                }
-                let mut i0 = 0;
-                while i0 < m {
-                    let mb = (m - i0).min(MC);
-                    let mut i = i0;
-                    let i_end = i0 + mb;
-                    while i + 4 <= i_end {
-                        let c0 = c.add(i * n + j);
-                        let c1 = c.add((i + 1) * n + j);
-                        let c2 = c.add((i + 2) * n + j);
-                        let c3 = c.add((i + 3) * n + j);
+            let mut ic = 0;
+            while ic < m {
+                let mb = (m - ic).min(MC);
+                pack_a_f32(a.add(ic * k + pc), k, mb, kb, ap_base);
 
-                        let mut r00 = _mm256_loadu_ps(c0);
-                        let mut r01 = _mm256_loadu_ps(c0.add(8));
-                        let mut r02 = _mm256_loadu_ps(c0.add(16));
-                        let mut r10 = _mm256_loadu_ps(c1);
-                        let mut r11 = _mm256_loadu_ps(c1.add(8));
-                        let mut r12 = _mm256_loadu_ps(c1.add(16));
-                        let mut r20 = _mm256_loadu_ps(c2);
-                        let mut r21 = _mm256_loadu_ps(c2.add(8));
-                        let mut r22 = _mm256_loadu_ps(c2.add(16));
-                        let mut r30 = _mm256_loadu_ps(c3);
-                        let mut r31 = _mm256_loadu_ps(c3.add(8));
-                        let mut r32 = _mm256_loadu_ps(c3.add(16));
-
-                        let a0 = a.add(i * k + k0);
-                        let a1 = a.add((i + 1) * k + k0);
-                        let a2 = a.add((i + 2) * k + k0);
-                        let a3 = a.add((i + 3) * k + k0);
-                        let bp = b_pack.as_ptr();
-
-                        for kk in 0..kb {
-                            let b0 = _mm256_loadu_ps(bp.add(kk * 24));
-                            let b1 = _mm256_loadu_ps(bp.add(kk * 24 + 8));
-                            let b2 = _mm256_loadu_ps(bp.add(kk * 24 + 16));
-
-                            let va0 = _mm256_broadcast_ss(&*a0.add(kk));
-                            r00 = _mm256_fmadd_ps(va0, b0, r00);
-                            r01 = _mm256_fmadd_ps(va0, b1, r01);
-                            r02 = _mm256_fmadd_ps(va0, b2, r02);
-
-                            let va1 = _mm256_broadcast_ss(&*a1.add(kk));
-                            r10 = _mm256_fmadd_ps(va1, b0, r10);
-                            r11 = _mm256_fmadd_ps(va1, b1, r11);
-                            r12 = _mm256_fmadd_ps(va1, b2, r12);
-
-                            let va2 = _mm256_broadcast_ss(&*a2.add(kk));
-                            r20 = _mm256_fmadd_ps(va2, b0, r20);
-                            r21 = _mm256_fmadd_ps(va2, b1, r21);
-                            r22 = _mm256_fmadd_ps(va2, b2, r22);
-
-                            let va3 = _mm256_broadcast_ss(&*a3.add(kk));
-                            r30 = _mm256_fmadd_ps(va3, b0, r30);
-                            r31 = _mm256_fmadd_ps(va3, b1, r31);
-                            r32 = _mm256_fmadd_ps(va3, b2, r32);
-                        }
-
-                        _mm256_storeu_ps(c0, r00);
-                        _mm256_storeu_ps(c0.add(8), r01);
-                        _mm256_storeu_ps(c0.add(16), r02);
-                        _mm256_storeu_ps(c1, r10);
-                        _mm256_storeu_ps(c1.add(8), r11);
-                        _mm256_storeu_ps(c1.add(16), r12);
-                        _mm256_storeu_ps(c2, r20);
-                        _mm256_storeu_ps(c2.add(8), r21);
-                        _mm256_storeu_ps(c2.add(16), r22);
-                        _mm256_storeu_ps(c3, r30);
-                        _mm256_storeu_ps(c3.add(8), r31);
-                        _mm256_storeu_ps(c3.add(16), r32);
-                        i += 4;
+                let mut jr = 0;
+                let mut b_panel_idx = 0usize;
+                while jr < nb {
+                    let nr_rem = (nb - jr).min(NR);
+                    let bp = bp_base.add(b_panel_idx * kb * NR);
+                    let mut ir = 0;
+                    let mut a_panel_idx = 0usize;
+                    while ir < mb {
+                        let mr_rem = (mb - ir).min(MR);
+                        let ap = ap_base.add(a_panel_idx * kb * MR);
+                        microkernel_6x16_f32(
+                            kb,
+                            ap,
+                            bp,
+                            c.add((ic + ir) * n + jc + jr),
+                            n,
+                            mr_rem,
+                            nr_rem,
+                        );
+                        ir += MR;
+                        a_panel_idx += 1;
                     }
-                    while i < i_end {
-                        let c0 = c.add(i * n + j);
-                        let mut r00 = _mm256_loadu_ps(c0);
-                        let mut r01 = _mm256_loadu_ps(c0.add(8));
-                        let mut r02 = _mm256_loadu_ps(c0.add(16));
-                        let a0 = a.add(i * k + k0);
-                        let bp = b_pack.as_ptr();
-                        for kk in 0..kb {
-                            let va0 = _mm256_broadcast_ss(&*a0.add(kk));
-                            r00 = _mm256_fmadd_ps(va0, _mm256_loadu_ps(bp.add(kk * 24)), r00);
-                            r01 = _mm256_fmadd_ps(va0, _mm256_loadu_ps(bp.add(kk * 24 + 8)), r01);
-                            r02 = _mm256_fmadd_ps(va0, _mm256_loadu_ps(bp.add(kk * 24 + 16)), r02);
-                        }
-                        _mm256_storeu_ps(c0, r00);
-                        _mm256_storeu_ps(c0.add(8), r01);
-                        _mm256_storeu_ps(c0.add(16), r02);
-                        i += 1;
-                    }
-                    i0 += mb;
+                    jr += NR;
+                    b_panel_idx += 1;
                 }
-                j += 24;
+                ic += MC;
             }
-            if j < j_end {
-                let rem = j_end - j;
-                for i in 0..m {
-                    let c_row = c.add(i * n + j);
-                    let a_row = a.add(i * k + k0);
-                    for kk in 0..kb {
-                        let aik = *a_row.add(kk);
-                        let b_row = b.add((k0 + kk) * n + j);
-                        let mut jj = 0;
-                        let va = _mm256_set1_ps(aik);
-                        while jj + 8 <= rem {
-                            let cur = _mm256_loadu_ps(c_row.add(jj));
-                            let bv = _mm256_loadu_ps(b_row.add(jj));
-                            _mm256_storeu_ps(c_row.add(jj), _mm256_fmadd_ps(va, bv, cur));
-                            jj += 8;
-                        }
-                        while jj < rem {
-                            *c_row.add(jj) = aik.mul_add(*b_row.add(jj), *c_row.add(jj));
-                            jj += 1;
-                        }
-                    }
-                }
-            }
-            j0 += nb;
+            pc += KC;
         }
-        k0 += kb;
+        jc += NC;
     }
 }

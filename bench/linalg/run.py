@@ -38,7 +38,7 @@ BENCHMARKS = [
         "title": "DGEMM C += A*B (512x512 f64, 268.4M FLOPs)",
         "flops": 2 * 512 * 512 * 512,
         "var_targets": [
-            ("Variant JIT (`V #6` 4x12 tile)", "dgemm.var", True),
+            ("Variant JIT (`V #6` 6x8 tile)", "dgemm.var", True),
             ("Variant JIT (i-k loop `vaxpy`)", "dgemm_axpy.var", True),
             ("Variant Interp (`V #6` tile)", "dgemm.var", False),
         ],
@@ -48,7 +48,7 @@ BENCHMARKS = [
         "title": "SGEMM C += A*B (512x512 f32, 268.4M FLOPs)",
         "flops": 2 * 512 * 512 * 512,
         "var_targets": [
-            ("Variant JIT (`V #9` 4x24 tile)", "sgemm.var", True),
+            ("Variant JIT (`V #9` 6x16 tile)", "sgemm.var", True),
             ("Variant Interp (`V #9` tile)", "sgemm.var", False),
         ],
     },
