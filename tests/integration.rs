@@ -978,3 +978,120 @@ fn test_vec_gemm_and_gemv_multithreaded_parity() {
         assert_eq!(gy64_1t[i].to_bits(), gy64_mt[i].to_bits(), "f64 GEMV MT mismatch at {i}");
     }
 }
+
+#[test]
+fn test_linalg_macros_floats_vectors_matrices_and_jit_parity() {
+    let src = r#"
+        \include("linalg.var")
+
+        // Vectors: a = [2.0, 3.0], b = [4.0, 5.0]
+        \f64vec a ( 2.0, 3.0 )
+        \f64vec b ( 4.0, 5.0 )
+        \f64zeros c ( 2 )
+
+        // c = a * b = [8.0, 15.0], then c += 2.0 * a => [12.0, 21.0]
+        a b c a_len vmul
+        \f64(2.0) a c a_len vaxpy_s
+
+        // dot(c, b) = 12*4 + 21*5 = 153.0
+        c b a_len vdot_val
+
+        // 2x3 * 3x2 rectangular matrix multiply via \f64mat + \dims
+        \f64mat A (
+            1, 2, 3 ;
+            4, 5, 6
+        )
+        \f64mat B (
+            7, 8 ;
+            9, 10 ;
+            11, 12
+        )
+        \f64mat_zeros C ( 2, 2 )
+        A B C C_len \dims(2, 2, 3) dgemm_eq
+        // C = [[58, 64], [139, 154]]
+
+        // Matrix-vector multiply: y = C * [1, -0.5] = [58 - 32, 139 - 77] = [26, 62]
+        \f64vec x ( 1.0, -0.5 )
+        \f64zeros y ( 2 )
+        C x y C_rows C_cols dgemv_eq
+
+        // Push y[0] (26.0) and y[1] (62.0), plus f64_abs(-3.5) = 3.5
+        y # 0 f64_get
+        y # 1 f64_get
+        \f64(-3.5) f64_abs
+
+        // Also test f32 vector dot: [1.5f, 2.0f] . [4.0f, -1.0f] = 4.0f
+        \f32vec fa ( 1.5, 2.0 )
+        \f32vec fb ( 4.0, -1.0 )
+        fa fb fa_len sdot_val
+        ;
+    "#;
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let code = assemble_str(src, Some(&base)).expect("assemble linalg macros");
+
+    let run = |use_jit: bool| -> Vec<u64> {
+        let mut vm = Vm::new();
+        let entry = vm.load_chunk(&code).expect("load_chunk");
+        let res = if use_jit {
+            #[cfg(target_arch = "x86_64")]
+            {
+                let mut jit = variant::jit::JitEngine::new(&mut vm);
+                jit.run(&mut vm, entry)
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                vm.run_from(entry)
+            }
+        } else {
+            vm.run_from(entry)
+        };
+        assert!(matches!(res, HaltReason::Returned(_)), "unexpected halt: {:?}", res);
+        vm.stack_slice().to_vec()
+    };
+
+    let s_interp = run(false);
+    let s_jit = run(true);
+    assert_eq!(s_interp, s_jit, "interp vs jit stack mismatch");
+    assert_eq!(s_jit.len(), 5);
+    assert_eq!(f64::from_bits(s_jit[0]), 153.0);
+    assert_eq!(f64::from_bits(s_jit[1]), 26.0);
+    assert_eq!(f64::from_bits(s_jit[2]), 62.0);
+    assert_eq!(f64::from_bits(s_jit[3]), 3.5);
+    assert_eq!(f32::from_bits(s_jit[4] as u32), 4.0f32);
+}
+
+#[test]
+fn test_repl_linalg_interactive_show_and_f64() {
+    let bin = env!("CARGO_BIN_EXE_variant");
+    let linalg_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/linalg.var");
+    let input = "\
+\\f64mat A ( 1, 2 ; 3, 4 )
+\\f64mat B ( 5, 6 ; 7, 8 )
+\\f64mat_zeros C ( 2, 2 )
+A B C C_len # 2 dgemm_eq
+/show C
+\\f64vec x ( 5, 7 )
+\\f64zeros y ( 2 )
+A x y A_rows A_cols dgemv_eq
+/show y
+x y # 2 vdot_val
+/f64
+/quit
+";
+    let mut child = Command::new(bin)
+        .args(["repl", "--jit", "--load", linalg_path.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn repl");
+    child.stdin.as_mut().unwrap().write_all(input.as_bytes()).unwrap();
+    let out = child.wait_with_output().expect("wait repl");
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("[ 19, 22 ]"), "missing C row 0 in:\n{}", stdout);
+    assert!(stdout.contains("[ 43, 50 ]"), "missing C row 1 in:\n{}", stdout);
+    assert!(stdout.contains("[ 19, 43 ]"), "missing y vector in:\n{}", stdout);
+    // dot([5, 7], [19, 43]) = 95 + 301 = 396
+    assert!(stdout.contains("[1] 396"), "missing dot result 396 in:\n{}", stdout);
+}

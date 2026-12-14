@@ -1,0 +1,68 @@
+// Matrix Benchmark 7: SGEMM (N = 2048, 17.18G f32 FLOPs, 48 MiB working set > 16 MiB L3)
+// via Variant `sgemm` (`V # 9`, BLIS 6x16 AVX2+FMA) with in-process cold & warm timing.
+\include("../../examples/forth.var")
+\include("timer.var")
+
+// Exact dyadic f32 patterns (bit-exact IEEE-754 f32 across all summation orders for N=2048):
+//   pat_a32_2048: {0.5f (0x3f000000), -0.25f (0xbe800000), 0.125f (0x3e000000), -0.125f (0xbe000000)}
+//   pat_b32     : {0.5f (0x3f000000),  0.25f (0x3e800000), -0.5f  (0xbf000000),  0.125f (0x3e000000)}
+\word fill_pat_a32_2048 (
+  L {{0xbe8000003f000000}} r 0 st64
+  L {{0xbe0000003e000000}} r 0 # 8 add st64
+  # 16 w 2
+  r 3 # 2 shl w 3
+  begin
+    r 2 r 3 lt
+  while
+    r 0 r 0 r 2 add r 2 # 0 v
+    r 2 r 2 add w 2
+  repeat
+)
+
+\word fill_pat_b32 (
+  L {{0x3e8000003f000000}} r 0 st64
+  L {{0x3e000000bf000000}} r 0 # 8 add st64
+  # 16 w 2
+  r 3 # 2 shl w 3
+  begin
+    r 2 r 3 lt
+  while
+    r 0 r 0 r 2 add r 2 # 0 v
+    r 2 r 2 add w 2
+  repeat
+)
+
+// Allocate 48 MiB + 4 KiB via mmap (A, B, C each 2048*2048*4 = 16 MiB)
+L {{50335744}} # 3 ~ w 8
+r 8 w 4
+r 8 L {{16777216}} add w 5
+r 8 L {{33554432}} add w 6
+
+r 4 w 0 L {{4194304}} w 3 fill_pat_a32_2048
+r 5 w 0 L {{4194304}} w 3 fill_pat_b32
+
+// Cold (1st SGEMM)
+# 0 ts_at
+r 4 r 5 r 6 L {{2048}} sgemm
+# 16 ts_at
+
+// Checksum on 1st SGEMM (outside timers): sdot(C, A, 4194304) = 14,680,064.0f exact
+r 6 r 4 r 8 L {{50331648}} add L {{4194304}} sdot
+r 8 L {{50331648}} add ld64 L {{0xffffffff}} and w 15
+
+// Warm (2 back-to-back SGEMMs)
+# 32 ts_at
+# 2 w 14
+begin
+  r 14 # 0 gt
+while
+  r 4 r 5 r 6 L {{2048}} sgemm
+  r 14 # 1 sub w 14
+repeat
+# 48 ts_at
+
+ts_push_all
+# 2
+r 15
+r 8 L {{50335744}} # 4 ~ drop
+;

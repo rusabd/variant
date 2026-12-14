@@ -1,8 +1,8 @@
 // Vector/Matrix Benchmark 1b: Dense Matrix-Vector + Bias + ReLU + Dot (N = 1024, 25 iters)
-// Uses `dgemm` (`V # 6`, M=1024, N=1, K=1024) 4-row-unrolled AVX2+FMA GEMV fast path + inline V!
+// Uses `dgemm` (`V # 6`, M=1024, N=1, K=1024) 4-row-unrolled AVX2+FMA GEMV fast path + cold/warm timing.
 \include("../../examples/forth.var")
+\include("timer.var")
 
-// Fill a power-of-two buffer of `r3` f64 elements at `r0` via viral block-copy doubling (`v`).
 \word fill_pat_a (
   L {{0x3ff0000000000000}} r 0 st64
   L {{0xbfe0000000000000}} r 0 # 8 add st64
@@ -33,41 +33,57 @@
   repeat
 )
 
-// One full matvec + bias + relu + dot pass (N = 1024 in r11, packed dims in r12, zero ptr in r13)
 \word matvec_pass (
-  r 13 r 6 r 6 r 11 vscale              // y = 0.0
-  r 4 r 1 r 6 r 12 dgemm                // y += A * x (M=1024, N=1, K=1024)
-  r 6 r 5 r 6 r 11 vadd                 // y = y + b
-  r 6 # 0 r 6 r 11 vrelu                // y = relu(y)
-  r 6 r 1 r 7 r 11 vdot                 // *out = dot(y, x)
+  r 13 r 6 r 6 r 11 vscale
+  r 4 r 1 r 6 r 12 dgemm
+  r 6 r 5 r 6 r 11 vadd
+  r 6 # 0 r 6 r 11 vrelu
+  r 6 r 1 r 7 r 11 vdot
 )
 
-// Allocate 8.5 MiB via mmap (~3)
-L {{8912896}} # 3 ~ w 10
-r 10 w 4                                // A = base
-r 10 L {{8388608}} add w 1              // x = base + 8 MiB
-r 10 L {{8396800}} add w 5              // b = x + 8 KiB
-r 10 L {{8404992}} add w 6              // y = b + 8 KiB
-r 10 L {{8413184}} add w 7              // out = y + 8 KiB
-r 10 L {{8413192}} add w 13             // zero scalar ptr (mmap-zeroed 0.0)
-L {{1024}} w 11                         // N = 1024
-L {{0x0004000000100400}} w 12           // packed dims: m=1024 | (n=1<<20) | (k=1024<<40)
+\word matvec_25 (
+  # 25 w 8
+  begin
+    r 8 # 0 gt
+  while
+    matvec_pass
+    r 8 # 1 sub w 8
+  repeat
+)
 
-// Initialize A (1048576 f64), x (1024 f64), b (1024 f64)
+L {{8912896}} # 3 ~ w 10
+r 10 w 4
+r 10 L {{8388608}} add w 1
+r 10 L {{8396800}} add w 5
+r 10 L {{8404992}} add w 6
+r 10 L {{8413184}} add w 7
+r 10 L {{8413192}} add w 13
+L {{1024}} w 11
+L {{0x0004000000100400}} w 12
+
 r 4 w 0 L {{1048576}} w 3 fill_pat_a
 r 1 w 0 L {{1024}} w 3 fill_pat_b
 r 5 w 0 L {{1024}} w 3 fill_pat_b
 
-// Run 25 passes (52.5M FLOPs)
-# 25 w 8
-begin
-  r 8 # 0 gt
-while
-  matvec_pass
-  r 8 # 1 sub w 8
-repeat
+// Cold (1st run of 25 passes)
+# 0 ts_at
+matvec_25
+# 16 ts_at
+r 7 ld64 w 15
 
-// Read final IEEE-754 f64 bit pattern onto stack & unmap
-r 7 ld64
+// Warm (3 back-to-back runs of 25 passes)
+# 32 ts_at
+# 3 w 14
+begin
+  r 14 # 0 gt
+while
+  matvec_25
+  r 14 # 1 sub w 14
+repeat
+# 48 ts_at
+
+ts_push_all
+# 3
+r 15
 r 10 L {{8912896}} # 4 ~ drop
 ;

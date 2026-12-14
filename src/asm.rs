@@ -7,6 +7,23 @@ const WORD_SLOT_START: u8 = 0x80;
 const WORD_SLOT_END: u8 = 0xFE; // 127 auto-allocated slots via native `k` (Hook) primitive
 const META_BUF_OFFSET: usize = 64;
 const META_STEP_LIMIT: u64 = 10_000_000;
+const HEAP_ARRAY_START: usize = 4096; // 0x1000: leaves heap+0..4095 for linalg.var / user scratch
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElemType {
+    F64,
+    F32,
+}
+
+#[derive(Debug, Clone)]
+pub struct HeapArrayInfo {
+    pub offset: usize,
+    pub cap_bytes: usize,
+    pub elem_type: ElemType,
+    pub rows: usize,
+    pub cols: usize,
+    pub is_matrix: bool,
+}
 
 #[derive(Debug, Clone)]
 struct Fixup {
@@ -32,9 +49,11 @@ pub struct Assembler {
     macros: HashMap<String, String>,
     words: HashMap<String, u8>,
     metas: HashMap<String, *mut u8>,
+    arrays: HashMap<String, HeapArrayInfo>,
     meta_vm: Option<Vm>,
     next_word_slot: u8,
     next_scope_id: usize,
+    next_heap_offset: usize,
 }
 
 impl Assembler {
@@ -43,9 +62,11 @@ impl Assembler {
             macros: HashMap::new(),
             words: HashMap::new(),
             metas: HashMap::new(),
+            arrays: HashMap::new(),
             meta_vm: None,
             next_word_slot: WORD_SLOT_START,
             next_scope_id: 1,
+            next_heap_offset: HEAP_ARRAY_START,
         }
     }
 
@@ -106,6 +127,85 @@ impl Assembler {
         let mut v: Vec<&str> = self.metas.keys().map(|k| k.as_str()).collect();
         v.sort();
         v
+    }
+
+    pub fn lookup_array(&self, name: &str) -> Option<&HeapArrayInfo> {
+        self.arrays.get(name)
+    }
+
+    pub fn defined_arrays(&self) -> Vec<(&str, &HeapArrayInfo)> {
+        let mut v: Vec<(&str, &HeapArrayInfo)> = self
+            .arrays
+            .iter()
+            .map(|(k, info)| (k.as_str(), info))
+            .collect();
+        v.sort_by_key(|&(_, info)| info.offset);
+        v
+    }
+
+    fn alloc_heap_array(
+        &mut self,
+        name: &str,
+        byte_len: usize,
+        elem_type: ElemType,
+        rows: usize,
+        cols: usize,
+        is_matrix: bool,
+    ) -> usize {
+        let aligned_len = ((byte_len.max(8) + 63) / 64) * 64;
+        let (offset, cap_bytes) = if let Some(prev) = self.arrays.get(name) {
+            if prev.cap_bytes >= aligned_len {
+                (prev.offset, prev.cap_bytes)
+            } else {
+                let off = self.next_heap_offset;
+                self.next_heap_offset += aligned_len;
+                (off, aligned_len)
+            }
+        } else {
+            let off = self.next_heap_offset;
+            self.next_heap_offset += aligned_len;
+            (off, aligned_len)
+        };
+        self.arrays.insert(
+            name.to_string(),
+            HeapArrayInfo {
+                offset,
+                cap_bytes,
+                elem_type,
+                rows,
+                cols,
+                is_matrix,
+            },
+        );
+        // Bind helper macros for pointer and shape
+        let ptr_macro = if offset == 0 {
+            "% # 40 + [".to_string()
+        } else {
+            format!("% # 40 + [ L {{{{{}}}}} +", offset)
+        };
+        self.macros.insert(name.to_string(), ptr_macro);
+        let total = rows * cols;
+        let len_macro = if total <= 255 {
+            format!("# {}", total)
+        } else {
+            format!("L {{{{{}}}}}", total)
+        };
+        self.macros.insert(format!("{}_len", name), len_macro);
+        if is_matrix {
+            let r_macro = if rows <= 255 {
+                format!("# {}", rows)
+            } else {
+                format!("L {{{{{}}}}}", rows)
+            };
+            let c_macro = if cols <= 255 {
+                format!("# {}", cols)
+            } else {
+                format!("L {{{{{}}}}}", cols)
+            };
+            self.macros.insert(format!("{}_rows", name), r_macro);
+            self.macros.insert(format!("{}_cols", name), c_macro);
+        }
+        offset
     }
 
     fn ensure_meta_vm(&mut self) -> &mut Vm {
@@ -402,11 +502,13 @@ impl Assembler {
                 continue;
             }
 
-            // Directives: \xor, \pad, \align, \include, \macro, \word, \meta, \meta_run
+            // Directives: \xor, \pad, \align, \include, \macro, \word, \meta, \meta_run,
+            //             \f64, \f32, \dims, \f64vec, \f32vec, \f64mat, \f32mat,
+            //             \f64zeros, \f32zeros, \f64mat_zeros, \f32mat_zeros
             if c == b'\\' {
                 i += 1;
                 let start = i;
-                while i < bytes.len() && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
                 }
                 let dir = &src[start..i];
@@ -607,6 +709,137 @@ impl Assembler {
                             .load_chunk(&code)
                             .map_err(|e| format!("line {}: meta VM load failed: {}", dir_line, e))?;
                         self.metas.insert(name, entry);
+                    }
+                    "f64" => {
+                        let dir_line = line;
+                        let (arg, next_i, nl) = parse_balanced_body(src, i, line)?;
+                        i = next_i;
+                        line += nl;
+                        let val: f64 = arg.trim().parse().map_err(|_| {
+                            format!("line {}: invalid f64 literal '{}'", dir_line, arg.trim())
+                        })?;
+                        emit_lit_u64_l(chunk, val.to_bits());
+                    }
+                    "f32" => {
+                        let dir_line = line;
+                        let (arg, next_i, nl) = parse_balanced_body(src, i, line)?;
+                        i = next_i;
+                        line += nl;
+                        let val: f32 = arg.trim().parse().map_err(|_| {
+                            format!("line {}: invalid f32 literal '{}'", dir_line, arg.trim())
+                        })?;
+                        emit_lit_u64_l(chunk, val.to_bits() as u64);
+                    }
+                    "dims" => {
+                        let dir_line = line;
+                        let (arg, next_i, nl) = parse_balanced_body(src, i, line)?;
+                        i = next_i;
+                        line += nl;
+                        let nums = parse_usize_list(&arg, dir_line, "\\dims")?;
+                        let packed: u64 = match nums.as_slice() {
+                            [n] => {
+                                if *n >= (1 << 20) {
+                                    return Err(format!("line {}: \\dims({}) exceeds 20-bit limit", dir_line, n));
+                                }
+                                *n as u64
+                            }
+                            [m, k] => {
+                                if *m >= (1 << 20) || *k >= (1 << 20) {
+                                    return Err(format!("line {}: \\dims({}, {}) exceeds 20-bit limit", dir_line, m, k));
+                                }
+                                (*m as u64) | (1u64 << 20) | ((*k as u64) << 40)
+                            }
+                            [m, n, k] => {
+                                if *m >= (1 << 20) || *n >= (1 << 20) || *k >= (1 << 20) {
+                                    return Err(format!("line {}: \\dims({}, {}, {}) exceeds 20-bit limit", dir_line, m, n, k));
+                                }
+                                (*m as u64) | ((*n as u64) << 20) | ((*k as u64) << 40)
+                            }
+                            _ => {
+                                return Err(format!(
+                                    "line {}: \\dims expects 1 (N), 2 (M, K for GEMV), or 3 (M, N, K) dimensions",
+                                    dir_line
+                                ));
+                            }
+                        };
+                        emit_push_u64_compact(chunk, packed);
+                    }
+                    "f64vec" | "f32vec" => {
+                        let dir_line = line;
+                        let is_f64 = dir == "f64vec";
+                        let (name, next_i, nl1) = parse_ident_arg(src, i, line)?;
+                        line += nl1;
+                        let (body, next_i2, nl2) = parse_balanced_body(src, next_i, line)?;
+                        i = next_i2;
+                        line += nl2;
+                        let vals = parse_f64_list(&body, dir_line, dir)?;
+                        if vals.is_empty() {
+                            return Err(format!("line {}: \\{} '{}' cannot be empty", dir_line, dir, name));
+                        }
+                        let elem_bytes = if is_f64 { 8 } else { 4 };
+                        let etype = if is_f64 { ElemType::F64 } else { ElemType::F32 };
+                        let off = self.alloc_heap_array(&name, vals.len() * elem_bytes, etype, 1, vals.len(), false);
+                        if is_f64 {
+                            emit_init_f64_array(chunk, off, &vals);
+                        } else {
+                            let f32s: Vec<f32> = vals.iter().map(|&v| v as f32).collect();
+                            emit_init_f32_array(chunk, off, &f32s);
+                        }
+                    }
+                    "f64mat" | "f32mat" => {
+                        let dir_line = line;
+                        let is_f64 = dir == "f64mat";
+                        let (name, next_i, nl1) = parse_ident_arg(src, i, line)?;
+                        line += nl1;
+                        let (body, next_i2, nl2) = parse_balanced_body(src, next_i, line)?;
+                        i = next_i2;
+                        line += nl2;
+                        let (rows, cols, vals) = parse_f64_matrix(&body, dir_line, dir)?;
+                        let elem_bytes = if is_f64 { 8 } else { 4 };
+                        let etype = if is_f64 { ElemType::F64 } else { ElemType::F32 };
+                        let off = self.alloc_heap_array(&name, vals.len() * elem_bytes, etype, rows, cols, true);
+                        if is_f64 {
+                            emit_init_f64_array(chunk, off, &vals);
+                        } else {
+                            let f32s: Vec<f32> = vals.iter().map(|&v| v as f32).collect();
+                            emit_init_f32_array(chunk, off, &f32s);
+                        }
+                    }
+                    "f64zeros" | "f32zeros" => {
+                        let dir_line = line;
+                        let is_f64 = dir == "f64zeros";
+                        let (name, next_i, nl1) = parse_ident_arg(src, i, line)?;
+                        line += nl1;
+                        let (body, next_i2, nl2) = parse_balanced_body(src, next_i, line)?;
+                        i = next_i2;
+                        line += nl2;
+                        let nums = parse_usize_list(&body, dir_line, dir)?;
+                        if nums.len() != 1 || nums[0] == 0 {
+                            return Err(format!("line {}: \\{} expects a single positive length", dir_line, dir));
+                        }
+                        let len = nums[0];
+                        let elem_bytes = if is_f64 { 8 } else { 4 };
+                        let etype = if is_f64 { ElemType::F64 } else { ElemType::F32 };
+                        let off = self.alloc_heap_array(&name, len * elem_bytes, etype, 1, len, false);
+                        emit_zero_heap_bytes(chunk, off, len * elem_bytes);
+                    }
+                    "f64mat_zeros" | "f32mat_zeros" => {
+                        let dir_line = line;
+                        let is_f64 = dir == "f64mat_zeros";
+                        let (name, next_i, nl1) = parse_ident_arg(src, i, line)?;
+                        line += nl1;
+                        let (body, next_i2, nl2) = parse_balanced_body(src, next_i, line)?;
+                        i = next_i2;
+                        line += nl2;
+                        let nums = parse_usize_list(&body, dir_line, dir)?;
+                        if nums.len() != 2 || nums[0] == 0 || nums[1] == 0 {
+                            return Err(format!("line {}: \\{} expects (rows, cols) with rows>0, cols>0", dir_line, dir));
+                        }
+                        let (rows, cols) = (nums[0], nums[1]);
+                        let elem_bytes = if is_f64 { 8 } else { 4 };
+                        let etype = if is_f64 { ElemType::F64 } else { ElemType::F32 };
+                        let off = self.alloc_heap_array(&name, rows * cols * elem_bytes, etype, rows, cols, true);
+                        emit_zero_heap_bytes(chunk, off, rows * cols * elem_bytes);
                     }
                     _ => {
                         return Err(format!("line {}: unknown directive '\\{}'", line, dir));
@@ -1174,4 +1407,165 @@ impl<'a> ExprParser<'a> {
         }
         Err(format!("unexpected character '{}' in expression", c as char))
     }
+}
+
+/// Emit `L <u64_le>` (9 bytes) — pushes an exact 64-bit value using `std.var`'s `L` hook
+/// (automatically specialized by the JIT to a single `movabs rbp, imm64`).
+fn emit_lit_u64_l(chunk: &mut ChunkState, val: u64) {
+    chunk.emit_byte(b'L');
+    chunk.emit_bytes(&val.to_le_bytes());
+}
+
+/// Emit `# <u8>` when `val <= 255`, otherwise `L <u64_le>`.
+fn emit_push_u64_compact(chunk: &mut ChunkState, val: u64) {
+    if val <= 255 {
+        chunk.emit_bytes(&[b'#', val as u8]);
+    } else {
+        emit_lit_u64_l(chunk, val);
+    }
+}
+
+/// Emit bytecode pushing `heap_base + off` onto the data stack (`% # 40 + [ [off +]`).
+fn emit_push_heap_ptr(chunk: &mut ChunkState, off: usize) {
+    chunk.emit_bytes(&[b'%', b'#', 40, b'+', b'[']);
+    if off > 0 {
+        emit_push_u64_compact(chunk, off as u64);
+        chunk.emit_byte(b'+');
+    }
+}
+
+/// Emit stack-only initialization for `n` `u64` qwords at `heap_base + off` (0 registers touched).
+fn emit_init_qwords(chunk: &mut ChunkState, off: usize, qwords: &[u64]) {
+    if qwords.iter().all(|&w| w == 0) {
+        emit_zero_heap_bytes(chunk, off, qwords.len() * 8);
+        return;
+    }
+    emit_push_heap_ptr(chunk, off); // stack: ( base )
+    for (idx, &bits) in qwords.iter().enumerate() {
+        let byte_off = idx * 8;
+        emit_push_u64_compact(chunk, bits); // ( base val )
+        chunk.emit_byte(b'o'); // ( base val base )
+        if byte_off > 0 {
+            emit_push_u64_compact(chunk, byte_off as u64);
+            chunk.emit_byte(b'+');
+        }
+        chunk.emit_byte(b']'); // ( base )
+    }
+    chunk.emit_byte(b'p'); // ( )
+}
+
+fn emit_init_f64_array(chunk: &mut ChunkState, off: usize, vals: &[f64]) {
+    let qwords: Vec<u64> = vals.iter().map(|v| v.to_bits()).collect();
+    emit_init_qwords(chunk, off, &qwords);
+}
+
+fn emit_init_f32_array(chunk: &mut ChunkState, off: usize, vals: &[f32]) {
+    let mut qwords = Vec::with_capacity((vals.len() + 1) / 2);
+    let mut i = 0;
+    while i < vals.len() {
+        let lo = vals[i].to_bits() as u64;
+        let hi = if i + 1 < vals.len() {
+            vals[i + 1].to_bits() as u64
+        } else {
+            0u64
+        };
+        qwords.push(lo | (hi << 32));
+        i += 2;
+    }
+    emit_init_qwords(chunk, off, &qwords);
+}
+
+/// Emit O(log N) stack-only viral-copy zero-initialization for `byte_len` bytes at `heap + off`.
+/// Uses disjoint `v`-doubling (`8 -> 16 -> 32 -> ...`) with zero registers clobbered.
+fn emit_zero_heap_bytes(chunk: &mut ChunkState, off: usize, byte_len: usize) {
+    let total = ((byte_len.max(8) + 7) / 8) * 8;
+    emit_push_heap_ptr(chunk, off); // ( base )
+    chunk.emit_bytes(&[b'#', 0, b'o', b']']); // *(u64*)base = 0
+    let mut cur = 8usize;
+    while cur < total {
+        let step = cur.min(total - cur);
+        chunk.emit_bytes(&[b'd', b'd']); // ( base base base )
+        emit_push_u64_compact(chunk, cur as u64);
+        chunk.emit_byte(b'+'); // ( base src dst )
+        emit_push_u64_compact(chunk, step as u64);
+        chunk.emit_bytes(&[b'#', 0, b'v']); // ( base )
+        cur += step;
+    }
+    chunk.emit_byte(b'p'); // ( )
+}
+
+fn strip_line_comments(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for line in s.lines() {
+        let clean = match line.find("//") {
+            Some(idx) => &line[..idx],
+            None => line,
+        };
+        out.push_str(clean);
+        out.push('\n');
+    }
+    out
+}
+
+fn parse_usize_list(body: &str, line: usize, dir: &str) -> Result<Vec<usize>, String> {
+    let clean = strip_line_comments(body);
+    let mut out = Vec::new();
+    for tok in clean.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+        let t = tok.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let v: usize = t
+            .parse()
+            .map_err(|_| format!("line {}: invalid integer '{}' in {}", line, t, dir))?;
+        out.push(v);
+    }
+    Ok(out)
+}
+
+fn parse_f64_list(body: &str, line: usize, dir: &str) -> Result<Vec<f64>, String> {
+    let clean = strip_line_comments(body);
+    let mut out = Vec::new();
+    for tok in clean.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+        let t = tok.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let v: f64 = t
+            .parse()
+            .map_err(|_| format!("line {}: invalid float '{}' in \\{}", line, t, dir))?;
+        out.push(v);
+    }
+    Ok(out)
+}
+
+fn parse_f64_matrix(body: &str, line: usize, dir: &str) -> Result<(usize, usize, Vec<f64>), String> {
+    let clean = strip_line_comments(body);
+    let mut rows = 0usize;
+    let mut cols: Option<usize> = None;
+    let mut flat = Vec::new();
+    for row_str in clean.split(';') {
+        let row_vals = parse_f64_list(row_str, line, dir)?;
+        if row_vals.is_empty() {
+            continue;
+        }
+        match cols {
+            None => cols = Some(row_vals.len()),
+            Some(c) if c != row_vals.len() => {
+                return Err(format!(
+                    "line {}: ragged matrix in \\{} (row {} has {} cols, expected {})",
+                    line,
+                    dir,
+                    rows + 1,
+                    row_vals.len(),
+                    c
+                ));
+            }
+            Some(_) => {}
+        }
+        flat.extend_from_slice(&row_vals);
+        rows += 1;
+    }
+    let cols = cols.ok_or_else(|| format!("line {}: \\{} matrix cannot be empty", line, dir))?;
+    Ok((rows, cols, flat))
 }

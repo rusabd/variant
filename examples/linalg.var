@@ -1,0 +1,132 @@
+// Standard Linear Algebra & Floating-Point Library for Variant
+// Builds on `forth.var` + `PRIM_VEC` (`V`) + assembler float/vec/mat directives.
+// Reserves `heap + 0..63` as internal scratch (user \f64vec/\f64mat start at heap + 4096)
+// and preserves all VM registers r0..r15.
+
+\include("forth.var")
+
+// --- Common IEEE-754 f64 constants ---
+\macro f0    ( # 0 )
+\macro f1    ( \f64(1.0) )
+\macro fneg1 ( \f64(-1.0) )
+\macro fhalf ( \f64(0.5) )
+\macro f2    ( \f64(2.0) )
+
+// --- Scalar float bit ops & indexed accessors ---
+\macro f64_neg ( L {{0x8000000000000000}} xor )       // ( x -- -x )
+\macro f64_abs ( L {{0x7fffffffffffffff}} and )       // ( x -- |x| )
+\macro f64_get ( # 3 shl add ld64 )                   // ( base idx -- f64 )
+\macro f64_set ( # 3 shl add st64 )                   // ( val base idx -- )
+\macro f32_get ( # 2 shl add ld64 L {{0xffffffff}} and ) // ( base idx -- f32 )
+
+// --- Dimension packing & GEMM / GEMV shorthand ---
+\macro pack_dims ( # 40 shl swap # 20 shl add add )   // ( M N K -- packed )
+\macro dgemm_mnk ( pack_dims dgemm )                  // ( A B C M N K -- )   C += A * B
+\macro sgemm_mnk ( pack_dims sgemm )                  // ( A B C M N K -- )   C += A * B (f32)
+\macro dgemv     ( # 40 shl swap L {{0x100000}} add add dgemm ) // ( A x y M K -- ) y += A * x
+\macro sgemv     ( # 40 shl swap L {{0x100000}} add add sgemm ) // ( A x y M K -- ) y += A * x (f32)
+
+// --- Vector copy (viral block copy `v`) ---
+\macro vcopy ( # 3 shl # 0 v )                        // ( src dst len -- )   f64 copy
+\macro scopy ( # 2 shl # 0 v )                        // ( src dst len -- )   f32 copy
+
+// --- Vector & Matrix convenience words (preserve all r0..r15) ---
+
+// ( ptr len -- ) : zero `len` f64 elements at `ptr` using AVX2 `vscale` with 0.0
+\word vzero (
+  heap # 16 add st64
+  heap # 24 add st64
+  # 0 heap # 8 add st64
+  heap # 8 add
+  heap # 24 add ld64
+  dup
+  heap # 16 add ld64
+  vscale
+)
+
+// ( a b len -- f64 ) : dot product returning the f64 result directly on the stack
+\word vdot_val (
+  heap # 16 add st64
+  heap
+  heap # 16 add ld64
+  vdot
+  heap ld64
+)
+
+// ( a b len -- f32 ) : single-precision dot product returning f32 bits on the stack
+\word sdot_val (
+  heap # 16 add st64
+  heap
+  heap # 16 add ld64
+  sdot
+  heap ld64 L {{0xffffffff}} and
+)
+
+// ( alpha_f64 src dst len -- ) : dst[i] = alpha * src[i]
+\word vscale_s (
+  heap # 16 add st64
+  heap # 24 add st64
+  heap # 32 add st64
+  heap st64
+  heap
+  heap # 32 add ld64
+  heap # 24 add ld64
+  heap # 16 add ld64
+  vscale
+)
+
+// ( alpha_f64 x y len -- ) : y[i] += alpha * x[i]
+\word vaxpy_s (
+  heap # 16 add st64
+  heap # 24 add st64
+  heap # 32 add st64
+  heap st64
+  heap
+  heap # 32 add ld64
+  heap # 24 add ld64
+  heap # 16 add ld64
+  vaxpy
+)
+
+// ( a b dst len -- ) : dst[i] = a[i] - b[i]
+\word vsub (
+  heap # 16 add st64
+  heap # 24 add st64
+  heap # 32 add st64
+  heap # 24 add ld64
+  heap # 16 add ld64
+  vcopy
+  \f64(-1.0) heap st64
+  heap
+  heap # 32 add ld64
+  heap # 24 add ld64
+  heap # 16 add ld64
+  vaxpy
+)
+
+// ( A x y M K -- ) : y = A * x (zeros y first; uses heap+40..56 so vzero's heap+16..24 stay disjoint)
+\word dgemv_eq (
+  heap # 40 add st64
+  heap # 48 add st64
+  heap # 56 add st64
+  heap # 56 add ld64
+  heap # 48 add ld64
+  vzero
+  heap # 56 add ld64
+  heap # 48 add ld64
+  heap # 40 add ld64
+  dgemv
+)
+
+// ( A B C c_len dims -- ) : C = A * B (zeros C first; dims = N or \dims(M,N,K))
+\word dgemm_eq (
+  heap # 40 add st64
+  heap # 48 add st64
+  heap # 56 add st64
+  heap # 56 add ld64
+  heap # 48 add ld64
+  vzero
+  heap # 56 add ld64
+  heap # 40 add ld64
+  dgemm
+)

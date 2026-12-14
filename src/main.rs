@@ -1,7 +1,7 @@
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-use variant::asm::{Assembler, assemble_file, assemble_file_with_symbols};
+use variant::asm::{Assembler, ElemType, assemble_file, assemble_file_with_symbols};
 #[cfg(target_arch = "x86_64")]
 use variant::jit::JitEngine;
 use variant::vm::{HaltReason, PRIM_LIMIT, PRIM_NAMES, PRIM_NOP, PRIM_RET, Vm};
@@ -461,25 +461,120 @@ fn handle_repl_command(state: &mut ReplState, cmdline: &str) -> bool {
         "/h" | "/help" => {
             println!(
                 "REPL commands:
-  /help, /h             Show this help
-  /stack, /s            Print full data stack
-  /ivt                  List active IVT entries (core primitives & hooked extensions)
-  /dict                 List defined \\word, \\macro, and \\meta names
-  /mem <addr> [len]     Hexdump raw memory (<addr>: ctx|heap|code|sp|rp|0xHEX|DEC)
-  /load <file>          Assemble (or read .vbin) and run file in current VM
-  /asm <code>           Assemble snippet and print hex bytes without running
-  /jit                  Toggle x86-64 operand-live JIT
-  /trace                Toggle execution trace (forces interpreter)
-  /clear                Clear data stack
-  /reset                Reset VM to fresh state
-  /quit, /q             Exit REPL
+  /help, /h                     Show this help
+  /stack, /s                    Print full data stack (u64/hex)
+  /f64, /f                      Print data stack decoded as IEEE-754 f64
+  /f32                          Print data stack decoded as IEEE-754 f32
+  /show [name]                  Pretty-print a \\f64vec/\\f64mat (or list all)
+  /vec <addr|name|rN> <len> [f32]         Pretty-print vector in memory
+  /mat <addr|name|rN> <rows> <cols> [f32] Pretty-print matrix in memory
+  /ivt                          List active IVT entries (core primitives & hooked extensions)
+  /dict                         List defined \\word, \\macro, \\meta, and array names
+  /mem <addr> [len]             Hexdump raw memory (<addr>: ctx|heap|code|sp|rp|rN|name|0xHEX)
+  /load <file>                  Assemble (or read .vbin) and run file in current VM
+  /asm <code>                   Assemble snippet and print hex bytes without running
+  /jit                          Toggle x86-64 operand-live JIT
+  /trace                        Toggle execution trace (forces interpreter)
+  /clear                        Clear data stack
+  /reset                        Reset VM to fresh state
+  /quit, /q                     Exit REPL
 
 Core ISA:
   . NOP  # lit8  - sub  ^ xor  & and  > shift  @ ld8  ! st8  [ ld64  ] st64
-  $ ip   % ctx   m patch  v copy-xor  j jmp8   ; ret  d dup  x swap  p drop  ~ sys"
+  $ ip   % ctx   m patch  v copy-xor  j jmp8   ; ret  d dup  x swap  p drop  ~ sys
+  r reg_get  w reg_put  o over  k hook  q poke  t to_r  f from_r  V vec_op"
             );
         }
         "/s" | "/stack" => print_stack_full(&state.vm),
+        "/f" | "/f64" => print_stack_f64(&state.vm),
+        "/f32" => print_stack_f32(&state.vm),
+        "/show" => {
+            if parts.len() < 2 {
+                let arrs = state.asm.defined_arrays();
+                if arrs.is_empty() {
+                    println!("(no \\f64vec/\\f64mat arrays defined yet)");
+                } else {
+                    for (name, info) in arrs {
+                        let ty = match info.elem_type {
+                            ElemType::F64 => "f64",
+                            ElemType::F32 => "f32",
+                        };
+                        if info.is_matrix {
+                            println!("  {name:<16} {ty} {}x{} @ heap+0x{:x}", info.rows, info.cols, info.offset);
+                        } else {
+                            println!("  {name:<16} {ty}[{}] @ heap+0x{:x}", info.cols, info.offset);
+                        }
+                    }
+                }
+            } else {
+                let name = parts[1];
+                match state.asm.lookup_array(name) {
+                    Some(info) => {
+                        let ptr = unsafe { state.vm.ctx.heap_base.add(info.offset) } as usize;
+                        let ty = match info.elem_type {
+                            ElemType::F64 => "f64",
+                            ElemType::F32 => "f32",
+                        };
+                        if info.is_matrix {
+                            println!("{name} ({ty} {}x{} @ heap+0x{:x}):", info.rows, info.cols, info.offset);
+                            print_matrix(ptr, info.rows, info.cols, info.elem_type);
+                        } else {
+                            print!("{name} ({ty}[{}] @ heap+0x{:x}): ", info.cols, info.offset);
+                            print_vector(ptr, info.cols, info.elem_type);
+                        }
+                    }
+                    None => eprintln!("unknown array '{}' (define with \\f64vec / \\f64mat, or use /vec /mat)", name),
+                }
+            }
+        }
+        "/vec" => {
+            if parts.len() < 3 {
+                eprintln!("usage: /vec <addr|name|rN> <len> [f32]");
+            } else {
+                match resolve_mem_addr(&mut state.vm, &state.asm, parts[1]) {
+                    Ok(addr) => {
+                        let len: usize = match parts[2].parse() {
+                            Ok(n) => n,
+                            Err(_) => {
+                                eprintln!("invalid length '{}'", parts[2]);
+                                return true;
+                            }
+                        };
+                        let etype = if parts.get(3).copied() == Some("f32") {
+                            ElemType::F32
+                        } else {
+                            ElemType::F64
+                        };
+                        print_vector(addr, len, etype);
+                    }
+                    Err(e) => eprintln!("vec error: {}", e),
+                }
+            }
+        }
+        "/mat" => {
+            if parts.len() < 4 {
+                eprintln!("usage: /mat <addr|name|rN> <rows> <cols> [f32]");
+            } else {
+                match resolve_mem_addr(&mut state.vm, &state.asm, parts[1]) {
+                    Ok(addr) => {
+                        let (rows, cols) = match (parts[2].parse::<usize>(), parts[3].parse::<usize>()) {
+                            (Ok(r), Ok(c)) => (r, c),
+                            _ => {
+                                eprintln!("invalid dimensions '{}' '{}'", parts[2], parts[3]);
+                                return true;
+                            }
+                        };
+                        let etype = if parts.get(4).copied() == Some("f32") {
+                            ElemType::F32
+                        } else {
+                            ElemType::F64
+                        };
+                        print_matrix(addr, rows, cols, etype);
+                    }
+                    Err(e) => eprintln!("mat error: {}", e),
+                }
+            }
+        }
         "/ivt" => print_ivt(&state.vm),
         "/dict" => print_dict(&state.asm),
         "/jit" => {
@@ -537,7 +632,7 @@ Core ISA:
             if parts.len() < 2 {
                 eprintln!("usage: /mem <ctx|heap|code|sp|rp|0xADDR> [len]");
             } else {
-                let addr = match resolve_mem_addr(&mut state.vm, parts[1]) {
+                let addr = match resolve_mem_addr(&mut state.vm, &state.asm, parts[1]) {
                     Ok(a) => a,
                     Err(e) => {
                         eprintln!("mem error: {}", e);
@@ -577,7 +672,17 @@ fn repl_load_file(state: &mut ReplState, path: &Path) -> Result<usize, String> {
     }
 }
 
-fn resolve_mem_addr(vm: &mut Vm, spec: &str) -> Result<usize, String> {
+fn resolve_mem_addr(vm: &mut Vm, asm: &Assembler, spec: &str) -> Result<usize, String> {
+    if let Some(info) = asm.lookup_array(spec) {
+        return Ok(unsafe { vm.ctx.heap_base.add(info.offset) } as usize);
+    }
+    if let Some(rest) = spec.strip_prefix('r') {
+        if let Ok(idx) = rest.parse::<usize>() {
+            if idx < vm.ctx.regs.len() {
+                return Ok(vm.ctx.regs[idx] as usize);
+            }
+        }
+    }
     match spec {
         "ctx" => Ok(vm.ctx_ptr() as usize),
         "ivt" => Ok(vm.ctx_ptr() as usize + 64),
@@ -591,6 +696,92 @@ fn resolve_mem_addr(vm: &mut Vm, spec: &str) -> Result<usize, String> {
         s => s
             .parse::<usize>()
             .map_err(|_| format!("invalid address '{}'", s)),
+    }
+}
+
+fn format_float_clean(v: f64) -> String {
+    if v.is_finite() && v.fract() == 0.0 && v.abs() < 1e12 {
+        format!("{}", v as i64)
+    } else {
+        format!("{:.6}", v)
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    }
+}
+
+fn print_stack_f64(vm: &Vm) {
+    let items = vm.stack_slice();
+    if items.is_empty() {
+        println!("[]");
+        return;
+    }
+    let formatted: Vec<String> = items
+        .iter()
+        .map(|&bits| format_float_clean(f64::from_bits(bits)))
+        .collect();
+    println!("[{}] {}", items.len(), formatted.join(", "));
+}
+
+fn print_stack_f32(vm: &Vm) {
+    let items = vm.stack_slice();
+    if items.is_empty() {
+        println!("[]");
+        return;
+    }
+    let formatted: Vec<String> = items
+        .iter()
+        .map(|&bits| format_float_clean(f32::from_bits(bits as u32) as f64))
+        .collect();
+    println!("[{}] {}", items.len(), formatted.join(", "));
+}
+
+fn print_vector(addr: usize, len: usize, etype: ElemType) {
+    let shown = len.min(32);
+    let mut vals = Vec::with_capacity(shown);
+    for i in 0..shown {
+        let v = match etype {
+            ElemType::F64 => unsafe { *(addr as *const f64).add(i) },
+            ElemType::F32 => unsafe { *(addr as *const f32).add(i) as f64 },
+        };
+        vals.push(format_float_clean(v));
+    }
+    if len > shown {
+        println!("[ {}, ... ({} total) ]", vals.join(", "), len);
+    } else {
+        println!("[ {} ]", vals.join(", "));
+    }
+}
+
+fn print_matrix(addr: usize, rows: usize, cols: usize, etype: ElemType) {
+    let r_show = rows.min(16);
+    let c_show = cols.min(16);
+    let mut grid: Vec<Vec<String>> = Vec::with_capacity(r_show);
+    let mut max_w = 1usize;
+    for r in 0..r_show {
+        let mut row = Vec::with_capacity(c_show);
+        for c in 0..c_show {
+            let idx = r * cols + c;
+            let v = match etype {
+                ElemType::F64 => unsafe { *(addr as *const f64).add(idx) },
+                ElemType::F32 => unsafe { *(addr as *const f32).add(idx) as f64 },
+            };
+            let s = format_float_clean(v);
+            max_w = max_w.max(s.len());
+            row.push(s);
+        }
+        grid.push(row);
+    }
+    for row in &grid {
+        let cells: Vec<String> = row.iter().map(|s| format!("{:>width$}", s, width = max_w)).collect();
+        if cols > c_show {
+            println!("  [ {}, ... ]", cells.join(", "));
+        } else {
+            println!("  [ {} ]", cells.join(", "));
+        }
+    }
+    if rows > r_show {
+        println!("  ... ({} rows total)", rows);
     }
 }
 
@@ -673,6 +864,24 @@ fn print_dict(asm: &Assembler) {
         "  \\meta  : {}",
         if metas.is_empty() { "(none)".to_string() } else { metas.join(", ") }
     );
+    let arrays = asm.defined_arrays();
+    if !arrays.is_empty() {
+        let list: Vec<String> = arrays
+            .iter()
+            .map(|(n, info)| {
+                let ty = match info.elem_type {
+                    ElemType::F64 => "f64",
+                    ElemType::F32 => "f32",
+                };
+                if info.is_matrix {
+                    format!("{n}({ty} {}x{})", info.rows, info.cols)
+                } else {
+                    format!("{n}({ty}[{}])", info.cols)
+                }
+            })
+            .collect();
+        println!("  arrays : {}", list.join(", "));
+    }
 }
 
 fn print_ivt(vm: &Vm) {

@@ -1,5 +1,6 @@
-// Matrix Benchmark 2b: DGEMM (N = 512, 268.4M FLOPs) via Variant `dgemm` (`V # 6`, BLIS 6x8 AVX2+FMA)!
+// Matrix Benchmark 2b: DGEMM (N = 512, 268.4M FLOPs) via Variant `dgemm` (`V # 6`, BLIS 6x8 AVX2+FMA)
 \include("../../examples/forth.var")
+\include("timer.var")
 
 \word fill_pat_a (
   L {{0x3ff0000000000000}} r 0 st64
@@ -32,18 +33,35 @@
 )
 
 L {{6295552}} # 3 ~ w 8
-r 8 w 4                                 // A
-r 8 L {{2097152}} add w 5               // B
-r 8 L {{4194304}} add w 6               // C
+r 8 w 4
+r 8 L {{2097152}} add w 5
+r 8 L {{4194304}} add w 6
 
 r 4 w 0 L {{262144}} w 3 fill_pat_a
 r 5 w 0 L {{262144}} w 3 fill_pat_b
 
-// C += A * B (512 x 512 f64)
+// Cold (1st GEMM)
+# 0 ts_at
 r 4 r 5 r 6 L {{512}} dgemm
+# 16 ts_at
 
-// Checksum: dot(C, A, 262144)
+// Checksum on 1st GEMM (outside timers)
 r 6 r 4 r 8 L {{6291456}} add L {{262144}} vdot
-r 8 L {{6291456}} add ld64
+r 8 L {{6291456}} add ld64 w 15
+
+// Warm (5 back-to-back GEMMs)
+# 32 ts_at
+# 5 w 14
+begin
+  r 14 # 0 gt
+while
+  r 4 r 5 r 6 L {{512}} dgemm
+  r 14 # 1 sub w 14
+repeat
+# 48 ts_at
+
+ts_push_all
+# 5
+r 15
 r 8 L {{6295552}} # 4 ~ drop
 ;

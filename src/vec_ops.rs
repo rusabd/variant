@@ -727,6 +727,7 @@ struct PoolInner {
     active_threads: AtomicUsize,
     done: AtomicUsize,
     spawned: AtomicUsize,
+    sleeping: AtomicUsize,
     wake_mu: Mutex<usize>,
     wake_cv: Condvar,
 }
@@ -753,6 +754,7 @@ impl ParallelPool {
                 active_threads: AtomicUsize::new(1),
                 done: AtomicUsize::new(0),
                 spawned: AtomicUsize::new(1),
+                sleeping: AtomicUsize::new(0),
                 wake_mu: Mutex::new(0),
                 wake_cv: Condvar::new(),
             });
@@ -774,7 +776,7 @@ impl ParallelPool {
                     loop {
                         let mut g = st.epoch.load(Ordering::Acquire);
                         if g == my_gen {
-                            for _ in 0..40_000 {
+                            for _ in 0..80_000 {
                                 std::hint::spin_loop();
                                 g = st.epoch.load(Ordering::Acquire);
                                 if g != my_gen {
@@ -784,10 +786,15 @@ impl ParallelPool {
                         }
                         if g == my_gen {
                             let mut lock = st.wake_mu.lock().unwrap();
-                            while *lock == my_gen {
+                            st.sleeping.fetch_add(1, Ordering::SeqCst);
+                            loop {
+                                g = st.epoch.load(Ordering::SeqCst);
+                                if g != my_gen {
+                                    break;
+                                }
                                 lock = st.wake_cv.wait(lock).unwrap();
                             }
-                            g = *lock;
+                            st.sleeping.fetch_sub(1, Ordering::Relaxed);
                         }
                         my_gen = g;
                         let n = st.active_threads.load(Ordering::Acquire);
@@ -827,10 +834,12 @@ impl ParallelPool {
         self.inner.active_threads.store(n, Ordering::Relaxed);
         self.inner.done.store(0, Ordering::Relaxed);
         let next_gen = cur_epoch + 1;
-        {
+        // Fast path: publish epoch lock-free (~150ns wakeup for spinning workers).
+        // Only lock wake_mu + notify_all if at least one worker went to sleep.
+        self.inner.epoch.store(next_gen, Ordering::SeqCst);
+        if self.inner.sleeping.load(Ordering::SeqCst) > 0 {
             let mut lock = self.inner.wake_mu.lock().unwrap();
             *lock = next_gen;
-            self.inner.epoch.store(next_gen, Ordering::Release);
             self.inner.wake_cv.notify_all();
         }
         f(0, n);
@@ -977,8 +986,7 @@ unsafe fn gemv_f64_avx2(a: *const f64, x: *const f64, y: *mut f64, m: usize, k: 
     let threads = variant_num_threads();
     let ops = m.saturating_mul(k);
     if threads > 1 && m >= 64 && ops >= 262_144 {
-        // Memory-bandwidth bound: cap at 8 threads for ~8 MiB L3 streaming to avoid contention
-        let nt = threads.min((ops / 131_072).clamp(2, 8)).min((m + 31) / 32).max(1);
+        let nt = threads.min((m + 15) / 16).max(1);
         let a_addr = a as usize;
         let x_addr = x as usize;
         let y_addr = y as usize;
@@ -1132,17 +1140,16 @@ unsafe fn gemm_f64_avx2(
     }
     const MR: usize = 6;
     const NR: usize = 8;
-    const MC: usize = 96;  // 16 * MR  -> 96 * 256 * 8 = 192 KiB (L2)
+    const MC: usize = 132; // 22 * MR  -> covers 2048/16=128 rows in 1 ic pass!
     const KC: usize = 256; // 256 * 8 * 8 = 16 KiB (L1d)
-    const NC: usize = 512; // 64 * NR  -> 512 * 256 * 8 = 1 MiB (L3)
+    const NC: usize = 1024; // 128 * NR -> 1024 * 256 * 8 = 2 MiB (L3, 2x fewer A-packs & barriers!)
 
-    let b_chunks = (k.min(KC) * n.min(NC).div_ceil(NR) * NR + 7) / 8;
+    let b_stride_elems = k.min(KC) * n.min(NC).div_ceil(NR) * NR;
+    let b_chunks = (b_stride_elems + 7) / 8;
     let threads = variant_num_threads();
     let total_ops = (m as u128) * (n as u128) * (k as u128);
     let nt = if threads > 1 && m >= 24 && total_ops >= 4_194_304 {
-        // Scale worker count with compute volume (~22M MACs/worker: 6 threads @ 512^3, 16 @ 1024^3)
-        let by_work = ((total_ops / 22_000_000) as usize).max(2);
-        threads.min(by_work).min((m + 23) / 24).max(1)
+        threads.min((m + 11) / 12).max(1)
     } else {
         1
     };
@@ -1150,10 +1157,12 @@ unsafe fn gemm_f64_avx2(
     if nt > 1 {
         SCRATCH_F64_B.with(|b_cell| {
             let mut b_pack = b_cell.borrow_mut();
-            if b_pack.len() < b_chunks {
-                b_pack.resize(b_chunks, Align64F64([0.0; 8]));
+            let double_chunks = b_chunks * 2;
+            if b_pack.len() < double_chunks {
+                b_pack.resize(double_chunks, Align64F64([0.0; 8]));
             }
-            let bp_addr = b_pack.as_mut_ptr() as usize;
+            let bp0_addr = b_pack.as_mut_ptr() as usize;
+            let bp1_addr = unsafe { b_pack.as_mut_ptr().add(b_chunks) } as usize;
             let a_addr = a as usize;
             let b_addr = b as usize;
             let c_addr = c as usize;
@@ -1170,11 +1179,12 @@ unsafe fn gemm_f64_avx2(
                         a_pack.resize(my_a_chunks, Align64F64([0.0; 8]));
                     }
                     let ap_base = a_pack.as_mut_ptr() as *mut f64;
-                    let bp_base = bp_addr as *mut f64;
+                    let bp_bufs = [bp0_addr as *mut f64, bp1_addr as *mut f64];
                     let a_ptr = a_addr as *const f64;
                     let b_ptr = b_addr as *const f64;
                     let c_ptr = c_addr as *mut f64;
 
+                    let mut step = 0usize;
                     let mut jc = 0;
                     while jc < n {
                         let nb = (n - jc).min(NC);
@@ -1184,6 +1194,7 @@ unsafe fn gemm_f64_avx2(
                         let mut pc = 0;
                         while pc < k {
                             let kb = (k - pc).min(KC);
+                            let bp_base = bp_bufs[step & 1];
                             unsafe {
                                 pack_b_f64_panels(
                                     b_ptr.add(pc * n + jc),
@@ -1230,7 +1241,7 @@ unsafe fn gemm_f64_avx2(
                                 }
                                 ic += MC;
                             }
-                            barrier.wait(&mut sense);
+                            step += 1;
                             pc += KC;
                         }
                         jc += NC;
@@ -1538,17 +1549,16 @@ unsafe fn gemm_f32_avx2(
     }
     const MR: usize = 6;
     const NR: usize = 16;
-    const MC: usize = 96;  // 16 * MR -> 96 * 256 * 4 = 96 KiB (L2)
-    const KC: usize = 256; // 256 * 16 * 4 = 16 KiB (L1d)
-    const NC: usize = 512; // 32 * NR -> 512 * 256 * 4 = 512 KiB (L3)
+    const MC: usize = 144;  // 24 * MR -> 144 * 256 * 4 = 144 KiB (L2, covers 2048/16=128 in 1 pass)
+    const KC: usize = 256;  // 256 * 16 * 4 = 16 KiB (L1d)
+    const NC: usize = 1024; // 64 * NR -> 1024 * 256 * 4 = 1 MiB (L3)
 
-    let b_chunks = (k.min(KC) * n.min(NC).div_ceil(NR) * NR + 15) / 16;
+    let b_stride_elems = k.min(KC) * n.min(NC).div_ceil(NR) * NR;
+    let b_chunks = (b_stride_elems + 15) / 16;
     let threads = variant_num_threads();
     let total_ops = (m as u128) * (n as u128) * (k as u128);
     let nt = if threads > 1 && m >= 24 && total_ops >= 8_388_608 {
-        // f32 is 2x faster per core (~33M MACs/worker: 4 threads @ 512^3, 16 @ 1024^3)
-        let by_work = ((total_ops / 33_000_000) as usize).max(2);
-        threads.min(by_work).min((m + 23) / 24).max(1)
+        threads.min((m + 11) / 12).max(1)
     } else {
         1
     };
@@ -1556,10 +1566,12 @@ unsafe fn gemm_f32_avx2(
     if nt > 1 {
         SCRATCH_F32_B.with(|b_cell| {
             let mut b_pack = b_cell.borrow_mut();
-            if b_pack.len() < b_chunks {
-                b_pack.resize(b_chunks, Align64F32([0.0; 16]));
+            let double_chunks = b_chunks * 2;
+            if b_pack.len() < double_chunks {
+                b_pack.resize(double_chunks, Align64F32([0.0; 16]));
             }
-            let bp_addr = b_pack.as_mut_ptr() as usize;
+            let bp0_addr = b_pack.as_mut_ptr() as usize;
+            let bp1_addr = unsafe { b_pack.as_mut_ptr().add(b_chunks) } as usize;
             let a_addr = a as usize;
             let b_addr = b as usize;
             let c_addr = c as usize;
@@ -1576,11 +1588,12 @@ unsafe fn gemm_f32_avx2(
                         a_pack.resize(my_a_chunks, Align64F32([0.0; 16]));
                     }
                     let ap_base = a_pack.as_mut_ptr() as *mut f32;
-                    let bp_base = bp_addr as *mut f32;
+                    let bp_bufs = [bp0_addr as *mut f32, bp1_addr as *mut f32];
                     let a_ptr = a_addr as *const f32;
                     let b_ptr = b_addr as *const f32;
                     let c_ptr = c_addr as *mut f32;
 
+                    let mut step = 0usize;
                     let mut jc = 0;
                     while jc < n {
                         let nb = (n - jc).min(NC);
@@ -1590,6 +1603,7 @@ unsafe fn gemm_f32_avx2(
                         let mut pc = 0;
                         while pc < k {
                             let kb = (k - pc).min(KC);
+                            let bp_base = bp_bufs[step & 1];
                             unsafe {
                                 pack_b_f32_panels(
                                     b_ptr.add(pc * n + jc),
@@ -1636,7 +1650,7 @@ unsafe fn gemm_f32_avx2(
                                 }
                                 ic += MC;
                             }
-                            barrier.wait(&mut sense);
+                            step += 1;
                             pc += KC;
                         }
                         jc += NC;

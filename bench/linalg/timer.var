@@ -1,0 +1,12 @@
+// Shared in-process monotonic clock helpers for cold & warm kernel timing.
+// Uses Linux x86-64 SYS_clock_gettime (228) with CLOCK_MONOTONIC (1) via trap ~5.
+// Writes timespecs (16 B each) at heap+0 (t0), heap+16 (t1), heap+32 (t2), heap+48 (t3).
+
+\macro ts_at ( heap add # 1 swap # 0 # 0 # 0 # 0 # 228 # 5 ~ drop )
+
+\macro ts_push_all (
+  heap ld64          heap # 8 add ld64
+  heap # 16 add ld64 heap # 24 add ld64
+  heap # 32 add ld64 heap # 40 add ld64
+  heap # 48 add ld64 heap # 56 add ld64
+)

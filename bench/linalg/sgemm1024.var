@@ -1,9 +1,7 @@
-// Matrix Benchmark 5: SGEMM (N = 1024, 2.147B f32 FLOPs) via Variant `sgemm` (`V # 9`, BLIS 6x16 AVX2+FMA)!
+// Matrix Benchmark 5: SGEMM (N = 1024, 2.15G f32 FLOPs) via Variant `sgemm` (`V # 9`, BLIS 6x16 AVX2+FMA)
 \include("../../examples/forth.var")
+\include("timer.var")
 
-// Exact dyadic f32 patterns (bit-exact IEEE-754 f32 across all summation orders for N=1024):
-//   pat_a32_1024: {1.0f (0x3f800000), -0.5f (0xbf000000), 0.25f (0x3e800000), -0.25f (0xbe800000)}
-//   pat_b32     : {0.5f (0x3f000000), 0.25f (0x3e800000), -0.5f (0xbf000000), 0.125f (0x3e000000)}
 \word fill_pat_a32_1024 (
   L {{0xbf0000003f800000}} r 0 st64
   L {{0xbe8000003e800000}} r 0 # 8 add st64
@@ -30,20 +28,36 @@
   repeat
 )
 
-// Allocate 12 MiB + 4 KiB via mmap (A, B, C each 1024*1024*4 = 4 MiB)
 L {{12587008}} # 3 ~ w 8
-r 8 w 4                                 // A
-r 8 L {{4194304}} add w 5               // B
-r 8 L {{8388608}} add w 6               // C
+r 8 w 4
+r 8 L {{4194304}} add w 5
+r 8 L {{8388608}} add w 6
 
 r 4 w 0 L {{1048576}} w 3 fill_pat_a32_1024
 r 5 w 0 L {{1048576}} w 3 fill_pat_b32
 
-// C += A * B (1024 x 1024 f32)
+// Cold (1st SGEMM)
+# 0 ts_at
 r 4 r 5 r 6 L {{1024}} sgemm
+# 16 ts_at
 
-// Checksum: sdot(C, A, 1048576) -> mask low 32 bits (exact IEEE-754 f32 bit pattern!)
+// Checksum on 1st SGEMM (outside timers)
 r 6 r 4 r 8 L {{12582912}} add L {{1048576}} sdot
-r 8 L {{12582912}} add ld64 L {{0xffffffff}} and
+r 8 L {{12582912}} add ld64 L {{0xffffffff}} and w 15
+
+// Warm (3 back-to-back SGEMMs)
+# 32 ts_at
+# 3 w 14
+begin
+  r 14 # 0 gt
+while
+  r 4 r 5 r 6 L {{1024}} sgemm
+  r 14 # 1 sub w 14
+repeat
+# 48 ts_at
+
+ts_push_all
+# 3
+r 15
 r 8 L {{12587008}} # 4 ~ drop
 ;
