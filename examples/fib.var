@@ -1,0 +1,130 @@
+// Fibonacci numbers in Variant
+// Hooks:
+//   'O' : ( a b -- a b a )          over (9 bytes, via ctx.sp)
+//   'F' : ( n -- fib(n) )           iterative Fibonacci (31 bytes, self-modifying counter!)
+//   'P' : ( val -- )                decimal i64 printer to stdout (pure Variant, no div op)
+//
+// Demo: computes and prints fib(0) through fib(50), leaving fib(50) on the stack.
+
+\include("std.var")
+
+j {->fib_install}
+
+// --- 'O' (over: 9 bytes): reads *(ctx.sp - 8) ---
+:op_over
+  % # 8 + [ # 8 - [ ;
+
+// --- 'F' (fib: 31 bytes): ( n -- fib(n) ) for 0 <= n <= 93 ---
+// Stores loop counter n directly inside its own '# :fib_cnt 0' immediate byte.
+:op_fib
+  # {fib_cnt - ($ + 2)} m       // patch our own inline counter byte with n
+  # 0 # 1                       // ( a=0, b=1 )
+:fib_loop
+  # :fib_cnt 0                  // ( a, b, n )
+  # 1 - d                       // ( a, b, n-1, n-1 )
+  # 0 # {$ + 3 - fib_cnt} - m   // overwrite :fib_cnt with n-1 in-place
+  # 63 >                        // done_mask: -1 if old n == 0, else 0
+  ? {fib_done - fib_body}
+:fib_body
+  x O +                         // ( b, a+b ) in 3 bytes!
+  j {->fib_loop}
+:fib_done
+  p ;                           // drop b, return a = fib(n)
+
+// --- Internal scratch base helper 'h': pushes S = ctx.heap_base + 128 ---
+// Layout at S:
+//   S + 0..23 : ASCII output buffer
+//   S + 24    : out_ptr
+//   S + 32    : suppress_mask (-1 while skipping leading zeros, 0 once emitting)
+//   S + 40    : tbl_ptr (pointer into :p10_tbl)
+//   S + 48    : current digit (0..9)
+//   S + 56    : tmp pow
+:op_scratch
+  % # 40 + [ # 128 + ;
+
+:fib_install
+  $ # {$ - 1 - op_over} -    # 'O' H
+  $ # {$ - 1 - op_fib} -     # 'F' H
+  $ # {$ - 1 - op_scratch} - # 'h' H
+  $ # {op_print - $ + 1} +   # 'P' H
+
+// --- Demo: print fib(0) through fib(50) via self-modifying counter ---
+:demo_main
+  # :demo_i 0                   // ( i )
+  d # 1 +                       // ( i, i+1 )
+  # 0 # {$ + 3 - demo_i} - m    // mutate :demo_i in-place!
+  d F P                         // print fib(i)
+  # 50 x - # 1 - # 63 >         // -1 when i == 50, else 0
+  # 255 ^
+  # {(demo_main - (demo_jmp + 1)) & 255} &
+  # {demo_jmp - ($ + 2)} m
+  j :demo_jmp 0
+
+  // Leave fib(50) on stack
+  # 50 F
+;
+
+// --- 'P' (print non-negative i64 in decimal + '\n') ---
+:op_print
+  h d # 24 + ]                  // S[24] = out_ptr = S
+  # 0 # 1 - h # 32 + ]          // S[32] = suppress = -1
+  $ # {p10_tbl - $ + 1} + h # 40 + ] // S[40] = &p10_tbl
+
+:p_outer
+  h # 40 + [ [                  // ( val, pow = *[tbl_ptr] )
+  d # 1 - # 63 >                // -1 iff pow == 0
+  ? {p_finish - p_outer_body}
+:p_outer_body
+  # 0 h # 48 + ]                // digit = 0
+:p_div
+  O O -                         // ( val, pow, val - pow )
+  d # 63 >                      // -1 iff val < pow
+  ? {p_div_done - p_div_body}
+:p_div_body
+  x h # 56 + ]                  // save pow; stack ( val, rem )
+  x p                           // ( rem )
+  h # 56 + [                    // ( rem, pow )
+  h # 48 + d [ # 1 + x ]        // digit++
+  j {->p_div}
+:p_div_done
+  p                             // ( val, pow )
+  h # 48 + [ # 1 - # 63 >       // is_zero_mask: -1 if digit==0, 0 if digit>0
+  h # 32 + [ & d h # 32 + ]     // suppress &= is_zero_mask
+  x # 1 x - # 63 > &            // skip_emit = suppress & ((1 - pow) >> 63)
+  ? {p_advance - p_emit}
+:p_emit
+  h # 48 + [ # '0' +            // ( val, ch )
+  h # 24 + [ d # 1 + h # 24 + ] // out_ptr++
+  !                             // *old_out_ptr = ch
+:p_advance
+  h # 40 + d [ # 8 + x ]        // tbl_ptr += 8
+  j {->p_outer}
+
+:p_finish
+  p p                           // drop pow(=0) and val(=0)
+  # '\n' h # 24 + [ d # 1 + h # 24 + ] !
+  # 1 h d h # 24 + [ x - # 2 ~ p
+  ;
+
+// Powers of 10 table (10^18 down to 10^0, 0-terminated)
+:p10_tbl
+  {{1000000000000000000}}
+  {{100000000000000000}}
+  {{10000000000000000}}
+  {{1000000000000000}}
+  {{100000000000000}}
+  {{10000000000000}}
+  {{1000000000000}}
+  {{100000000000}}
+  {{10000000000}}
+  {{1000000000}}
+  {{100000000}}
+  {{10000000}}
+  {{1000000}}
+  {{100000}}
+  {{10000}}
+  {{1000}}
+  {{100}}
+  {{10}}
+  {{1}}
+  {{0}}

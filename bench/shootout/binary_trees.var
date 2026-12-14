@@ -1,0 +1,103 @@
+// Shootout Benchmark 2: binary-trees (max_depth = 14, min_depth = 4, arena-allocated 16B nodes)
+// Tests deep recursion, Return Stack frames, raw struct allocation, and pointer traversal.
+\include("../../examples/forth.var")
+
+\word hp ( % # 40 + [ )
+
+// Globals in heap[0..64]:
+//   hp + 0  : alloc_ptr   (current bump pointer)
+//   hp + 8  : work_arena  (2 MiB mmap for stretch & short-lived trees)
+//   hp + 16 : long_arena  (2 MiB mmap for long-lived tree)
+//   hp + 24 : long_root   (pointer to long-lived tree root)
+//   hp + 32 : total_sum   (accumulated checksum)
+//   hp + 40 : depth       (current depth: 4, 6, ..., 14)
+//   hp + 48 : iters       (remaining iterations at current depth)
+\macro G_ALLOC ( hp )
+\macro G_WORK  ( hp # 8 add )
+\macro G_LONG  ( hp # 16 add )
+\macro G_ROOT  ( hp # 24 add )
+\macro G_SUM   ( hp # 32 add )
+\macro G_DEPTH ( hp # 40 add )
+\macro G_ITERS ( hp # 48 add )
+
+// Allocate 16-byte node: { left: u64, right: u64 }
+\word alloc_node (
+  G_ALLOC ld64 dup # 16 add G_ALLOC st64
+)
+
+// Recursive make_tree(depth): ( depth -- node )
+\word make_tree (
+  dup # 0 gt if
+    # 1 sub                     // ( d-1 )
+    alloc_node                  // ( d-1, node )
+    over make_tree              // ( d-1, node, left )
+    over st64                   // node->left = left; stack ( d-1, node )
+    swap make_tree              // ( node, right )
+    over # 8 add st64           // node->right = right; stack ( node )
+  else
+    drop alloc_node             // ( node )
+    # 0 over st64               // node->left = 0 (leaf)
+  then
+)
+
+// Recursive check_tree(node): ( node -- count )
+\word check_tree (
+  dup ld64                      // ( node, left )
+  dup # 0 gt if
+    check_tree                  // ( node, left_sum )
+    swap # 8 add ld64           // ( left_sum, right )
+    check_tree                  // ( left_sum, right_sum )
+    add # 1 add
+  else
+    drop drop # 1
+  then
+)
+
+// Inner loop: run `iters` trees of `depth`, resetting work_arena each iteration
+\word run_depth_iters (
+  begin
+    G_WORK ld64 G_ALLOC st64            // reset bump allocator
+    G_DEPTH ld64 make_tree check_tree   // build & check tree
+    G_SUM ld64 add G_SUM st64           // total_sum += count
+    G_ITERS ld64 # 1 sub dup G_ITERS st64
+    # 1 lt                              // exit when iters == 0
+  until
+)
+
+// Outer loop: depth = 4, 6, 8, 10, 12, 14
+\word run_all_depths (
+  # 4 G_DEPTH st64
+  begin
+    // iters = 1 << (14 - depth + 4) = 1 << (18 - depth)
+    # 1 # 18 G_DEPTH ld64 sub shl G_ITERS st64
+    run_depth_iters
+    G_DEPTH ld64 # 2 add dup G_DEPTH st64
+    # 14 gt                             // exit when depth > 14
+  until
+)
+
+// Main: allocate arenas, run stretch + long-lived + depth loops, free arenas
+L {{2097152}} # 3 ~ G_WORK st64         // 2 MiB work arena
+L {{2097152}} # 3 ~ G_LONG st64         // 2 MiB long arena
+# 0 G_SUM st64
+
+// 1. Stretch tree (depth = 15)
+G_WORK ld64 G_ALLOC st64
+# 15 make_tree check_tree G_SUM st64
+
+// 2. Long-lived tree (depth = 14)
+G_LONG ld64 G_ALLOC st64
+# 14 make_tree G_ROOT st64
+
+// 3. Short-lived trees (depth = 4, 6, 8, 10, 12, 14)
+run_all_depths
+
+// 4. Check long-lived tree
+G_ROOT ld64 check_tree G_SUM ld64 add G_SUM st64
+
+// Free arenas
+G_WORK ld64 L {{2097152}} # 4 ~ drop
+G_LONG ld64 L {{2097152}} # 4 ~ drop
+
+G_SUM ld64
+;

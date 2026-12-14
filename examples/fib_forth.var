@@ -1,0 +1,11 @@
+// Human-readable Fibonacci in Variant using examples/forth.var!
+// Compiles 1:1 to self-modifying inline-counter bytecode and runs on the 4x unrolled x86-64 JIT.
+\include("forth.var")
+
+// Compute fib(92) = 7,540,113,804,746,346,429
+# 0 # 1
+begin
+  swap over add
+# 92 cnt_dec_until
+drop
+;

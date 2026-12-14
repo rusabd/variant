@@ -1,0 +1,310 @@
+# Variant Language Specification (v0.1)
+
+**Variant** is a minimal, concise, high-performance interpreted language built around **self-modifying code**, **raw C-level memory access**, and **extensibility via runtime opcode hooking**. Its design borrows mechanics directly from computer viruses — Interrupt Vector Table (IVT) hooking, delta-offset position-independent code, NOP sleds, polymorphic XOR payloads, and code replication — and turns them into first-class programming primitives.
+
+---
+
+## 1. Design Principles
+
+1. **Source *is* Bytecode**: Programs execute directly from raw bytes in memory. No runtime parser, no AST, no garbage collector, no hash-table dispatch.
+2. **Von Neumann Raw Memory**: Code, data, stacks, and the VM's own dispatch table live in the host's flat 64-bit virtual address space. Pointers are raw 64-bit host addresses (`usize` / `*mut u8`).
+3. **Extensibility via IVT Hooking**: A 256-entry **Opcode Vector Table** (`IVT`) lives in addressable memory. Defining a new operator or control structure means writing a code address into an unused byte slot (`0x00..0xFF`). Core primitives themselves can be hooked, wrapped, or remapped at runtime.
+4. **Mutation *is* Control Flow**: There are **no conditional branches** (`jz`, `jnz`, `if`) and **no comparison operators** (`<`, `>`, `==`) in the core ISA. The only jump (`j`) takes a static 1-byte immediate offset. Conditional execution relies on mutating the upcoming instruction stream (`m`), block-mutating code (`v`), or patching return addresses (`RP`).
+5. **Conciseness & Throughput**: Single-byte stack-based opcodes minimize code size (keeping hot loops inside L1 cache) while dedicated word-access (`[`/`]`) and bulk viral mutation (`v`) primitives preserve C-like speed.
+
+---
+
+## 2. Memory Model & VM State (`VmCtx`)
+
+All addresses in Variant are **raw 64-bit host virtual addresses**. Unchecked raw loads/stores (`@`, `!`, `[`, `]`) operate directly on host memory, identical to C pointers.
+
+Because null-page addresses (`0x0000`) are unmapped on modern OSes, the VM exposes its control structure via the `%` (`Ctx`) primitive, which pushes `&mut VmCtx as u64`.
+
+### `VmCtx` Layout (`#[repr(C)]`)
+
+Header fields are placed at offsets `0..56` so every field offset and the `ivt` base (`64`) fit in a single unsigned 1-byte `#` literal. The `ivt` is aligned to a 64-byte CPU cache line.
+
+| Offset | Field | Type | Description |
+|---:|---|---|---|
+| `0` | `rp` | `*mut u64` | Pointer to the **top occupied word** of the Return Stack (`rstack_base - 8` when empty) |
+| `8` | `sp` | `*mut u64` | Pointer to the **top occupied word** of the Data Stack (`dstack_base - 8` when empty) |
+| `16` | `rstack_base` | `*mut u64` | Base address of Return Stack buffer (grows upward) |
+| `24` | `dstack_base` | `*mut u64` | Base address of Data Stack buffer (grows upward) |
+| `32` | `code_base` | `*mut u8` | Start address of loaded program buffer |
+| `40` | `heap_base` | `*mut u8` | Start address of pre-allocated RW scratch arena |
+| `48` | `heap_size` | `u64` | Size in bytes of pre-allocated scratch arena |
+| `56` | `_reserved` | `u64` | Padding / future flags |
+| `64..2111` | `ivt` | `[u64; 256]` | 256-entry Opcode Vector Table (`slot_addr = ctx + 64 + opcode * 8`) |
+
+### IVT Dispatch Semantics
+
+Every fetched opcode byte `op` (`0..255`) indexes `entry = ctx.ivt[op as usize]`:
+- **`entry < 32`**: Execute built-in core primitive `entry` directly (IDs `0..19` currently defined; `20..31` reserved as NOP).
+- **`entry >= 32`**: Treated as a raw host code pointer (`*mut u8`). The VM pushes the current `ip` (pointing to the byte immediately after `op`) onto the Return Stack and sets `ip = entry as *mut u8`.
+
+Because valid user-space pointers on 64-bit OSes are always `>= 0x1000`, primitive IDs (`0..31`) never collide with host code pointers. All uninitialized IVT slots are initialized to `0` (`NOP`), so every byte `0x00..0xFF` is safely executable as a NOP sled or metamorphic junk padding until hooked.
+
+### Stack Conventions
+
+- **Data Stack**: 64-bit cells (`u64` / `i64`), grows upward. `push(v)` does `sp += 8; *sp = v`. `pop()` does `v = *sp; sp -= 8`.
+- **Return Stack**: 64-bit return addresses (`*mut u8 as u64`), grows upward. When a hooked opcode is invoked, `*ctx.rp` holds the exact return address (making `% [ [` read the caller's return address in 3 bytes).
+- **Clean Halt**: Executing `;` (`Ret`) when `rp < rstack_base` halts the VM cleanly. If the data stack is non-empty, top-of-stack is returned as the VM exit status (otherwise `0`).
+
+---
+
+## 3. Core ISA (20 Primitives)
+
+All operations operate on 64-bit stack cells. `ip` is incremented past the fetched opcode byte *before* the primitive executes (so inside every primitive, `ip` points to the byte immediately following the opcode).
+
+| ID | Default Byte | Name | Stack Effect | Semantics |
+|---:|:---:|---|---|---|
+| `0` | `0x00`, `.` | **NOP** | `( -- )` | No-op. Both `0x00` and `'.'` (`0x2E`) map to ID `0` at startup. |
+| `1` | `#` | **Lit8** | `( -- u8 )` | Read `*ip as u64`, push it, `ip += 1`. |
+| `2` | `-` | **Sub** | `( a b -- a-b )` | 64-bit wrapping subtraction `a.wrapping_sub(b)`. |
+| `3` | `^` | **Xor** | `( a b -- a^b )` | 64-bit bitwise XOR. |
+| `4` | `&` | **And** | `( a b -- a&b )` | 64-bit bitwise AND. |
+| `5` | `>` | **Shift** | `( a n -- r )` | Signed shift count `s = n as i64`. If `s >= 0`: arithmetic right shift `((a as i64) >> s.min(63)) as u64`. If `s < 0`: logical left shift (`0` if `-s >= 64`, else `a << (-s)`). |
+| `6` | `@` | **Load8** | `( addr -- u8 )` | Raw read `*(addr as *const u8) as u64`. |
+| `7` | `!` | **Store8** | `( val addr -- )` | Raw write `*(addr as *mut u8) = val as u8`. |
+| `8` | `[` | **Load64** | `( addr -- u64 )` | Raw unaligned 64-bit read `(addr as *const u64).read_unaligned()`. |
+| `9` | `]` | **Store64** | `( val addr -- )` | Raw unaligned 64-bit write `(addr as *mut u64).write_unaligned(val)`. |
+| `10` | `$` | **Here** | `( -- ip )` | Push current `ip as u64` (byte immediately following `$`). Viral delta-offset. |
+| `11` | `%` | **Ctx** | `( -- ctx )` | Push `&mut VmCtx as u64`. |
+| `12` | `m` | **Mutate** | `( val off -- )` | IP-relative byte patch: `*(ip.offset(off as isize)) = val as u8`. |
+| `13` | `v` | **Viral** | `( src dst len key -- )` | Overlap-safe block copy-XOR: `dst[i] = src[i] ^ (key as u8)` for `i in 0..len`. |
+| `14` | `j` | **Jump** | `( -- )` | Static relative jump: `rel = (*ip as i8) as isize; ip = ip.offset(1 + rel)`. |
+| `15` | `;` | **Ret** | `( -- )` | If `rp < rstack_base`, halt VM. Else pop `*rp` into `ip`. |
+| `16` | `d` | **Dup** | `( a -- a a )` | Duplicate top of data stack. |
+| `17` | `x` | **Swap** | `( a b -- b a )` | Swap top two data stack items. |
+| `18` | `p` | **Drop** | `( a -- )` | Discard top of data stack. |
+| `19` | `~` | **Sys** | `( args... id -- res )` | Host OS trap / C FFI bridge (see §4). |
+
+### Notes on `v` (Viral Block Copy-XOR)
+
+`v` unifies three essential operations into a single auto-vectorizable native loop:
+- **`key == 0`**: C-speed overlap-safe `memmove(dst, src, len)`.
+- **`src == dst, key != 0`**: In-place polymorphic XOR decrypt/encrypt of a code or data region.
+- **`src != dst, key != 0`**: Polymorphic replication — copies a routine to a new address while simultaneously encrypting or decrypting it.
+
+Overlap handling: if `dst > src` and `dst < src + len`, iterate backward `i = len-1..0`; otherwise iterate forward `i = 0..len`.
+
+### Notes on `>` (Branchless Masking)
+
+Because `>` performs an **arithmetic** right shift for positive counts:
+- `(a - b) >> 63` produces `0xFFFF_FFFF_FFFF_FFFF` (`-1`, all bits set) when `a < b` (signed), and `0` when `a >= b`.
+- This mask feeds directly into `&` and `m` for branchless self-modifying conditionals.
+
+---
+
+## 4. Host Trap & C Bridge (`~`)
+
+`~` pops a trap `id`, then pops its arguments and pushes a single `u64` result (except traps that do not return or return void, which push `0` for stack uniformity unless noted).
+
+| Trap ID | Name | Stack Effect | Description |
+|---:|---|---|---|
+| `0` | `exit` | `( code 0 -- ! )` | Immediately terminate process with exit code `code as i32`. |
+| `1` | `read` | `( fd buf len 1 -- n )` | POSIX `read(fd, buf, len)` into raw pointer `buf`. Returns bytes read or `-errno`. |
+| `2` | `write` | `( fd buf len 2 -- n )` | POSIX `write(fd, buf, len)` from raw pointer `buf`. Returns bytes written or `-errno`. |
+| `3` | `alloc` | `( size 3 -- ptr )` | Allocate `size` zeroed bytes via `mmap(MAP_PRIVATE \| MAP_ANONYMOUS)` (raw RW memory). Returns pointer or `0` on failure. |
+| `4` | `free` | `( ptr size 4 -- res )` | Release `mmap` region via `munmap(ptr, size)`. Returns `0` or `-1`. |
+| `5` | `syscall` | `( a0 a1 a2 a3 a4 a5 nr 5 -- res )` | Raw Linux `syscall(nr, a0..a5)` passthrough. |
+| `6` | `dlopen` | `( cstr_ptr 6 -- handle )` | Load shared library via `dlopen(cstr_ptr, RTLD_LAZY)`. Passing `0` opens the host process symbol table. |
+| `7` | `dlsym` | `( handle cstr_ptr 7 -- fn_ptr )` | Resolve C symbol address via `dlsym(handle, cstr_ptr)`. |
+| `8` | `ccall` | `( a0..aN nargs fn_ptr 8 -- res )` | Call raw C function pointer with `nargs` (`0..=6`) integer/pointer arguments using the platform C ABI (`extern "C"`). |
+
+*(No external Rust crates are required on Linux; `extern "C"` bindings link against system `libc` directly.)*
+
+---
+
+## 5. Viral Idioms & Standard Extensions
+
+### 5.1 Inline Self-Modifying `if` (7 bytes, loop-safe)
+
+Given a mask `C` on the stack (`0` = execute body, `-1` = skip a 5-byte body):
+
+```text
+# 5        // push body length (5)
+&          // C & 5 -> 0 or 5
+# 1        // offset +1 from post-'m' IP points to j's immediate byte
+m          // M[IP + 1] = 0 or 5
+j 0        // jumps 0 (falls through) or 5 (skips body)
+<5 bytes>  // conditional body
+```
+
+Because `m` overwrites `j`'s immediate byte fresh on every pass, this pattern is re-entrant inside loops with zero cleanup.
+
+### 5.2 Defining `+` and `<` (Left Shift) as 1-Byte Extensions
+
+```text
+// '+' routine (5 bytes): a + b = a - (0 - b)
+:add  # 0 x - - ;
+
+// '<' routine (5 bytes): a << n = a >> (-n)
+:shl  # 0 x - > ;
+```
+
+Hooking `'+'` (`0x2B = 43`) into the IVT writes the runtime address of `:add` into `ctx + 64 + 43 * 8`:
+- Using delta-offset `$` so the hook installer is position-independent, store `addr_of_add` via `]`.
+- From that moment on, `+` is a 1-byte native-speed instruction.
+
+### 5.3 Defining `?` (1-Byte `if` Macro via Return-Address Patching)
+
+Once `+` is hooked, `?` can be defined in **16 bytes** and invoked as `<mask> ? <len> <body...>`:
+
+```text
+// Entry stack: ( mask ), *rp points directly at <len>
+:if_macro
+  % [ [ @       // ( mask len )         read inline <len> byte at *rp
+  &             // ( mask&len )         0 if execute, len if skip
+  # 1 +         // ( 1 + (mask&len) )   advance past <len> + optional body
+  % [ [ +       // ( new_ret_ip )       add to caller's return address
+  % [ ]         // ( )                  overwrite *rp with new_ret_ip
+  ;             // return into body or right past it
+```
+
+### 5.4 Defining `L` (1-Byte Inline `Lit64`)
+
+Invoked as `L {{0xDEADBEEFCAFEBABE}}`:
+
+```text
+:lit64
+  % [ [         // ( ret_ip )           points to 8-byte little-endian literal
+  d [           // ( ret_ip val )       read 64-bit value
+  x # 8 +       // ( val ret_ip+8 )     advance past the 8 inline bytes
+  % [ ]         // ( val )              patch caller return address
+  ;
+```
+
+### 5.5 Polymorphic Self-Decrypting Payload
+
+Using `v` and the assembler's `\xor(key)(...)` directive, code can stay encrypted in memory until immediately before execution, then re-encrypt itself afterward:
+
+```text
+// Decrypt payload in-place ahead of IP, run it, re-encrypt it
+// Runtime '$' pushes IP+1 (which is assembler '$' - 1 at the immediate byte)
+$ # {payload - $ + 1} +      // src = &payload
+d                            // dst = &payload
+# {end - payload}            // len
+# 0x5A                       // key
+v                            // decrypt in-place!
+
+:payload
+\xor(0x5A) (
+  // encrypted payload bytecode lives here
+  ...
+)
+:end
+
+// Re-encrypt behind IP (same key restores ciphertext)
+$ # {$ - 1 - payload} - d # {end - payload} # 0x5A v
+```
+
+### 5.6 Viral Closures (Replication + Mutation)
+
+To build a specialized closure `add_k` from a template `# 0 + ;` (4 bytes):
+1. Allocate (or carve from `heap_base`) 4 bytes at `dst`.
+2. Copy the 4-byte template from `$ + offset` to `dst` with `v` (`key = 0`).
+3. Patch the literal byte at `dst + 1` with `k` using `!`.
+4. Either bind `dst` into an IVT opcode slot or return `dst` as a callable code pointer.
+
+### 5.7 Core Opcode Hooking & Chaining
+
+To intercept every byte store (`!`, primitive ID `7`):
+1. Move primitive ID `7` into an unused slot, e.g. `IVT['W'] = 7`.
+2. Write the wrapper routine's address into `IVT['!']`.
+3. Inside the wrapper, inspect/log `(val, addr)` and invoke `W` to execute the real primitive store, then `;`.
+
+---
+
+## 6. Paired Zero-Abstraction Byte-Assembler (`.var`)
+
+Variant executes raw binary files (`.vbin`) directly, and ships with a paired 1:1 byte-assembler (`.var` → raw bytes) that adds labels, offset math, literals, and compile-time XOR blocks with zero hidden instructions.
+
+### Lexical & Syntax Rules
+
+1. **Comments**: `//` to end of line is ignored.
+2. **Whitespace**: Ignored between tokens (concatenating single-byte opcodes like `%[[@&#1+%[[+%[];` is valid).
+3. **Labels**: `:ident` defines a label bound to the current byte offset (no bytes emitted). Label names match `[A-Za-z_][A-Za-z0-9_]*`.
+4. **Numeric Byte Literals** (1 byte each):
+   - Hex: `0x00`..`0xFF` (e.g., `0x5A`).
+   - Unsigned decimal: `0`..`255` (e.g., `64`).
+   - Signed decimal: `-128`..`-1`, recognized **only** when `-` immediately precedes a digit (`0-9`) with no space (e.g., `j-5`). A `-` not immediately followed by a digit emits the `Sub` opcode (`0x2D`).
+5. **Character & String Literals**:
+   - `'c'` (with escapes `\n`, `\r`, `\t`, `\0`, `\\`, `\'`): emits 1 byte.
+   - `"..."` (same escapes + `\"`, `\xNN`): emits raw UTF-8 bytes (not null-terminated unless `\0` is written).
+6. **Computed Expressions**:
+   - `{expr}`: evaluates `expr` (supporting `+`, `-`, `*`, `/`, `&`, `|`, `^`, `<<`, `>>`, parentheses, integers, labels, and `$` = byte offset of this emitted byte) and emits **1 byte** (assembler errors if outside `-128..=255`).
+   - `{->label}`: shorthand for `{label - ($ + 1)}`, the exact relative `i8` offset expected by `j`.
+   - `{{expr}}`: evaluates `expr` and emits an **8-byte little-endian `u64`**.
+7. **Directives** (always prefixed with `\`):
+   - `\xor(byte_expr) ( ... )`: assembles the body and XORs every emitted byte with `byte_expr & 0xFF`.
+   - `\pad(count_expr)`: emits `count` zero bytes (`0x00` NOP sled / cavity).
+   - `\align(n)`: emits `0x00` bytes until current offset is a multiple of `n`.
+   - `\include("path")`: textually splices another `.var` file relative to the current file.
+   - `\macro name ( body... )`: defines a compile-time inline macro with automatic hygienic local labels. Invoked whenever identifier `name` appears in source.
+   - `\word name ( body... )`: defines a named subroutine, automatically allocates an unused IVT slot in `0x80..0xFE`, emits a position-independent hook installer (works without `std.var`), and binds `name` to emit that 1-byte opcode.
+   - `\meta_run ( variant_code... )`: executes Variant bytecode immediately in the persistent compile-time `meta_vm` (used to bootstrap compile-time helpers like `E` emit, `C` here, `P` patch).
+   - `\meta name ( variant_code... )`: defines a Forth-style `IMMEDIATE` compile-time word executed by the embedded `meta_vm` whenever `name` is encountered during assembly. Inside `meta_vm`, `heap_base + 0` holds `here` (`u64`), `heap_base + 8` holds `out_ptr` (`heap_base + 64`), and `heap_base + 64..` holds the live output bytecode buffer (`out[0..here]`), allowing compile-time Variant code to emit bytes and backpatch earlier offsets (`if`/`else`/`then`, `begin`/`until`, etc.).
+8. **Identifiers & Single-Byte Opcodes**: An ASCII identifier `[A-Za-z_][A-Za-z0-9_]*` is first looked up in the active compile-time dictionary (`\meta`, `\macro`, `\word`). If found, it is expanded/executed; otherwise each character emits its exact ASCII byte 1:1 (preserving full compatibility with concatenated golfed opcodes like `%[[@&#1+%[[+%[];` and `xO+`).
+
+### Two-Pass Assembly
+
+- **Pass 1**: Tokenize, expand `\include`, record label offsets, and reserve exact byte widths (`{...}` = 1 byte, `{{...}}` = 8 bytes, `\pad`/`\align`/`\xor` compute exact sizes).
+- **Pass 2**: Resolve all `{...}` and `{{...}}` expressions, apply `\xor` masks, verify `i8`/`u8` bounds, and emit the raw byte vector.
+
+---
+
+## 7. Rust Implementation Plan
+
+### Crate Layout
+
+```text
+src/
+  main.rs     // CLI: `variant run [--jit]`, `variant asm`, `variant repl [--jit]`, `-e`
+  vm.rs       // VmCtx, IVT initialization, core dispatch loop, raw memory & stack operations
+  jit.rs      // x86-64 adaptive operand-live baseline JIT (RWX mmap, TOS caching, opcode bitmap)
+  sys.rs      // `~` host traps: POSIX read/write, mmap/munmap, raw syscall, dlopen/dlsym/ccall
+  asm.rs      // Two-pass `.var` zero-abstraction byte-assembler
+examples/
+  std.var     // Reusable extension hooks (`+`, `<`, `H`, `?`, `L`, `S`)
+  hello.var   // Hello world via `~` write
+  if_loop.var // Self-modifying `if` + inline mutable counter loop
+  poly.var    // Self-decrypting `\xor` payload using `v`
+  closure.var // Viral closure replication + mutation
+  ffi_strlen.var // Raw C FFI calling libc `strlen`
+  fib.var     // 31-byte self-modifying Fibonacci (`O`, `F`, `P`)
+```
+
+### Interpreter Performance & Coherency Rules
+
+- **Dispatch loop**:
+  ```rust
+  loop {
+      let op = unsafe { *ip };
+      ip = unsafe { ip.add(1) };
+      let entry = ctx.ivt[op as usize];
+      if entry < 32 {
+          match entry { ... }
+      } else {
+          // push ip to rstack; ip = entry as *mut u8
+      }
+  }
+  ```
+- **Stack pointer coherency**: `ctx.sp` and `ctx.rp` live directly in `VmCtx` (pinned on the heap via `Box<VmCtx>`). Because `VmCtx` is hot in L1 cache, reads/writes to `ctx.sp`/`ctx.rp` cost ~1 cycle while guaranteeing **100% coherency** whenever user code directly mutates `ctx.rp`, `ctx.sp`, `*ctx.rp`, or `ctx.ivt` via raw `@`/`!`/`[`/`]`/`v`!
+- **Auto-vectorization of `v`**: Implemented with explicit non-overlapping / forward / backward byte loops using `slice::from_raw_parts_mut` when non-overlapping so LLVM vectorizes XOR-copy with SIMD instructions.
+- **Writable code buffer**: Programs are loaded into an `mmap`-backed (or `Vec<u8>`) RW buffer so self-modification (`m`, `v`, `!`, `]`) works natively without memory-protection faults.
+- **Debug trace mode (`--trace`)**: Optional separate cold dispatch path (so hot loop pays zero branching cost when tracing is off) that dumps `IP`, opcode byte, IVT target, and top of stacks.
+
+### Verification Plan
+
+1. **Unit tests (`cargo test`)**:
+   - All 20 core primitives (wrapping sub, arithmetic/logical shift edge cases `>= 64`, unaligned 64-bit load/store, overlap-safe `v` forward/backward/in-place).
+   - Assembler tests (1:1 golfed output, label offsets `{->label}`, `{end - start}`, `{{u64}}`, `\xor`, `\pad`, `\align`, out-of-range error reporting).
+2. **End-to-end viral idiom tests**:
+   - Re-entrant self-modifying `if` inside a loop.
+   - Inline mutable counter stored in a `# 0` literal byte.
+   - Hooking `+`, `<`, `?`, `L` into the IVT and executing them as 1-byte opcodes.
+   - Core opcode hooking & chaining (wrapping `!` while forwarding to moved ID `7`).
+   - Polymorphic `\xor` self-decrypting & re-encrypting payload using `v`.
+   - Viral closure cloning + literal patching.
+   - Raw C FFI test via `~` (`dlopen(0)` + `dlsym("strlen")` + `ccall`).

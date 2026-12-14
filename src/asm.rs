@@ -1,0 +1,1196 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use crate::vm::{HaltReason, Vm};
+
+const WORD_SLOT_START: u8 = 0x80;
+const WORD_SLOT_END: u8 = 0xF7; // (8 + slot) <= 255 -> fits in single `#` byte!
+const META_BUF_OFFSET: usize = 64;
+const META_STEP_LIMIT: u64 = 10_000_000;
+
+#[derive(Debug, Clone)]
+struct Fixup {
+    offset: usize,
+    expr: String,
+    is_u64: bool,
+    line: usize,
+    scope: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+struct XorSpan {
+    start: usize,
+    end: usize,
+    key_expr: String,
+    line: usize,
+    scope: Option<usize>,
+}
+
+/// Persistent Variant assembler supporting `\macro`, `\word`, `\meta`, and `\meta_run`.
+/// Can be reused across REPL lines so compile-time definitions and `meta_vm` state persist.
+pub struct Assembler {
+    macros: HashMap<String, String>,
+    words: HashMap<String, u8>,
+    metas: HashMap<String, *mut u8>,
+    meta_vm: Option<Vm>,
+    next_word_slot: u8,
+    next_scope_id: usize,
+}
+
+impl Assembler {
+    pub fn new() -> Self {
+        Self {
+            macros: HashMap::new(),
+            words: HashMap::new(),
+            metas: HashMap::new(),
+            meta_vm: None,
+            next_word_slot: WORD_SLOT_START,
+            next_scope_id: 1,
+        }
+    }
+
+    pub fn assemble(&mut self, src: &str, base_dir: Option<&Path>) -> Result<Vec<u8>, String> {
+        let mut chunk = ChunkState::new();
+        self.parse_into(src, base_dir, &mut chunk, 0, false, None)?;
+        chunk.finish()
+    }
+
+    pub fn assemble_with_symbols(
+        &mut self,
+        src: &str,
+        base_dir: Option<&Path>,
+    ) -> Result<(Vec<u8>, Vec<(usize, String)>), String> {
+        let mut chunk = ChunkState::new();
+        self.parse_into(src, base_dir, &mut chunk, 0, false, None)?;
+        let mut syms: Vec<(usize, String)> = chunk
+            .labels
+            .iter()
+            .filter(|(k, _)| !k.starts_with("__m"))
+            .map(|(k, &off)| (off, k.clone()))
+            .collect();
+        syms.extend(chunk.word_symbols.iter().cloned());
+        syms.sort_by_key(|(off, _)| *off);
+        syms.dedup_by(|a, b| a.0 == b.0);
+        let bytes = chunk.finish()?;
+        Ok((bytes, syms))
+    }
+
+    pub fn assemble_file(&mut self, path: &Path) -> Result<Vec<u8>, String> {
+        let src = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
+        self.assemble(&src, path.parent())
+    }
+
+    pub fn assemble_file_with_symbols(
+        &mut self,
+        path: &Path,
+    ) -> Result<(Vec<u8>, Vec<(usize, String)>), String> {
+        let src = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
+        self.assemble_with_symbols(&src, path.parent())
+    }
+
+    pub fn defined_words(&self) -> Vec<(&str, u8)> {
+        let mut v: Vec<(&str, u8)> = self.words.iter().map(|(k, &s)| (k.as_str(), s)).collect();
+        v.sort_by_key(|&(_, s)| s);
+        v
+    }
+
+    pub fn defined_macros(&self) -> Vec<&str> {
+        let mut v: Vec<&str> = self.macros.keys().map(|k| k.as_str()).collect();
+        v.sort();
+        v
+    }
+
+    pub fn defined_metas(&self) -> Vec<&str> {
+        let mut v: Vec<&str> = self.metas.keys().map(|k| k.as_str()).collect();
+        v.sort();
+        v
+    }
+
+    fn ensure_meta_vm(&mut self) -> &mut Vm {
+        self.meta_vm.get_or_insert_with(|| {
+            let mut vm = Vm::new();
+            vm.step_limit = Some(META_STEP_LIMIT);
+            vm
+        })
+    }
+
+    fn run_meta_entry(
+        &mut self,
+        entry: *mut u8,
+        chunk: &mut ChunkState,
+        context_name: &str,
+        line: usize,
+    ) -> Result<(), String> {
+        let vm = self.ensure_meta_vm();
+        let cap = (vm.ctx.heap_size as usize).saturating_sub(META_BUF_OFFSET);
+        if chunk.out.len() > cap {
+            return Err(format!(
+                "line {}: output buffer ({} bytes) exceeds meta VM heap capacity",
+                line,
+                chunk.out.len()
+            ));
+        }
+        let heap = vm.ctx.heap_base;
+        let out_ptr = unsafe { heap.add(META_BUF_OFFSET) };
+        unsafe {
+            (heap as *mut u64).write_unaligned(chunk.out.len() as u64);
+            (heap.add(8) as *mut u64).write_unaligned(out_ptr as u64);
+            if !chunk.out.is_empty() {
+                std::ptr::copy_nonoverlapping(chunk.out.as_ptr(), out_ptr, chunk.out.len());
+            }
+        }
+
+        vm.steps_executed = 0;
+        match vm.run_from(entry) {
+            HaltReason::Returned(_) => {}
+            HaltReason::StackUnderflow => {
+                return Err(format!(
+                    "line {}: compile-time meta '{}' caused data stack underflow",
+                    line, context_name
+                ));
+            }
+            HaltReason::StepLimit => {
+                return Err(format!(
+                    "line {}: compile-time meta '{}' exceeded step limit ({})",
+                    line, context_name, META_STEP_LIMIT
+                ));
+            }
+            HaltReason::Exited(code) => {
+                return Err(format!(
+                    "line {}: compile-time meta '{}' called exit({})",
+                    line, context_name, code
+                ));
+            }
+        }
+
+        let new_here = unsafe { (heap as *const u64).read_unaligned() } as usize;
+        if new_here > cap {
+            return Err(format!(
+                "line {}: compile-time meta '{}' set invalid here={} (max {})",
+                line, context_name, new_here, cap
+            ));
+        }
+        chunk.out.resize(new_here, 0);
+        if new_here > 0 {
+            unsafe {
+                std::ptr::copy_nonoverlapping(out_ptr, chunk.out.as_mut_ptr(), new_here);
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_into(
+        &mut self,
+        src: &str,
+        base_dir: Option<&Path>,
+        chunk: &mut ChunkState,
+        depth: usize,
+        stop_on_rparen: bool,
+        scope: Option<usize>,
+    ) -> Result<usize, String> {
+        if depth > 48 {
+            return Err("include/macro nesting depth exceeded (limit 48)".to_string());
+        }
+        let bytes = src.as_bytes();
+        let mut i = 0;
+        let mut line = 1usize;
+
+        while i < bytes.len() {
+            let c = bytes[i];
+
+            // Whitespace
+            if c.is_ascii_whitespace() {
+                if c == b'\n' {
+                    line += 1;
+                }
+                i += 1;
+                continue;
+            }
+
+            // Line comment: //
+            if c == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+
+            // Closing paren of a \xor(...) block
+            if stop_on_rparen && c == b')' {
+                return Ok(i + 1);
+            }
+
+            // Label definition: :ident
+            if c == b':' {
+                i += 1;
+                let start = i;
+                if i < bytes.len() && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+                    i += 1;
+                    while i < bytes.len()
+                        && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                    {
+                        i += 1;
+                    }
+                    let raw_name = &src[start..i];
+                    let key = match scope {
+                        Some(sid) => {
+                            chunk
+                                .scope_locals
+                                .entry(sid)
+                                .or_default()
+                                .insert(raw_name.to_string());
+                            format!("__m{}_{}", sid, raw_name)
+                        }
+                        None => raw_name.to_string(),
+                    };
+                    if chunk.labels.contains_key(&key) {
+                        return Err(format!("line {}: duplicate label ':{}'", line, raw_name));
+                    }
+                    chunk.labels.insert(key, chunk.out.len());
+                    continue;
+                } else {
+                    chunk.emit_byte(b':');
+                    continue;
+                }
+            }
+
+            // Computed expressions: {{expr}} or {expr}
+            if c == b'{' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                    i += 2;
+                    let start = i;
+                    let expr_line = line;
+                    let mut found = false;
+                    while i + 1 < bytes.len() {
+                        if bytes[i] == b'\n' {
+                            line += 1;
+                        }
+                        if bytes[i] == b'}' && bytes[i + 1] == b'}' {
+                            let expr = src[start..i].trim().to_string();
+                            let off = chunk.out.len();
+                            chunk.emit_bytes(&[0u8; 8]);
+                            chunk.fixups.push(Fixup {
+                                offset: off,
+                                expr,
+                                is_u64: true,
+                                line: expr_line,
+                                scope,
+                            });
+                            i += 2;
+                            found = true;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if !found {
+                        return Err(format!("line {}: unclosed '{{{{' expression", expr_line));
+                    }
+                    continue;
+                } else {
+                    i += 1;
+                    let start = i;
+                    let expr_line = line;
+                    let mut found = false;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\n' {
+                            line += 1;
+                        }
+                        if bytes[i] == b'}' {
+                            let expr = src[start..i].trim().to_string();
+                            let off = chunk.out.len();
+                            chunk.emit_byte(0);
+                            chunk.fixups.push(Fixup {
+                                offset: off,
+                                expr,
+                                is_u64: false,
+                                line: expr_line,
+                                scope,
+                            });
+                            i += 1;
+                            found = true;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if !found {
+                        return Err(format!("line {}: unclosed '{{' expression", expr_line));
+                    }
+                    continue;
+                }
+            }
+
+            // Character literal: 'c'
+            if c == b'\'' {
+                let (ch, next_i) = parse_char_lit(src, i, line)?;
+                chunk.emit_byte(ch);
+                i = next_i;
+                continue;
+            }
+
+            // String literal: "..."
+            if c == b'"' {
+                let (sbytes, next_i, newlines) = parse_string_lit(src, i, line)?;
+                chunk.emit_bytes(&sbytes);
+                i = next_i;
+                line += newlines;
+                continue;
+            }
+
+            // Hex literal: 0xNN
+            if c == b'0' && i + 1 < bytes.len() && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X') {
+                i += 2;
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                    i += 1;
+                }
+                if i == start {
+                    return Err(format!("line {}: invalid hex literal '0x'", line));
+                }
+                let val = u64::from_str_radix(&src[start..i], 16)
+                    .map_err(|_| format!("line {}: invalid hex literal", line))?;
+                if val > 255 {
+                    return Err(format!(
+                        "line {}: hex literal 0x{} exceeds 1 byte (use {{{{0x{}}}}} for u64)",
+                        line,
+                        &src[start..i],
+                        &src[start..i]
+                    ));
+                }
+                chunk.emit_byte(val as u8);
+                continue;
+            }
+
+            // Unsigned decimal byte literal: 0..255
+            if c.is_ascii_digit() {
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                let val: u64 = src[start..i]
+                    .parse()
+                    .map_err(|_| format!("line {}: invalid integer literal", line))?;
+                if val > 255 {
+                    return Err(format!(
+                        "line {}: integer literal {} exceeds 1 byte (use {{{{{}}}}} for u64)",
+                        line, val, val
+                    ));
+                }
+                chunk.emit_byte(val as u8);
+                continue;
+            }
+
+            // Signed negative byte literal: -128..-1 (only when '-' immediately precedes digit)
+            if c == b'-' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                let val: i64 = src[start..i]
+                    .parse()
+                    .map_err(|_| format!("line {}: invalid signed integer literal", line))?;
+                if val < -128 || val > 127 {
+                    return Err(format!(
+                        "line {}: signed byte literal {} out of i8 range (-128..=127)",
+                        line, val
+                    ));
+                }
+                chunk.emit_byte((val as i8) as u8);
+                continue;
+            }
+
+            // Directives: \xor, \pad, \align, \include, \macro, \word, \meta, \meta_run
+            if c == b'\\' {
+                i += 1;
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let dir = &src[start..i];
+                match dir {
+                    "xor" => {
+                        let (key_expr, next_i, nl) = parse_balanced_body(src, i, line)?;
+                        i = next_i;
+                        line += nl;
+                        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                            if bytes[i] == b'\n' {
+                                line += 1;
+                            }
+                            i += 1;
+                        }
+                        if i >= bytes.len() || bytes[i] != b'(' {
+                            return Err(format!("line {}: expected '(' to start \\xor body", line));
+                        }
+                        let dir_line = line;
+                        i += 1;
+                        let span_start = chunk.out.len();
+                        let consumed =
+                            self.parse_into(&src[i..], base_dir, chunk, depth + 1, true, scope)?;
+                        for &ch in &bytes[i..i + consumed] {
+                            if ch == b'\n' {
+                                line += 1;
+                            }
+                        }
+                        i += consumed;
+                        let span_end = chunk.out.len();
+                        chunk.xor_spans.push(XorSpan {
+                            start: span_start,
+                            end: span_end,
+                            key_expr,
+                            line: dir_line,
+                            scope,
+                        });
+                    }
+                    "pad" => {
+                        let (arg, next_i, nl) = parse_balanced_body(src, i, line)?;
+                        let count = eval_expr(
+                            &arg,
+                            &chunk.labels,
+                            chunk.out.len(),
+                            scope,
+                            &chunk.scope_locals,
+                        )
+                        .map_err(|e| format!("line {}: in \\pad({}): {}", line, arg, e))?;
+                        if count < 0 {
+                            return Err(format!("line {}: \\pad count must be >= 0", line));
+                        }
+                        chunk.emit_bytes(&vec![0u8; count as usize]);
+                        i = next_i;
+                        line += nl;
+                    }
+                    "align" => {
+                        let (arg, next_i, nl) = parse_balanced_body(src, i, line)?;
+                        let align = eval_expr(
+                            &arg,
+                            &chunk.labels,
+                            chunk.out.len(),
+                            scope,
+                            &chunk.scope_locals,
+                        )
+                        .map_err(|e| format!("line {}: in \\align({}): {}", line, arg, e))?;
+                        if align <= 0 {
+                            return Err(format!("line {}: \\align must be > 0", line));
+                        }
+                        let align = align as usize;
+                        let rem = chunk.out.len() % align;
+                        if rem != 0 {
+                            chunk.emit_bytes(&vec![0u8; align - rem]);
+                        }
+                        i = next_i;
+                        line += nl;
+                    }
+                    "include" => {
+                        let (arg, next_i, nl) = parse_balanced_body(src, i, line)?;
+                        let trimmed = arg.trim();
+                        if !(trimmed.starts_with('"')
+                            && trimmed.ends_with('"')
+                            && trimmed.len() >= 2)
+                        {
+                            return Err(format!(
+                                "line {}: \\include expects a quoted path string",
+                                line
+                            ));
+                        }
+                        let rel_path = &trimmed[1..trimmed.len() - 1];
+                        let full_path: PathBuf = match base_dir {
+                            Some(dir) => dir.join(rel_path),
+                            None => PathBuf::from(rel_path),
+                        };
+                        let inc_src = std::fs::read_to_string(&full_path).map_err(|e| {
+                            format!(
+                                "line {}: failed to include '{}': {}",
+                                line,
+                                full_path.display(),
+                                e
+                            )
+                        })?;
+                        self.parse_into(&inc_src, full_path.parent(), chunk, depth + 1, false, None)?;
+                        i = next_i;
+                        line += nl;
+                    }
+                    "macro" => {
+                        let (name, next_i, nl1) = parse_ident_arg(src, i, line)?;
+                        line += nl1;
+                        let (body, next_i2, nl2) = parse_balanced_body(src, next_i, line)?;
+                        self.macros.insert(name, body);
+                        i = next_i2;
+                        line += nl2;
+                    }
+                    "word" => {
+                        let dir_line = line;
+                        let (name, next_i, nl1) = parse_ident_arg(src, i, line)?;
+                        line += nl1;
+                        let (body, next_i2, nl2) = parse_balanced_body(src, next_i, line)?;
+                        i = next_i2;
+                        line += nl2;
+
+                        // Reuse slot if redefining the same word name, else allocate next free slot
+                        let slot = if let Some(&existing) = self.words.get(&name) {
+                            existing
+                        } else {
+                            if self.next_word_slot > WORD_SLOT_END {
+                                return Err(format!(
+                                    "line {}: exhausted auto-allocated \\word IVT slots (max {})",
+                                    dir_line,
+                                    (WORD_SLOT_END - WORD_SLOT_START + 1)
+                                ));
+                            }
+                            let s = self.next_word_slot;
+                            self.next_word_slot += 1;
+                            self.words.insert(name.clone(), s);
+                            s
+                        };
+
+                        // Emit: j <body_len> <body...> ; <position-independent IVT hook>
+                        let jmp_pos = chunk.out.len();
+                        chunk.emit_byte(b'j');
+                        chunk.emit_byte(0); // placeholder for rel8
+                        let body_start = chunk.out.len();
+                        chunk.word_symbols.push((body_start, name.clone()));
+
+                        let sid = self.next_scope_id;
+                        self.next_scope_id += 1;
+                        self.parse_into(&body, base_dir, chunk, depth + 1, false, Some(sid))?;
+                        if chunk.out.last().copied() != Some(b';') {
+                            chunk.emit_byte(b';');
+                        }
+                        let body_end = chunk.out.len();
+                        let body_len = body_end - body_start;
+                        if body_len > 127 {
+                            return Err(format!(
+                                "line {}: \\word '{}' body is {} bytes (exceeds 127-byte jump limit; split into helper words)",
+                                dir_line, name, body_len
+                            ));
+                        }
+                        chunk.out[jmp_pos + 1] = body_len as u8;
+
+                        // Position-independent hook installer using core ops only:
+                        //   &body_start = $ - ((install + 1) - body_start)
+                        //   &ctx.ivt[slot] = ctx + ((8 + slot) << 3)
+                        //   ]
+                        let mut delta = (body_end + 1) - body_start;
+                        chunk.emit_byte(b'$');
+                        while delta > 255 {
+                            chunk.emit_bytes(&[b'#', 255, b'-']);
+                            delta -= 255;
+                        }
+                        chunk.emit_bytes(&[b'#', delta as u8, b'-']);
+                        // % # 0 # (8 + slot) # 0 # 3 - > - - ]
+                        let shifted_slot = (8u16 + slot as u16) as u8;
+                        chunk.emit_bytes(&[
+                            b'%',
+                            b'#',
+                            0,
+                            b'#',
+                            shifted_slot,
+                            b'#',
+                            0,
+                            b'#',
+                            3,
+                            b'-',
+                            b'>',
+                            b'-',
+                            b'-',
+                            b']',
+                        ]);
+                    }
+                    "meta_run" => {
+                        let dir_line = line;
+                        let (body, next_i, nl) = parse_balanced_body(src, i, line)?;
+                        i = next_i;
+                        line += nl;
+                        let mut code = assemble_str(&body, base_dir)
+                            .map_err(|e| format!("line {}: in \\meta_run: {}", dir_line, e))?;
+                        code.push(b';');
+                        let entry = self
+                            .ensure_meta_vm()
+                            .load_chunk(&code)
+                            .map_err(|e| format!("line {}: meta VM load failed: {}", dir_line, e))?;
+                        self.run_meta_entry(entry, chunk, "\\meta_run", dir_line)?;
+                    }
+                    "meta" => {
+                        let dir_line = line;
+                        let (name, next_i, nl1) = parse_ident_arg(src, i, line)?;
+                        line += nl1;
+                        let (body, next_i2, nl2) = parse_balanced_body(src, next_i, line)?;
+                        i = next_i2;
+                        line += nl2;
+                        let mut code = assemble_str(&body, base_dir)
+                            .map_err(|e| format!("line {}: in \\meta '{}': {}", dir_line, name, e))?;
+                        code.push(b';');
+                        let entry = self
+                            .ensure_meta_vm()
+                            .load_chunk(&code)
+                            .map_err(|e| format!("line {}: meta VM load failed: {}", dir_line, e))?;
+                        self.metas.insert(name, entry);
+                    }
+                    _ => {
+                        return Err(format!("line {}: unknown directive '\\{}'", line, dir));
+                    }
+                }
+                continue;
+            }
+
+            // Identifier: check compile-time dictionary (\meta, \macro, \word),
+            // otherwise emit raw bytes 1:1 for full compatibility with golfed opcodes!
+            if c.is_ascii_alphabetic() || c == b'_' {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let ident = &src[start..i];
+                if let Some(&meta_entry) = self.metas.get(ident) {
+                    self.run_meta_entry(meta_entry, chunk, ident, line)?;
+                } else if let Some(macro_body) = self.macros.get(ident).cloned() {
+                    let sid = self.next_scope_id;
+                    self.next_scope_id += 1;
+                    self.parse_into(&macro_body, base_dir, chunk, depth + 1, false, Some(sid))?;
+                } else if let Some(&slot) = self.words.get(ident) {
+                    chunk.emit_byte(slot);
+                } else {
+                    chunk.emit_bytes(ident.as_bytes());
+                }
+                continue;
+            }
+
+            // Single printable ASCII opcode / byte
+            chunk.emit_byte(c);
+            i += 1;
+        }
+
+        if stop_on_rparen {
+            return Err(format!("line {}: unclosed '\\xor' body '('", line));
+        }
+
+        Ok(i)
+    }
+}
+
+impl Default for Assembler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+struct ChunkState {
+    out: Vec<u8>,
+    labels: HashMap<String, usize>,
+    word_symbols: Vec<(usize, String)>,
+    scope_locals: HashMap<usize, HashSet<String>>,
+    fixups: Vec<Fixup>,
+    xor_spans: Vec<XorSpan>,
+}
+
+impl ChunkState {
+    fn new() -> Self {
+        Self {
+            out: Vec::new(),
+            labels: HashMap::new(),
+            word_symbols: Vec::new(),
+            scope_locals: HashMap::new(),
+            fixups: Vec::new(),
+            xor_spans: Vec::new(),
+        }
+    }
+
+    fn emit_byte(&mut self, b: u8) {
+        self.out.push(b);
+    }
+
+    fn emit_bytes(&mut self, bs: &[u8]) {
+        self.out.extend_from_slice(bs);
+    }
+
+    fn finish(mut self) -> Result<Vec<u8>, String> {
+        for f in &self.fixups {
+            let val = eval_expr(&f.expr, &self.labels, f.offset, f.scope, &self.scope_locals)
+                .map_err(|e| {
+                    let braces = if f.is_u64 {
+                        format!("{{{{{}}}}}", f.expr)
+                    } else {
+                        format!("{{{}}}", f.expr)
+                    };
+                    format!("line {}: in {}: {}", f.line, braces, e)
+                })?;
+            if f.is_u64 {
+                self.out[f.offset..f.offset + 8].copy_from_slice(&(val as u64).to_le_bytes());
+            } else {
+                if val < -128 || val > 255 {
+                    return Err(format!(
+                        "line {}: expression {{{}}} evaluated to {}, out of byte range (-128..=255)",
+                        f.line, f.expr, val
+                    ));
+                }
+                let byte = if val < 0 { (val as i8) as u8 } else { val as u8 };
+                self.out[f.offset] = byte;
+            }
+        }
+
+        for span in &self.xor_spans {
+            let key = eval_expr(
+                &span.key_expr,
+                &self.labels,
+                span.start,
+                span.scope,
+                &self.scope_locals,
+            )
+            .map_err(|e| format!("line {}: in \\xor({}): {}", span.line, span.key_expr, e))?;
+            let k = (key & 0xFF) as u8;
+            for b in &mut self.out[span.start..span.end] {
+                *b ^= k;
+            }
+        }
+
+        Ok(self.out)
+    }
+}
+
+pub fn assemble_str(src: &str, base_dir: Option<&Path>) -> Result<Vec<u8>, String> {
+    let mut asm = Assembler::new();
+    asm.assemble(src, base_dir)
+}
+
+pub fn assemble_file(path: &Path) -> Result<Vec<u8>, String> {
+    let mut asm = Assembler::new();
+    asm.assemble_file(path)
+}
+
+pub fn assemble_file_with_symbols(path: &Path) -> Result<(Vec<u8>, Vec<(usize, String)>), String> {
+    let mut asm = Assembler::new();
+    asm.assemble_file_with_symbols(path)
+}
+
+fn parse_ident_arg(src: &str, mut i: usize, line: usize) -> Result<(String, usize, usize), String> {
+    let bytes = src.as_bytes();
+    let mut nl = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        if bytes[i] == b'\n' {
+            nl += 1;
+        }
+        i += 1;
+    }
+    let start = i;
+    if i < bytes.len() && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+        i += 1;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        Ok((src[start..i].to_string(), i, nl))
+    } else {
+        Err(format!("line {}: expected identifier name after directive", line + nl))
+    }
+}
+
+/// Parse a balanced `(...)` body, respecting string/char literals and `//` comments.
+fn parse_balanced_body(
+    src: &str,
+    mut i: usize,
+    line: usize,
+) -> Result<(String, usize, usize), String> {
+    let bytes = src.as_bytes();
+    let mut nl = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        if bytes[i] == b'\n' {
+            nl += 1;
+        }
+        i += 1;
+    }
+    if i >= bytes.len() || bytes[i] != b'(' {
+        return Err(format!("line {}: expected '(' after directive", line + nl));
+    }
+    i += 1;
+    let start = i;
+    let mut depth = 1usize;
+    let mut in_str = false;
+    let mut in_chr = false;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if in_str {
+            if c == b'\n' {
+                nl += 1;
+            }
+            if c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if c == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_chr {
+            if c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if c == b'\'' {
+                in_chr = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'\n' {
+            nl += 1;
+        } else if c == b'"' {
+            in_str = true;
+        } else if c == b'\'' {
+            in_chr = true;
+        } else if c == b'(' {
+            depth += 1;
+        } else if c == b')' {
+            depth -= 1;
+            if depth == 0 {
+                let inner = src[start..i].trim().to_string();
+                return Ok((inner, i + 1, nl));
+            }
+        }
+        i += 1;
+    }
+    Err(format!("line {}: unclosed '(' in directive", line))
+}
+
+fn parse_escape(src: &str, i: usize, line: usize) -> Result<(u8, usize), String> {
+    let bytes = src.as_bytes();
+    if i >= bytes.len() {
+        return Err(format!("line {}: unexpected end of escape sequence", line));
+    }
+    match bytes[i] {
+        b'n' => Ok((b'\n', i + 1)),
+        b'r' => Ok((b'\r', i + 1)),
+        b't' => Ok((b'\t', i + 1)),
+        b'0' => Ok((0, i + 1)),
+        b'\\' => Ok((b'\\', i + 1)),
+        b'\'' => Ok((b'\'', i + 1)),
+        b'"' => Ok((b'"', i + 1)),
+        b'x' => {
+            if i + 2 >= bytes.len() {
+                return Err(format!("line {}: incomplete \\xNN escape", line));
+            }
+            let val = u8::from_str_radix(&src[i + 1..i + 3], 16)
+                .map_err(|_| format!("line {}: invalid \\xNN escape", line))?;
+            Ok((val, i + 3))
+        }
+        other => Err(format!("line {}: unknown escape '\\{}'", line, other as char)),
+    }
+}
+
+fn parse_char_lit(src: &str, i: usize, line: usize) -> Result<(u8, usize), String> {
+    let bytes = src.as_bytes();
+    let mut pos = i + 1;
+    if pos >= bytes.len() {
+        return Err(format!("line {}: unclosed character literal", line));
+    }
+    let ch = if bytes[pos] == b'\\' {
+        let (b, next) = parse_escape(src, pos + 1, line)?;
+        pos = next;
+        b
+    } else {
+        let b = bytes[pos];
+        pos += 1;
+        b
+    };
+    if pos >= bytes.len() || bytes[pos] != b'\'' {
+        return Err(format!("line {}: expected closing ' for char literal", line));
+    }
+    Ok((ch, pos + 1))
+}
+
+fn parse_string_lit(src: &str, i: usize, line: usize) -> Result<(Vec<u8>, usize, usize), String> {
+    let bytes = src.as_bytes();
+    let mut pos = i + 1;
+    let mut out = Vec::new();
+    let mut nl = 0usize;
+    while pos < bytes.len() {
+        let c = bytes[pos];
+        if c == b'"' {
+            return Ok((out, pos + 1, nl));
+        }
+        if c == b'\n' {
+            nl += 1;
+        }
+        if c == b'\\' {
+            let (b, next) = parse_escape(src, pos + 1, line + nl)?;
+            out.push(b);
+            pos = next;
+        } else {
+            out.push(c);
+            pos += 1;
+        }
+    }
+    Err(format!("line {}: unclosed string literal", line))
+}
+
+// --- Expression Evaluator for `{...}` and `{{...}}` ---
+
+struct ExprParser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    labels: &'a HashMap<String, usize>,
+    here: usize,
+    scope: Option<usize>,
+    scope_locals: &'a HashMap<usize, HashSet<String>>,
+}
+
+fn eval_expr(
+    expr: &str,
+    labels: &HashMap<String, usize>,
+    here: usize,
+    scope: Option<usize>,
+    scope_locals: &HashMap<usize, HashSet<String>>,
+) -> Result<i128, String> {
+    let mut p = ExprParser {
+        src: expr,
+        bytes: expr.as_bytes(),
+        pos: 0,
+        labels,
+        here,
+        scope,
+        scope_locals,
+    };
+    let val = p.parse_bitor()?;
+    p.skip_ws();
+    if p.pos < p.bytes.len() {
+        return Err(format!("unexpected token '{}'", &p.src[p.pos..]));
+    }
+    Ok(val)
+}
+
+impl<'a> ExprParser<'a> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_bitor(&mut self) -> Result<i128, String> {
+        let mut lhs = self.parse_bitxor()?;
+        while self.peek() == Some(b'|') {
+            self.pos += 1;
+            let rhs = self.parse_bitxor()?;
+            lhs |= rhs;
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bitxor(&mut self) -> Result<i128, String> {
+        let mut lhs = self.parse_bitand()?;
+        while self.peek() == Some(b'^') {
+            self.pos += 1;
+            let rhs = self.parse_bitand()?;
+            lhs ^= rhs;
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bitand(&mut self) -> Result<i128, String> {
+        let mut lhs = self.parse_shift()?;
+        while self.peek() == Some(b'&') {
+            self.pos += 1;
+            let rhs = self.parse_shift()?;
+            lhs &= rhs;
+        }
+        Ok(lhs)
+    }
+
+    fn parse_shift(&mut self) -> Result<i128, String> {
+        let mut lhs = self.parse_add()?;
+        loop {
+            self.skip_ws();
+            if self.pos + 1 < self.bytes.len()
+                && self.bytes[self.pos] == b'<'
+                && self.bytes[self.pos + 1] == b'<'
+            {
+                self.pos += 2;
+                let rhs = self.parse_add()?;
+                lhs <<= rhs as u32;
+            } else if self.pos + 1 < self.bytes.len()
+                && self.bytes[self.pos] == b'>'
+                && self.bytes[self.pos + 1] == b'>'
+            {
+                self.pos += 2;
+                let rhs = self.parse_add()?;
+                lhs >>= rhs as u32;
+            } else {
+                break;
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_add(&mut self) -> Result<i128, String> {
+        let mut lhs = self.parse_mul()?;
+        loop {
+            match self.peek() {
+                Some(b'+') => {
+                    self.pos += 1;
+                    let rhs = self.parse_mul()?;
+                    lhs += rhs;
+                }
+                Some(b'-') => {
+                    if self.pos + 1 < self.bytes.len() && self.bytes[self.pos + 1] == b'>' {
+                        break;
+                    }
+                    self.pos += 1;
+                    let rhs = self.parse_mul()?;
+                    lhs -= rhs;
+                }
+                _ => break,
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_mul(&mut self) -> Result<i128, String> {
+        let mut lhs = self.parse_unary()?;
+        loop {
+            match self.peek() {
+                Some(b'*') => {
+                    self.pos += 1;
+                    let rhs = self.parse_unary()?;
+                    lhs *= rhs;
+                }
+                Some(b'/') => {
+                    self.pos += 1;
+                    let rhs = self.parse_unary()?;
+                    if rhs == 0 {
+                        return Err("division by zero".to_string());
+                    }
+                    lhs /= rhs;
+                }
+                _ => break,
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Result<i128, String> {
+        self.skip_ws();
+        if self.pos + 1 < self.bytes.len()
+            && self.bytes[self.pos] == b'-'
+            && self.bytes[self.pos + 1] == b'>'
+        {
+            self.pos += 2;
+            let target = self.parse_atom()?;
+            return Ok(target - (self.here as i128 + 1));
+        }
+        match self.peek() {
+            Some(b'-') => {
+                self.pos += 1;
+                Ok(-self.parse_unary()?)
+            }
+            Some(b'~') => {
+                self.pos += 1;
+                Ok(!self.parse_unary()?)
+            }
+            Some(b'+') => {
+                self.pos += 1;
+                self.parse_unary()
+            }
+            _ => self.parse_atom(),
+        }
+    }
+
+    fn parse_atom(&mut self) -> Result<i128, String> {
+        let c = self
+            .peek()
+            .ok_or_else(|| "unexpected end of expression".to_string())?;
+        if c == b'(' {
+            self.pos += 1;
+            let val = self.parse_bitor()?;
+            if self.peek() != Some(b')') {
+                return Err("expected ')'".to_string());
+            }
+            self.pos += 1;
+            return Ok(val);
+        }
+        if c == b'$' {
+            self.pos += 1;
+            return Ok(self.here as i128);
+        }
+        if c == b'\'' {
+            let (b, next) = parse_char_lit(self.src, self.pos, 0)?;
+            self.pos = next;
+            return Ok(b as i128);
+        }
+        if c == b'0'
+            && self.pos + 1 < self.bytes.len()
+            && (self.bytes[self.pos + 1] == b'x' || self.bytes[self.pos + 1] == b'X')
+        {
+            self.pos += 2;
+            let start = self.pos;
+            while self.pos < self.bytes.len()
+                && (self.bytes[self.pos].is_ascii_hexdigit() || self.bytes[self.pos] == b'_')
+            {
+                self.pos += 1;
+            }
+            let clean: String = self.src[start..self.pos]
+                .chars()
+                .filter(|&ch| ch != '_')
+                .collect();
+            let v = u64::from_str_radix(&clean, 16)
+                .map_err(|_| format!("invalid hex number '0x{}'", clean))?;
+            return Ok(v as i128);
+        }
+        if c.is_ascii_digit() {
+            let start = self.pos;
+            while self.pos < self.bytes.len()
+                && (self.bytes[self.pos].is_ascii_digit() || self.bytes[self.pos] == b'_')
+            {
+                self.pos += 1;
+            }
+            let clean: String = self.src[start..self.pos]
+                .chars()
+                .filter(|&ch| ch != '_')
+                .collect();
+            let v: u64 = clean
+                .parse()
+                .map_err(|_| format!("invalid number '{}'", clean))?;
+            return Ok(v as i128);
+        }
+        if c.is_ascii_alphabetic() || c == b'_' {
+            let start = self.pos;
+            while self.pos < self.bytes.len()
+                && (self.bytes[self.pos].is_ascii_alphanumeric() || self.bytes[self.pos] == b'_')
+            {
+                self.pos += 1;
+            }
+            let name = &self.src[start..self.pos];
+            // Resolve macro-local hygienic label first, then outer label
+            if let Some(sid) = self.scope {
+                if self
+                    .scope_locals
+                    .get(&sid)
+                    .is_some_and(|set| set.contains(name))
+                {
+                    let scoped_key = format!("__m{}_{}", sid, name);
+                    if let Some(&addr) = self.labels.get(&scoped_key) {
+                        return Ok(addr as i128);
+                    }
+                }
+            }
+            let &addr = self
+                .labels
+                .get(name)
+                .ok_or_else(|| format!("undefined label '{}'", name))?;
+            return Ok(addr as i128);
+        }
+        Err(format!("unexpected character '{}' in expression", c as char))
+    }
+}

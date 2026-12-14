@@ -1,0 +1,28 @@
+// Polymorphic self-decrypting & self-re-encrypting payload using 'v' (block copy-XOR)
+// and the assembler's \xor(key)(...) directive.
+\include("std.var")
+
+// Decrypt :payload in-place ahead of IP (key = 0x5A)
+$ # {payload - $ + 1} +      // src = &payload
+d                            // dst = &payload
+# {payload_end - payload}    // len
+# 0x5A                       // key
+v                            // XOR decrypt in-place!
+
+:payload
+\xor(0x5A) (
+  // This code is stored XOR-encrypted in the bytecode image!
+  # 1
+  S 24 "Polymorphic payload OK!\n"
+  # 2 ~ p
+  # 42
+)
+:payload_end
+
+// Re-encrypt :payload behind IP so memory returns to ciphertext
+$ # {$ - 1 - payload} -      // src = &payload
+d                            // dst = &payload
+# {payload_end - payload}    // len
+# 0x5A                       // key
+v                            // XOR re-encrypt in-place!
+;

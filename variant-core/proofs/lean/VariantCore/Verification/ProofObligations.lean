@@ -1,0 +1,948 @@
+/-
+Formal verification of Variant's core VM semantics and JIT optimization identities.
+All theorems are proved directly over the Lean 4 definitions extracted from
+`variant-core` via `cargo hax into lean` (Charon + Aeneas).
+-/
+
+import VariantCore.Extraction
+
+open CoreModels Aeneas
+open Aeneas.Std hiding namespace core alloc
+open RustM ControlFlow Error
+open variant_core
+
+namespace VariantCore.Verification
+
+/-! ## Helper Simplification Lemmas for Extracted Primitives -/
+
+private theorem uscalar_ext {ty : UScalarTy} {x y : UScalar ty} (h : x.bv = y.bv) : x = y := by
+  cases x; cases y; simp_all
+
+private theorem iscalar_ext {ty : IScalarTy} {x y : IScalar ty} (h : x.bv = y.bv) : x = y := by
+  cases x; cases y; simp_all
+
+private theorem u64_zero_bv : (0#u64).bv = 0#64 := rfl
+private theorem u64_one_bv : (1#u64).bv = 1#64 := rfl
+private theorem u64_255_bv : (255#u64).bv = 255#64 := rfl
+private theorem u8_zero_bv : (0#u8).bv = 0#8 := rfl
+private theorem i8_zero_bv : (0#i8).bv = 0#8 := rfl
+private theorem i64_zero_bv : (0#i64).bv = 0#64 := rfl
+
+private theorem wrapping_sub_u64_eq (a b : Std.U64) :
+    core.num.U64.wrapping_sub a b = ok ⟨a.bv - b.bv⟩ := by
+  simp [core.num.U64.wrapping_sub, rust_primitives.arithmetic.wrapping_sub_u64,
+    U64.wrapping_sub, UScalar.wrapping_sub]
+
+private theorem wrapping_add_u64_eq (a b : Std.U64) :
+    core.num.U64.wrapping_add a b = ok ⟨a.bv + b.bv⟩ := by
+  simp [core.num.U64.wrapping_add, rust_primitives.arithmetic.wrapping_add_u64,
+    U64.wrapping_add, UScalar.wrapping_add]
+
+private theorem wrapping_neg_i64_eq (x : Std.I64) :
+    core.num.I64.wrapping_neg x = ok ⟨-x.bv⟩ := by
+  simp only [core.num.I64.wrapping_neg, rust_primitives.arithmetic.wrapping_sub_i64,
+    I64.wrapping_sub, IScalar.wrapping_sub]
+  apply congrArg ok
+  apply iscalar_ext
+  cases x with | mk xbv =>
+    dsimp only [IScalarTy.numBits] at xbv ⊢
+    change 0#64 - xbv = -xbv
+    bv_decide
+
+private theorem eval_sub_eq (a b : Std.U64) :
+    alu.eval_sub a b = ok ⟨a.bv - b.bv⟩ := by
+  simp [alu.eval_sub, wrapping_sub_u64_eq]
+
+private theorem eval_xor_eq (a b : Std.U64) :
+    alu.eval_xor a b = ok ⟨a.bv ^^^ b.bv⟩ := by
+  rfl
+
+private theorem eval_and_eq (a b : Std.U64) :
+    alu.eval_and a b = ok ⟨a.bv &&& b.bv⟩ := by
+  rfl
+
+private theorem saturating_add_usize_val (x y : Std.Usize)
+    (hfit : x.val + y.val ≤ UScalar.max .Usize) :
+    (UScalar.saturating_add x y).val = x.val + y.val := by
+  change (BitVec.ofNat UScalarTy.Usize.numBits (min (UScalar.max .Usize) (x.val + y.val))).toNat =
+    x.val + y.val
+  rw [Nat.min_eq_right hfit, BitVec.toNat_ofNat]
+  have hmax : UScalar.max .Usize < 2 ^ UScalarTy.Usize.numBits := by
+    simp only [UScalar.max]
+    exact Nat.sub_lt (Nat.two_pow_pos _) Nat.zero_lt_one
+  exact Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt hfit hmax)
+
+private theorem toNat_zeroExtend_u8_64 (v : BitVec 8) :
+    (v.zeroExtend 64).toNat = v.toNat := by
+  rw [BitVec.zeroExtend, BitVec.toNat_setWidth]
+  have hlt : v.toNat < 2 ^ 64 := Nat.lt_trans v.isLt (by decide)
+  exact Nat.mod_eq_of_lt hlt
+
+private theorem toNat_zeroExtend_u8_32 (v : BitVec 8) :
+    (v.zeroExtend 32).toNat = v.toNat := by
+  rw [BitVec.zeroExtend, BitVec.toNat_setWidth]
+  have hlt : v.toNat < 2 ^ 32 := Nat.lt_trans v.isLt (by decide)
+  exact Nat.mod_eq_of_lt hlt
+
+/-! ## 1. Core ALU & Derived JIT Arithmetic Fusions -/
+
+/-- Variant's addition idiom `# 0 x - -` (`a - (0 - b)`) is bit-exact with
+    native 64-bit wrapping addition (`add a, b`). -/
+theorem eval_add_from_sub_eq (a b : Std.U64) :
+    alu.eval_add_from_sub a b = ok ⟨a.bv + b.bv⟩ := by
+  simp only [alu.eval_add_from_sub, eval_sub_eq, bind_ok]
+  apply congrArg ok
+  apply uscalar_ext
+  cases a with | mk abv =>
+  cases b with | mk bbv =>
+    dsimp only [UScalarTy.numBits] at abv bbv ⊢
+    change abv - (0#64 - bbv) = abv + bbv
+    bv_decide
+
+/-- Variant's live-operand addition idiom `# <imm> x - -` (`a - (imm - b)`)
+    is bit-exact with `a + b - imm`. -/
+theorem eval_add_from_sub_imm_eq (a b : Std.U64) (imm : Std.U8) :
+    alu.eval_add_from_sub_imm a b imm = ok ⟨a.bv + b.bv - imm.bv.zeroExtend 64⟩ := by
+  simp only [alu.eval_add_from_sub_imm, lift, eval_sub_eq, bind_ok, UScalar.cast]
+  apply congrArg ok
+  apply uscalar_ext
+  cases a with | mk abv =>
+  cases b with | mk bbv =>
+  cases imm with | mk ibv =>
+    dsimp only [UScalarTy.numBits] at abv bbv ibv ⊢
+    change abv - (ibv.zeroExtend 64 - bbv) = abv + bbv - ibv.zeroExtend 64
+    bv_decide
+
+/-- `eval_shift` is 100% panic-free across the entire `U64 × I64` domain,
+    including `n = i64::MIN` (where unchecked `-n` would overflow). -/
+theorem eval_shift_total (a : Std.U64) (n : Std.I64) :
+    ∃ r : Std.U64, alu.eval_shift a n = ok r := by
+  cases a with | mk abv =>
+  cases n with | mk nbv =>
+  dsimp only [UScalarTy.numBits, IScalarTy.numBits] at abv nbv
+  simp only [alu.eval_shift, lift, bind_ok]
+  by_cases hge : (⟨nbv⟩ : Std.I64) ≥ 0#i64
+  · simp only [hge, ↓reduceIte]
+    by_cases hgt : (⟨nbv⟩ : Std.I64) > 63#i64
+    · simp only [hgt, ↓reduceIte, bind_ok, HShiftRight.hShiftRight,
+        IScalar.shiftRight_UScalar, IScalar.shiftRight]
+      have hlt : (63#u32).val < IScalarTy.I64.numBits := by decide
+      simp only [hlt, ↓reduceIte, bind_ok]
+      exact ⟨_, rfl⟩
+    · simp only [hgt, ↓reduceIte, bind_ok, HShiftRight.hShiftRight,
+        IScalar.shiftRight_UScalar, IScalar.shiftRight]
+      have hle63 : nbv.toInt ≤ 63 := by
+        change ¬(nbv.toInt > (63#i64).bv.toInt) at hgt
+        have h63 : (63#i64).bv.toInt = 63 := by decide
+        omega
+      have hge0 : 0 ≤ nbv.toInt := by
+        change nbv.toInt ≥ (0#i64).bv.toInt at hge
+        have h0 : (0#i64).bv.toInt = 0 := by decide
+        omega
+      have hlt : (IScalar.hcast .U32 (⟨nbv⟩ : Std.I64)).val < IScalarTy.I64.numBits := by
+        change (nbv.signExtend 32).toNat < 64
+        have hsge : nbv.sle 63#64 = true := by
+          rw [BitVec.sle_iff_toInt_le]
+          have h63 : (63#64).toInt = 63 := by decide
+          omega
+        have hsge0 : (0#64).sle nbv = true := by
+          rw [BitVec.sle_iff_toInt_le]
+          have h0 : (0#64).toInt = 0 := by decide
+          omega
+        have hltbv : nbv.signExtend 32 < 64#32 := by bv_decide
+        rw [BitVec.lt_def] at hltbv
+        exact hltbv
+      simp only [hlt, ↓reduceIte, bind_ok]
+      exact ⟨_, rfl⟩
+  · simp only [hge, ↓reduceIte, wrapping_neg_i64_eq, bind_ok]
+    by_cases hlge : IScalar.hcast .U64 (⟨-nbv⟩ : Std.I64) ≥ 64#u64
+    · simp only [hlge, ↓reduceIte]
+      exact ⟨0#u64, rfl⟩
+    · simp only [hlge, ↓reduceIte, HShiftLeft.hShiftLeft, UScalar.shiftLeft_UScalar,
+        UScalar.shiftLeft]
+      have hl_lt : (IScalar.hcast .U64 (⟨-nbv⟩ : Std.I64)).val < 64 := by
+        change ¬((IScalar.hcast .U64 (⟨-nbv⟩ : Std.I64)).val ≥ (64#u64).val) at hlge
+        have h64 : (64#u64).val = 64 := by decide
+        omega
+      have hlt : (UScalar.cast .U32 (IScalar.hcast .U64 (⟨-nbv⟩ : Std.I64))).val < UScalarTy.U64.numBits := by
+        change (((-nbv).signExtend 64).zeroExtend 32).toNat < 64
+        have hlt64 : ((-nbv).signExtend 64).toNat < 64 := hl_lt
+        have hltbv : (-nbv).signExtend 64 < 64#64 := by
+          rw [BitVec.lt_def]
+          exact hlt64
+        have hlt32 : ((-nbv).signExtend 64).zeroExtend 32 < 64#32 := by bv_decide
+        rw [BitVec.lt_def] at hlt32
+        exact hlt32
+      simp only [hlt, ↓reduceIte]
+      exact ⟨_, rfl⟩
+
+/-- Specifically at `n = i64::MIN` (`-2^63`), `eval_shift` cleanly returns `0` without panicking. -/
+theorem eval_shift_i64_min (a : Std.U64) :
+    alu.eval_shift a ⟨BitVec.intMin 64⟩ = ok 0#u64 := by
+  simp only [alu.eval_shift, lift, wrapping_neg_i64_eq, bind_ok]
+  have hneg : ¬((⟨BitVec.intMin 64⟩ : Std.I64) ≥ 0#i64) := by decide
+  have hlge : IScalar.hcast .U64 (⟨-(BitVec.intMin 64)⟩ : Std.I64) ≥ 64#u64 := by decide
+  simp only [hneg, ↓reduceIte, hlge]
+
+/-- `eval_sign_mask` (`# 63 >`) never panics and yields all-ones (`-1`) iff
+    the 64-bit MSB (sign bit) of `x` is set, and `0` otherwise. -/
+theorem eval_sign_mask_spec (x : Std.U64) :
+    alu.eval_sign_mask x = ok (if x.bv.msb then ⟨BitVec.allOnes 64⟩ else 0#u64) := by
+  simp only [alu.eval_sign_mask, alu.eval_shift, lift, bind_ok]
+  have h1 : (63#i64 ≥ 0#i64) := by decide
+  have h2 : ¬(63#i64 > 63#i64) := by decide
+  simp only [h1, ↓reduceIte, h2, bind_ok]
+  have hcast : IScalar.hcast .U32 63#i64 = 63#u32 := by decide
+  rw [hcast]
+  simp only [HShiftRight.hShiftRight, IScalar.shiftRight_UScalar, IScalar.shiftRight]
+  have hlt : (63#u32).val < IScalarTy.I64.numBits := by decide
+  simp only [hlt, ↓reduceIte, bind_ok]
+  apply congrArg ok
+  apply uscalar_ext
+  have hval : (63#u32).val = 63 := by decide
+  cases x with | mk xbv =>
+    dsimp only [UScalarTy.numBits, IScalarTy.numBits] at xbv ⊢
+    simp only [UScalar.hcast, IScalar.hcast, hval, UScalarTy.numBits, IScalarTy.numBits]
+    cases hmsb : xbv.msb
+    · simp only [Bool.false_eq_true, ↓reduceIte, u64_zero_bv]
+      bv_decide
+    · simp only [↓reduceIte]
+      bv_decide
+
+/-- `eval_shl_from_shift` (`# 0 x - >`) is bit-exact with logical left shift
+    `a <<< n` for every shift amount `n < 64`, including `n = 0`. -/
+theorem eval_shl_from_shift_eq (a : Std.U64) (n : Std.U8) (hn : n.val < 64) :
+    alu.eval_shl_from_shift a n = ok ⟨a.bv <<< n.val⟩ := by
+  cases a with | mk abv =>
+  cases n with | mk nbv =>
+  dsimp only [UScalarTy.numBits] at abv nbv
+  have hn_nat : nbv.toNat < 64 := hn
+  have hnbv_lt : nbv < 64#8 := by
+    rw [BitVec.lt_def]
+    exact hn_nat
+  simp only [alu.eval_shl_from_shift, lift, eval_sub_eq, bind_ok, alu.eval_shift]
+  by_cases hz : nbv = 0#8
+  · subst hz
+    have hge : UScalar.hcast .I64 (⟨(0#u64).bv - (UScalar.cast .U64 (⟨0#8⟩ : Std.U8)).bv⟩ : Std.U64) ≥ 0#i64 := by
+      decide
+    have hngt : ¬(UScalar.hcast .I64 (⟨(0#u64).bv - (UScalar.cast .U64 (⟨0#8⟩ : Std.U8)).bv⟩ : Std.U64) > 63#i64) := by
+      decide
+    simp only [hge, ↓reduceIte, hngt, bind_ok]
+    have hzero : IScalar.hcast .U32 (UScalar.hcast .I64 (⟨(0#u64).bv - (UScalar.cast .U64 (⟨0#8⟩ : Std.U8)).bv⟩ : Std.U64)) = 0#u32 := by
+      decide
+    rw [hzero]
+    simp only [HShiftRight.hShiftRight, IScalar.shiftRight_UScalar, IScalar.shiftRight]
+    have hlt0 : (0#u32).val < IScalarTy.I64.numBits := by decide
+    simp only [hlt0, ↓reduceIte, bind_ok]
+    apply congrArg ok
+    apply uscalar_ext
+    have hval0 : (0#u32).val = 0 := by decide
+    have hn0 : (⟨0#8⟩ : Std.U8).val = 0 := by decide
+    simp only [UScalar.hcast, IScalar.hcast, hval0, hn0, UScalarTy.numBits, IScalarTy.numBits]
+    bv_decide
+  · have hneg : ¬(UScalar.hcast .I64 (⟨(0#u64).bv - (UScalar.cast .U64 (⟨nbv⟩ : Std.U8)).bv⟩ : Std.U64) ≥ 0#i64) := by
+      change ¬((0#64 - nbv.zeroExtend 64).zeroExtend 64).toInt ≥ (0#64).toInt
+      have hslt : ((0#64 - nbv.zeroExtend 64).zeroExtend 64).slt 0#64 = true := by bv_decide
+      rw [BitVec.slt_iff_toInt_lt] at hslt
+      omega
+    simp only [hneg, ↓reduceIte, wrapping_neg_i64_eq, bind_ok]
+    have hl_bv : (IScalar.hcast .U64 ⟨-(UScalar.hcast .I64 (⟨(0#u64).bv - (UScalar.cast .U64 (⟨nbv⟩ : Std.U8)).bv⟩ : Std.U64)).bv⟩).bv = nbv.zeroExtend 64 := by
+      simp only [IScalar.hcast, UScalar.hcast, UScalar.cast, UScalarTy.numBits, IScalarTy.numBits, u64_zero_bv]
+      bv_decide
+    have hl_lt : ¬(IScalar.hcast .U64 ⟨-(UScalar.hcast .I64 (⟨(0#u64).bv - (UScalar.cast .U64 (⟨nbv⟩ : Std.U8)).bv⟩ : Std.U64)).bv⟩ ≥ 64#u64) := by
+      change ¬((IScalar.hcast .U64 ⟨-(UScalar.hcast .I64 (⟨(0#u64).bv - (UScalar.cast .U64 (⟨nbv⟩ : Std.U8)).bv⟩ : Std.U64)).bv⟩).bv.toNat ≥ (64#u64).val)
+      rw [hl_bv, toNat_zeroExtend_u8_64]
+      have h64 : (64#u64).val = 64 := by decide
+      omega
+    simp only [hl_lt, ↓reduceIte]
+    simp only [HShiftLeft.hShiftLeft, UScalar.shiftLeft_UScalar, UScalar.shiftLeft]
+    have hcast_val : (UScalar.cast .U32 (IScalar.hcast .U64 ⟨-(UScalar.hcast .I64 (⟨(0#u64).bv - (UScalar.cast .U64 (⟨nbv⟩ : Std.U8)).bv⟩ : Std.U64)).bv⟩)).val = (⟨nbv⟩ : Std.U8).val := by
+      change ((IScalar.hcast .U64 ⟨-(UScalar.hcast .I64 (⟨(0#u64).bv - (UScalar.cast .U64 (⟨nbv⟩ : Std.U8)).bv⟩ : Std.U64)).bv⟩).bv.zeroExtend 32).toNat = nbv.toNat
+      rw [hl_bv]
+      have : (nbv.zeroExtend 64).zeroExtend 32 = nbv.zeroExtend 32 := by bv_decide
+      rw [this, toNat_zeroExtend_u8_32]
+    rw [hcast_val]
+    have hlt64 : (⟨nbv⟩ : Std.U8).val < UScalarTy.U64.numBits := hn_nat
+    simp only [hlt64, ↓reduceIte]
+
+/-- `eval_shl_from_shift` cleanly returns `0` (never panics) when `n ≥ 64`. -/
+theorem eval_shl_from_shift_ge64 (a : Std.U64) (n : Std.U8) (hn : n.val ≥ 64) :
+    alu.eval_shl_from_shift a n = ok 0#u64 := by
+  cases a with | mk abv =>
+  cases n with | mk nbv =>
+  dsimp only [UScalarTy.numBits] at abv nbv
+  have hn_nat : nbv.toNat ≥ 64 := hn
+  have hnbv_ge : 64#8 ≤ nbv := by
+    rw [BitVec.le_def]
+    exact hn_nat
+  simp only [alu.eval_shl_from_shift, lift, eval_sub_eq, bind_ok, alu.eval_shift]
+  have hneg : ¬(UScalar.hcast .I64 (⟨(0#u64).bv - (UScalar.cast .U64 (⟨nbv⟩ : Std.U8)).bv⟩ : Std.U64) ≥ 0#i64) := by
+    change ¬((0#64 - nbv.zeroExtend 64).zeroExtend 64).toInt ≥ (0#64).toInt
+    have hslt : ((0#64 - nbv.zeroExtend 64).zeroExtend 64).slt 0#64 = true := by bv_decide
+    rw [BitVec.slt_iff_toInt_lt] at hslt
+    omega
+  simp only [hneg, ↓reduceIte, wrapping_neg_i64_eq, bind_ok]
+  have hl_bv : (IScalar.hcast .U64 ⟨-(UScalar.hcast .I64 (⟨(0#u64).bv - (UScalar.cast .U64 (⟨nbv⟩ : Std.U8)).bv⟩ : Std.U64)).bv⟩).bv = nbv.zeroExtend 64 := by
+    simp only [IScalar.hcast, UScalar.hcast, UScalar.cast, UScalarTy.numBits, IScalarTy.numBits, u64_zero_bv]
+    bv_decide
+  have hl_ge : IScalar.hcast .U64 ⟨-(UScalar.hcast .I64 (⟨(0#u64).bv - (UScalar.cast .U64 (⟨nbv⟩ : Std.U8)).bv⟩ : Std.U64)).bv⟩ ≥ 64#u64 := by
+    change (IScalar.hcast .U64 ⟨-(UScalar.hcast .I64 (⟨(0#u64).bv - (UScalar.cast .U64 (⟨nbv⟩ : Std.U8)).bv⟩ : Std.U64)).bv⟩).bv.toNat ≥ (64#u64).val
+    rw [hl_bv, toNat_zeroExtend_u8_64]
+    have h64 : (64#u64).val = 64 := by decide
+    omega
+  simp only [hl_ge, ↓reduceIte]
+
+/-! ## 2. Branch & Mask JIT Fusions (`forth.var` & Self-Modifying Branches) -/
+
+/-- `# 63 > # 255 ^ # rel &` yields `0` if `x` is negative (MSB=1), else `rel`. -/
+theorem eval_until_offset_spec (x : Std.U64) (rel : Std.U8) :
+    alu.eval_until_offset x rel = ok (if x.bv.msb then 0#u8 else rel) := by
+  simp only [alu.eval_until_offset, eval_sign_mask_spec, eval_xor_eq, eval_and_eq, lift,
+    bind_ok, UScalar.cast]
+  apply congrArg ok
+  apply uscalar_ext
+  cases x with | mk xbv =>
+  cases rel with | mk rbv =>
+    dsimp only [UScalarTy.numBits] at xbv rbv ⊢
+    cases h : xbv.msb
+    · simp only [Bool.false_eq_true, ↓reduceIte, u64_zero_bv, u64_255_bv]
+      change ((0#64 ^^^ 255#64) &&& rbv.zeroExtend 64).zeroExtend 8 = rbv
+      bv_decide
+    · simp only [↓reduceIte, u8_zero_bv, u64_255_bv]
+      change ((BitVec.allOnes 64 ^^^ 255#64) &&& rbv.zeroExtend 64).zeroExtend 8 = 0#8
+      bv_decide
+
+/-- `forth.var`'s `if` offset (`# 63 > # 0 # 1 - ^ # len &`) yields `0` (enter body)
+    when `x` is negative (truthy `-1`), and `len` (skip body) when `x` is non-negative. -/
+theorem eval_forth_if_offset_spec (x : Std.U64) (len : Std.U8) :
+    alu.eval_forth_if_offset x len = ok (if x.bv.msb then 0#u8 else len) := by
+  simp only [alu.eval_forth_if_offset, eval_sign_mask_spec, eval_sub_eq, eval_xor_eq,
+    eval_and_eq, lift, bind_ok, UScalar.cast]
+  apply congrArg ok
+  apply uscalar_ext
+  cases x with | mk xbv =>
+  cases len with | mk lbv =>
+    dsimp only [UScalarTy.numBits] at xbv lbv ⊢
+    cases h : xbv.msb
+    · simp only [Bool.false_eq_true, ↓reduceIte, u64_zero_bv, u64_one_bv]
+      change ((0#64 ^^^ (0#64 - 1#64)) &&& lbv.zeroExtend 64).zeroExtend 8 = lbv
+      bv_decide
+    · simp only [↓reduceIte, u64_zero_bv, u64_one_bv, u8_zero_bv]
+      change ((BitVec.allOnes 64 ^^^ (0#64 - 1#64)) &&& lbv.zeroExtend 64).zeroExtend 8 = 0#8
+      bv_decide
+
+/-- JIT fusion for `lt if` (`sub a, b; jns skip`): skips `len` bytes iff
+    the Sign Flag (bit 63 of `a - b`) is clear, bit-exact even under signed overflow. -/
+theorem eval_lt_if_offset_spec (a b : Std.U64) (len : Std.U8) :
+    alu.eval_lt_if_offset a b len = ok (if (a.bv - b.bv).msb then 0#u8 else len) := by
+  simp only [alu.eval_lt_if_offset, eval_sub_eq, bind_ok]
+  exact eval_forth_if_offset_spec ⟨a.bv - b.bv⟩ len
+
+/-- JIT fusion for `lt until` (`sub a, b; jns loop`): jumps by `rel` iff
+    the Sign Flag (bit 63 of `a - b`) is clear. -/
+theorem eval_lt_until_offset_spec (a b : Std.U64) (rel : Std.U8) :
+    alu.eval_lt_until_offset a b rel = ok (if (a.bv - b.bv).msb then 0#u8 else rel) := by
+  simp only [alu.eval_lt_until_offset, eval_sub_eq, bind_ok]
+  exact eval_until_offset_spec ⟨a.bv - b.bv⟩ rel
+
+/-- JIT fusion for `lt not until` (`sub a, b; js loop`): jumps by `rel` iff
+    the Sign Flag (bit 63 of `a - b`) is set. -/
+theorem eval_lt_not_until_offset_spec (a b : Std.U64) (rel : Std.U8) :
+    alu.eval_lt_not_until_offset a b rel = ok (if (a.bv - b.bv).msb then rel else 0#u8) := by
+  simp only [alu.eval_lt_not_until_offset, eval_sub_eq, eval_sign_mask_spec, eval_xor_eq,
+    eval_and_eq, lift, bind_ok, UScalar.cast]
+  apply congrArg ok
+  apply uscalar_ext
+  cases a with | mk abv =>
+  cases b with | mk bbv =>
+  cases rel with | mk rbv =>
+    dsimp only [UScalarTy.numBits] at abv bbv rbv ⊢
+    cases h : (abv - bbv).msb
+    · simp only [Bool.false_eq_true, ↓reduceIte, u64_zero_bv, u64_one_bv, u64_255_bv, u8_zero_bv]
+      change (((0#64 ^^^ (0#64 - 1#64)) ^^^ 255#64) &&& rbv.zeroExtend 64).zeroExtend 8 = 0#8
+      bv_decide
+    · simp only [↓reduceIte, u64_zero_bv, u64_one_bv, u64_255_bv]
+      change (((BitVec.allOnes 64 ^^^ (0#64 - 1#64)) ^^^ 255#64) &&& rbv.zeroExtend 64).zeroExtend 8 = rbv
+      bv_decide
+
+/-! ## 3. Closed-Loop JIT Self-Modifying Countdown Idioms -/
+
+/-- Closed-loop JIT countdown Idiom A (`sub rsi, 1; js .exit`):
+    exact equivalence to guest bytecode AND `movzx` elision invariant on continue path. -/
+theorem countdown_a_jit_equiv (cnt : Std.U8) :
+    ∃ (stored : Std.U8) (should_exit : Bool) (rsi : Std.U64),
+      alu.eval_countdown_a_guest cnt = ok (stored, should_exit) ∧
+      alu.eval_countdown_a_jit cnt = ok (stored, should_exit, rsi) ∧
+      (should_exit = false → rsi.bv = stored.bv.zeroExtend 64) := by
+  cases cnt with | mk cbv =>
+  dsimp only [UScalarTy.numBits] at cbv
+  simp only [alu.eval_countdown_a_guest, alu.eval_countdown_a_jit, lift, eval_sub_eq,
+    wrapping_sub_u64_eq, bind_ok]
+  refine ⟨_, _, _, rfl, rfl, ?_⟩
+  intro hno
+  have hnslt : ¬((cbv.zeroExtend 64 - 1#64).slt 0#64 = true) := by
+    intro hslt
+    rw [BitVec.slt_iff_toInt_lt] at hslt
+    have hlt : UScalar.hcast .I64 (⟨(UScalar.cast .U64 (⟨cbv⟩ : Std.U8)).bv - (1#u64).bv⟩ : Std.U64) < 0#i64 := by
+      change ((cbv.zeroExtend 64 - 1#64).zeroExtend 64).toInt < (0#64).toInt
+      simpa using hslt
+    rw [decide_eq_true hlt] at hno
+    cases hno
+  have hslt_f : (cbv.zeroExtend 64 - 1#64).slt 0#64 = false := Bool.eq_false_iff.mpr hnslt
+  change cbv.zeroExtend 64 - 1#64 = ((cbv.zeroExtend 64 - 1#64).zeroExtend 8).zeroExtend 64
+  bv_decide
+
+/-- Closed-loop JIT countdown Idiom B (`sub rsi, 1; jle .exit`):
+    exact equivalence to guest bytecode (`cnt - 1 - 1 < 0` ↔ `cnt - 1 ≤ 0` for `cnt : u8`)
+    AND `movzx` elision invariant on continue path. -/
+theorem countdown_b_jit_equiv (cnt : Std.U8) :
+    ∃ (stored : Std.U8) (should_exit : Bool) (rsi : Std.U64),
+      alu.eval_countdown_b_guest cnt = ok (stored, should_exit) ∧
+      alu.eval_countdown_b_jit cnt = ok (stored, should_exit, rsi) ∧
+      (should_exit = false → rsi.bv = stored.bv.zeroExtend 64) := by
+  cases cnt with | mk cbv =>
+  dsimp only [UScalarTy.numBits] at cbv
+  simp only [alu.eval_countdown_b_guest, alu.eval_countdown_b_jit, lift, eval_sub_eq,
+    wrapping_sub_u64_eq, bind_ok]
+  let dec1 : Std.U64 := ⟨(UScalar.cast .U64 (⟨cbv⟩ : Std.U8)).bv - (1#u64).bv⟩
+  refine ⟨UScalar.cast .U8 dec1,
+          decide (UScalar.hcast .I64 dec1 ≤ 0#i64),
+          dec1, ?_, rfl, ?_⟩
+  · apply congrArg ok
+    apply Prod.ext
+    · rfl
+    · apply decide_eq_decide.mpr
+      change (((cbv.zeroExtend 64 - 1#64) - 1#64).zeroExtend 64).toInt < (0#64).toInt ↔
+             ((cbv.zeroExtend 64 - 1#64).zeroExtend 64).toInt ≤ (0#64).toInt
+      rw [← BitVec.slt_iff_toInt_lt, ← BitVec.sle_iff_toInt_le]
+      have hb : (((cbv.zeroExtend 64 - 1#64) - 1#64).zeroExtend 64).slt 0#64 =
+                ((cbv.zeroExtend 64 - 1#64).zeroExtend 64).sle 0#64 := by bv_decide
+      rw [hb]
+  · intro hno
+    have hnsle : ¬((cbv.zeroExtend 64 - 1#64).sle 0#64 = true) := by
+      intro hsle
+      rw [BitVec.sle_iff_toInt_le] at hsle
+      have hle : UScalar.hcast .I64 dec1 ≤ 0#i64 := by
+        change ((cbv.zeroExtend 64 - 1#64).zeroExtend 64).toInt ≤ (0#64).toInt
+        simpa using hsle
+      rw [decide_eq_true hle] at hno
+      cases hno
+    have hsle_f : (cbv.zeroExtend 64 - 1#64).sle 0#64 = false := Bool.eq_false_iff.mpr hnsle
+    change cbv.zeroExtend 64 - 1#64 = ((cbv.zeroExtend 64 - 1#64).zeroExtend 8).zeroExtend 64
+    bv_decide
+
+/-! ## 4. 4x Unrolled Register-Renaming Fibonacci Loop Equivalence -/
+
+/-- 2x register-renamed Fibonacci step equals two sequential Variant `x O +` steps. -/
+theorem fib_step_2x_equiv (a b : Std.U64) :
+    (do let (a1, b1) ← semantics.fib_step a b
+        semantics.fib_step a1 b1) = semantics.fib_step_2x a b := by
+  simp only [semantics.fib_step, semantics.fib_step_2x, eval_add_from_sub_eq,
+    wrapping_add_u64_eq, bind_ok]
+  rfl
+
+/-- 4x register-renamed Fibonacci step (matching `variant::jit`'s 4x closed-loop
+    register promotion) equals four sequential Variant `x O +` steps. -/
+theorem fib_step_4x_equiv (a b : Std.U64) :
+    (do let (a1, b1) ← semantics.fib_step a b
+        let (a2, b2) ← semantics.fib_step a1 b1
+        let (a3, b3) ← semantics.fib_step a2 b2
+        semantics.fib_step a3 b3) = semantics.fib_step_4x a b := by
+  simp only [semantics.fib_step, semantics.fib_step_4x, eval_add_from_sub_eq,
+    wrapping_add_u64_eq, bind_ok]
+  rfl
+
+/-! ## 5. Viral Copy/XOR (`v`) & Overlap Safety -/
+
+/-- Polymorphic self-decryption involution: XORing twice with the same key restores the byte. -/
+theorem xor_byte_involution (b key : Std.U8) :
+    (do let y ← viral.xor_byte b key
+        viral.xor_byte y key) = ok b := by
+  simp only [viral.xor_byte, bind_ok]
+  apply congrArg ok
+  apply uscalar_ext
+  cases b with | mk bbv =>
+  cases key with | mk kbv =>
+    dsimp only [UScalarTy.numBits] at bbv kbv ⊢
+    simp only [UScalar.bv_xor]
+    bv_decide
+
+/-- Key 0 is the identity transform (justifies the `key == 0` `memcpy` fast path in `src/vm.rs`). -/
+theorem xor_byte_zero (b : Std.U8) :
+    viral.xor_byte b 0#u8 = ok b := by
+  simp only [viral.xor_byte]
+  apply congrArg ok
+  apply uscalar_ext
+  cases b with | mk bbv =>
+    dsimp only [UScalarTy.numBits] at bbv ⊢
+    simp only [UScalar.bv_xor, u8_zero_bv]
+    bv_decide
+
+/-- Overlap direction classifier: when `dst == src`, always selects `InPlace`. -/
+theorem overlap_copy_dir_inplace (addr len : Std.Usize) :
+    viral.overlap_copy_dir addr addr len = ok viral.CopyDir.InPlace := by
+  simp [viral.overlap_copy_dir]
+
+/-- Overlap direction classifier: when `src < dst < src + len`, always selects `Backward`
+    so copying from high-to-low never overwrites unread source bytes. -/
+theorem overlap_copy_dir_backward (src dst len : Std.Usize)
+    (h1 : src.val < dst.val) (h2 : dst.val < src.val + len.val)
+    (hfit : src.val + len.val ≤ UScalar.max .Usize) :
+    viral.overlap_copy_dir src dst len = ok viral.CopyDir.Backward := by
+  simp only [viral.overlap_copy_dir]
+  have hne : dst ≠ src := by
+    intro h; subst h; omega
+  have hgt : dst > src := h1
+  simp only [hne, ↓reduceIte, hgt, core.num.Usize.saturating_add,
+    rust_primitives.arithmetic.saturating_add_usize, bind_ok]
+  have hlt : dst < UScalar.saturating_add src len := by
+    change dst.val < (UScalar.saturating_add src len).val
+    rw [saturating_add_usize_val src len hfit]
+    exact h2
+  simp [hlt]
+
+/-- Overlap direction classifier: when `dst < src < dst + len`, always selects `Forward`
+    so copying from low-to-high never overwrites unread source bytes. -/
+theorem overlap_copy_dir_forward (src dst len : Std.Usize)
+    (h1 : dst.val < src.val) (h2 : src.val < dst.val + len.val)
+    (hfit : dst.val + len.val ≤ UScalar.max .Usize) :
+    viral.overlap_copy_dir src dst len = ok viral.CopyDir.Forward := by
+  simp only [viral.overlap_copy_dir]
+  have hne : dst ≠ src := by
+    intro h; subst h; omega
+  have hngt : ¬(dst > src) := by
+    change ¬(dst.val > src.val); omega
+  have hsgt : src > dst := h1
+  simp only [hne, ↓reduceIte, hngt, hsgt, core.num.Usize.saturating_add,
+    rust_primitives.arithmetic.saturating_add_usize, bind_ok]
+  have hlt : src < UScalar.saturating_add dst len := by
+    change src.val < (UScalar.saturating_add dst len).val
+    rw [saturating_add_usize_val dst len hfit]
+    exact h2
+  simp [hlt]
+
+/-- Overlap soundness: `overlap_copy_dir` returns `NonOverlapping` ONLY when
+    `[src, src + len)` and `[dst, dst + len)` are strictly disjoint. -/
+theorem overlap_copy_dir_nonoverlapping_sound (src dst len : Std.Usize)
+    (hfit_s : src.val + len.val ≤ UScalar.max .Usize)
+    (hfit_d : dst.val + len.val ≤ UScalar.max .Usize)
+    (hres : viral.overlap_copy_dir src dst len = ok viral.CopyDir.NonOverlapping) :
+    src.val + len.val ≤ dst.val ∨ dst.val + len.val ≤ src.val := by
+  by_cases heq : dst = src
+  · subst heq
+    rw [overlap_copy_dir_inplace] at hres
+    simp at hres
+  · by_cases hlt : src.val < dst.val
+    · left
+      by_contra hbad
+      have h2 : dst.val < src.val + len.val := by omega
+      rw [overlap_copy_dir_backward src dst len hlt h2 hfit_s] at hres
+      simp at hres
+    · right
+      have hgt : dst.val < src.val := by
+        have hne_val : dst.val ≠ src.val := by
+          intro hv; apply heq; apply uscalar_ext; exact BitVec.eq_of_toNat_eq hv
+        omega
+      by_contra hbad
+      have h2 : src.val < dst.val + len.val := by omega
+      rw [overlap_copy_dir_forward src dst len hgt h2 hfit_d] at hres
+      simp at hres
+
+/-! ## 6. Control-Flow & IVT Invariants -/
+
+/-- A relative jump with offset `0` (used by self-modifying branches when taken/fallthrough)
+    leaves `next_ip` unchanged. -/
+theorem eval_jump_target_zero (next_ip : Std.U64) :
+    semantics.eval_jump_target next_ip 0#i8 = ok next_ip := by
+  simp only [semantics.eval_jump_target, lift, wrapping_add_u64_eq, bind_ok]
+  apply congrArg ok
+  apply uscalar_ext
+  cases next_ip with | mk ipv =>
+    dsimp only [UScalarTy.numBits] at ipv ⊢
+    change ipv + ((0#i8).bv.signExtend 64).signExtend 64 = ipv
+    rw [i8_zero_bv]
+    bv_decide
+
+/-- Any valid user-space bytecode pointer (`≥ 0x1000`) is strictly disjoint from
+    built-in VM primitive sentinels (`< PRIM_LIMIT = 32`). -/
+theorem is_primitive_entry_disjoint (ptr : Std.U64) (hptr : ptr.val ≥ 4096) :
+    is_primitive_entry ptr = ok false := by
+  simp only [is_primitive_entry, PRIM_LIMIT]
+  apply congrArg ok
+  apply decide_eq_false
+  change ¬(ptr.val < (32#u64).val)
+  have h32 : (32#u64).val = 32 := by decide
+  omega
+
+/-! ## 7. Immediate-Operand Branch Fusions & Unified Store Guards -/
+
+/-- JIT fusion for `# <imm> lt if` (`sub a, imm; jns skip`): skips `len` iff
+    bit 63 of `a - imm` is clear, bit-exact for all 64-bit `a` and `imm : u8`. -/
+theorem eval_lt_imm_if_offset_spec (a : Std.U64) (imm len : Std.U8) :
+    alu.eval_lt_imm_if_offset a imm len =
+      ok (if (a.bv - imm.bv.zeroExtend 64).msb then 0#u8 else len) := by
+  simp only [alu.eval_lt_imm_if_offset, lift, eval_sub_eq, bind_ok, UScalar.cast]
+  exact eval_forth_if_offset_spec ⟨a.bv - imm.bv.zeroExtend 64⟩ len
+
+/-- JIT fusion for `# <imm> gt if` (`mov rax, imm; sub rax, a; jns skip`):
+    skips `len` iff bit 63 of `imm - a` is clear (bit-exact even at `a = i64::MIN`). -/
+theorem eval_gt_imm_if_offset_spec (a : Std.U64) (imm len : Std.U8) :
+    alu.eval_gt_imm_if_offset a imm len =
+      ok (if (imm.bv.zeroExtend 64 - a.bv).msb then 0#u8 else len) := by
+  simp only [alu.eval_gt_imm_if_offset, lift, eval_sub_eq, bind_ok, UScalar.cast]
+  exact eval_forth_if_offset_spec ⟨imm.bv.zeroExtend 64 - a.bv⟩ len
+
+/-- JIT fusion for `# <imm> lt until` (`sub a, imm; jns loop`). -/
+theorem eval_lt_imm_until_offset_spec (a : Std.U64) (imm rel : Std.U8) :
+    alu.eval_lt_imm_until_offset a imm rel =
+      ok (if (a.bv - imm.bv.zeroExtend 64).msb then 0#u8 else rel) := by
+  simp only [alu.eval_lt_imm_until_offset, lift, eval_sub_eq, bind_ok, UScalar.cast]
+  exact eval_until_offset_spec ⟨a.bv - imm.bv.zeroExtend 64⟩ rel
+
+/-- JIT fusion for `# <imm> gt until` (`mov rax, imm; sub rax, a; jns loop`). -/
+theorem eval_gt_imm_until_offset_spec (a : Std.U64) (imm rel : Std.U8) :
+    alu.eval_gt_imm_until_offset a imm rel =
+      ok (if (imm.bv.zeroExtend 64 - a.bv).msb then 0#u8 else rel) := by
+  simp only [alu.eval_gt_imm_until_offset, lift, eval_sub_eq, bind_ok, UScalar.cast]
+  exact eval_until_offset_spec ⟨imm.bv.zeroExtend 64 - a.bv⟩ rel
+
+/-- Soundness of the unified unaligned store-overlap guard:
+    whenever `store_may_overlap_region addr width base size = ok false`,
+    no address `p` lies in both `[addr, addr + width)` and `[base, base + size)`. -/
+theorem store_may_overlap_region_sound
+    (addr width base size : Std.U64)
+    (hw : 1 ≤ width.val)
+    (ha_nw : addr.val + width.val ≤ 2 ^ 64)
+    (hb_nw : base.val + size.val ≤ 2 ^ 64)
+    (hsz_nw : size.val + width.val - 1 < 2 ^ 64)
+    (hguard : guard.store_may_overlap_region addr width base size = ok false) :
+    ∀ p : Nat, addr.val ≤ p → p < addr.val + width.val →
+      base.val ≤ p → p < base.val + size.val → False := by
+  cases addr with | mk abv =>
+  cases width with | mk wbv =>
+  cases base with | mk bbv =>
+  cases size with | mk sbv =>
+  dsimp only [UScalarTy.numBits] at abv wbv bbv sbv
+  simp only [guard.store_may_overlap_region, wrapping_sub_u64_eq, wrapping_add_u64_eq,
+    bind_ok] at hguard
+  have hge : ¬((abv + (wbv - 1#64) - bbv).toNat < (sbv + (wbv - 1#64)).toNat) := by
+    have hf : decide ((⟨(abv + (wbv - 1#64)) - bbv⟩ : Std.U64) <
+        (⟨sbv + (wbv - 1#64)⟩ : Std.U64)) = false := by
+      simpa using hguard
+    exact of_decide_eq_false hf
+  intro p hp_a1 hp_a2 hp_b1 hp_b2
+  have hw_nat : 1 ≤ wbv.toNat := hw
+  have ha_nat : abv.toNat + wbv.toNat ≤ 2 ^ 64 := ha_nw
+  have hb_nat : bbv.toNat + sbv.toNat ≤ 2 ^ 64 := hb_nw
+  have hsz_nat : sbv.toNat + wbv.toNat - 1 < 2 ^ 64 := hsz_nw
+  have hp1 : abv.toNat ≤ p := hp_a1
+  have hp2 : p < abv.toNat + wbv.toNat := hp_a2
+  have hp3 : bbv.toNat ≤ p := hp_b1
+  have hp4 : p < bbv.toNat + sbv.toNat := hp_b2
+  have hw1 : (wbv - 1#64).toNat = wbv.toNat - 1 := by
+    rw [BitVec.toNat_sub_of_le (by rw [BitVec.le_def]; exact hw_nat)]
+    rfl
+  have hend : (abv + (wbv - 1#64)).toNat = abv.toNat + wbv.toNat - 1 := by
+    rw [BitVec.toNat_add, hw1, Nat.mod_eq_of_lt (by omega)]
+    omega
+  have hlim : (sbv + (wbv - 1#64)).toNat = sbv.toNat + wbv.toNat - 1 := by
+    rw [BitVec.toNat_add, hw1, Nat.mod_eq_of_lt (by omega)]
+    omega
+  have hge_base : bbv.toNat ≤ (abv + (wbv - 1#64)).toNat := by omega
+  have hrel : (abv + (wbv - 1#64) - bbv).toNat = abv.toNat + wbv.toNat - 1 - bbv.toNat := by
+    rw [BitVec.toNat_sub_of_le (by rw [BitVec.le_def]; exact hge_base), hend]
+  rw [hrel, hlim] at hge
+  omega
+
+/-- Unified `VmCtx` store guard soundness: passing the single `VMCTX_SIZE = 2112` check
+    simultaneously guarantees strict disjointness from BOTH `VmCtx` header `[ctx, ctx + 24)`
+    AND the full 256-entry IVT `[ctx + 64, ctx + 2112)`. -/
+theorem store_may_overlap_vmctx_covers_header_and_ivt
+    (addr width ctx_base : Std.U64)
+    (hw1 : 1 ≤ width.val) (hw8 : width.val ≤ 8)
+    (ha_nw : addr.val + width.val ≤ 2 ^ 64)
+    (hc_nw : ctx_base.val + 2112 ≤ 2 ^ 64)
+    (hguard : guard.store_may_overlap_vmctx addr width ctx_base = ok false) :
+    (∀ p : Nat, addr.val ≤ p → p < addr.val + width.val →
+      ctx_base.val ≤ p → p < ctx_base.val + 24 → False) ∧
+    (∀ p : Nat, addr.val ≤ p → p < addr.val + width.val →
+      ctx_base.val + 64 ≤ p → p < ctx_base.val + 2112 → False) := by
+  simp only [guard.store_may_overlap_vmctx, guard.VMCTX_SIZE] at hguard
+  have h2112 : (2112#u64).val = 2112 := by decide
+  have hall := store_may_overlap_region_sound addr width ctx_base 2112#u64
+    hw1 ha_nw (by omega) (by omega) hguard
+  constructor
+  · intro p ha1 ha2 hb1 hb2
+    exact hall p ha1 ha2 hb1 (by omega)
+  · intro p ha1 ha2 hb1 hb2
+    exact hall p ha1 ha2 (by omega) (by omega)
+
+/-- Guard-free proven-heap store soundness: when `is_guard_free_heap_store` returns `true`,
+    `heap_has_code` is `false` and the store `[heap_base + off, heap_base + off + width)`
+    lies strictly inside `[heap_base, heap_base + heap_size)`. -/
+theorem guard_free_heap_store_sound
+    (off width heap_base heap_size : Std.U64) (heap_has_code : Bool)
+    (hres : guard.is_guard_free_heap_store off width heap_size heap_has_code = ok true) :
+    heap_has_code = false ∧
+    heap_base.val ≤ heap_base.val + off.val ∧
+    heap_base.val + off.val + width.val ≤ heap_base.val + heap_size.val := by
+  simp only [guard.is_guard_free_heap_store] at hres
+  cases heap_has_code
+  · simp only [Bool.false_eq_true, ↓reduceIte] at hres
+    split at hres
+    · rename_i hle
+      have hsub : heap_size - width = ok ⟨heap_size.bv - width.bv⟩ := by
+        simp only [HSub.hSub, UScalar.sub]
+        have hlt : ¬(heap_size.val < width.val) := Nat.not_lt.mpr hle
+        simp only [hlt, ↓reduceIte]
+        congr 1
+        apply uscalar_ext
+        have hbv : width.bv ≤ heap_size.bv := by rw [BitVec.le_def]; exact hle
+        apply BitVec.eq_of_toNat_eq
+        dsimp only [UScalar.bv]
+        rw [BitVec.toNat_ofNat]
+        change (heap_size.val - width.val) % 2 ^ UScalarTy.U64.numBits = (heap_size.bv - width.bv).toNat
+        rw [BitVec.toNat_sub_of_le hbv]
+        have hbound : heap_size.val - width.val < 2 ^ UScalarTy.U64.numBits := by
+          have hlt_hs : heap_size.val < 2 ^ UScalarTy.U64.numBits := heap_size.bv.isLt
+          omega
+        exact Nat.mod_eq_of_lt hbound
+      rw [hsub, bind_ok] at hres
+      have hoff : off ≤ (⟨heap_size.bv - width.bv⟩ : Std.U64) :=
+        of_decide_eq_true (by simpa using hres)
+      have hbv : width.bv ≤ heap_size.bv := by rw [BitVec.le_def]; exact hle
+      have hle_nat : width.val ≤ heap_size.val := hle
+      have hoff_nat : off.val ≤ heap_size.val - width.val := by
+        change off.val ≤ (heap_size.bv - width.bv).toNat at hoff
+        rw [BitVec.toNat_sub_of_le hbv] at hoff
+        exact hoff
+      exact ⟨rfl, by omega, by omega⟩
+    · simp at hres
+  · simp at hres
+
+/-! ## 8. Loop-Invariant Guard Hoisting & Pointer-Loop Soundness -/
+
+/-- Soundness of half-open interval disjointness `[lo, hi) ∩ [base, base + size) = ∅`. -/
+theorem interval_disjoint_sound
+    (lo hi base size : Std.U64)
+    (hb_nw : base.val + size.val < 2 ^ 64)
+    (hres : guard.interval_disjoint lo hi base size = ok true) :
+    ∀ p : Nat, lo.val ≤ p → p < hi.val →
+      base.val ≤ p → p < base.val + size.val → False := by
+  simp only [guard.interval_disjoint, wrapping_add_u64_eq, bind_ok] at hres
+  intro p hp1 hp2 hp3 hp4
+  split at hres
+  · rename_i hle
+    have hle_nat : hi.val ≤ base.val := hle
+    omega
+  · have hge : lo ≥ (⟨base.bv + size.bv⟩ : Std.U64) :=
+      of_decide_eq_true (by simpa using hres)
+    have hge_nat : (base.bv + size.bv).toNat ≤ lo.val := hge
+    have hsum : (base.bv + size.bv).toNat = base.val + size.val := by
+      rw [BitVec.toNat_add]
+      exact Nat.mod_eq_of_lt hb_nw
+    omega
+
+/-- When two 64-bit addresses differ by less than `2^63`, signed subtraction sign-bit
+    `(p - q).msb` is bit-exact with unsigned comparison `p < q`. -/
+theorem signed_sub_msb_iff_lt_of_small_span (p q : Std.U64)
+    (h1 : p.val < q.val → q.val - p.val ≤ 2 ^ 63)
+    (h2 : q.val ≤ p.val → p.val - q.val < 2 ^ 63) :
+    (p.bv - q.bv).msb = true ↔ p.val < q.val := by
+  cases p with | mk pbv =>
+  cases q with | mk qbv =>
+  dsimp only [UScalarTy.numBits] at pbv qbv
+  have h1' : pbv.toNat < qbv.toNat → qbv.toNat - pbv.toNat ≤ 2 ^ 63 := h1
+  have h2' : qbv.toNat ≤ pbv.toNat → pbv.toNat - qbv.toNat < 2 ^ 63 := h2
+  rw [BitVec.msb_eq_toNat, decide_eq_true_eq]
+  change (pbv - qbv).toNat ≥ 2 ^ 63 ↔ pbv.toNat < qbv.toNat
+  rw [BitVec.toNat_sub]
+  have hp : pbv.toNat < 2 ^ 64 := pbv.isLt
+  have hq : qbv.toNat < 2 ^ 64 := qbv.isLt
+  by_cases hlt : pbv.toNat < qbv.toNat
+  · have hspan := h1' hlt
+    have hmod : (2 ^ 64 - qbv.toNat + pbv.toNat) % 2 ^ 64 = 2 ^ 64 - (qbv.toNat - pbv.toNat) := by
+      rw [Nat.mod_eq_of_lt (by omega)]; omega
+    rw [hmod]
+    constructor <;> intro _ <;> omega
+  · have hge : qbv.toNat ≤ pbv.toNat := Nat.le_of_not_lt hlt
+    have hspan := h2' hge
+    have hmod : (2 ^ 64 - qbv.toNat + pbv.toNat) % 2 ^ 64 = pbv.toNat - qbv.toNat := by
+      have heq : 2 ^ 64 - qbv.toNat + pbv.toNat = (pbv.toNat - qbv.toNat) + 2 ^ 64 := by omega
+      rw [heq, Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]
+    rw [hmod]
+    constructor <;> intro _ <;> omega
+
+private theorem u64_sub_ok_of_le (a b : Std.U64) (h : b.val ≤ a.val) :
+    a - b = ok ⟨a.bv - b.bv⟩ := by
+  simp only [HSub.hSub, UScalar.sub]
+  have hlt : ¬(a.val < b.val) := Nat.not_lt.mpr h
+  simp only [hlt, ↓reduceIte]
+  apply congrArg ok
+  apply uscalar_ext
+  have hbv : b.bv ≤ a.bv := by rw [BitVec.le_def]; exact h
+  apply BitVec.eq_of_toNat_eq
+  dsimp only [UScalar.bv]
+  rw [BitVec.toNat_ofNat]
+  change (a.val - b.val) % 2 ^ UScalarTy.U64.numBits = (a.bv - b.bv).toNat
+  rw [BitVec.toNat_sub_of_le hbv]
+  have hlt_a : a.val < 2 ^ UScalarTy.U64.numBits := a.bv.isLt
+  exact Nat.mod_eq_of_lt (by omega)
+
+private theorem u64_add_ok_of_lt (a b : Std.U64) (h : a.val + b.val < 2 ^ 64) :
+    a + b = ok ⟨a.bv + b.bv⟩ := by
+  simp only [HAdd.hAdd, UScalar.add, UScalar.tryMk, UScalar.tryMkOpt, RustM.ofOption]
+  have hchk : UScalar.check_bounds .U64 (Add.add a.val b.val) = true := by
+    simp only [UScalar.check_bounds, UScalarTy.numBits, decide_eq_true_eq]
+    exact h
+  simp only [hchk, ↓reduceDIte]
+  apply congrArg ok
+  apply uscalar_ext
+  apply BitVec.eq_of_toNat_eq
+  dsimp only [UScalar.bv, UScalar.ofNatCore]
+  change a.val + b.val = (a.bv + b.bv).toNat
+  rw [BitVec.toNat_add]
+  exact (Nat.mod_eq_of_lt h).symm
+
+private theorem interval_disjoint_total (lo hi base size : Std.U64) :
+    ∃ b : Bool, guard.interval_disjoint lo hi base size = ok b := by
+  simp only [guard.interval_disjoint, wrapping_add_u64_eq, bind_ok]
+  split
+  · exact ⟨true, rfl⟩
+  · exact ⟨_, rfl⟩
+
+/-- Hoisted strided fill loop soundness (`mark_multiples` 4x unrolled fast path):
+    when `strided_loop_guard` holds, every address in `[ptr0, end)` is disjoint from
+    `VmCtx` and `code_arena`, `end + stride` does not overflow, and `ptr < end` unsigned
+    matches Variant's signed `(ptr - end) < 0` on both loop continuation and exit! -/
+theorem strided_loop_guard_sound
+    (ptr0 end_ptr stride ctx_base code_base code_size : Std.U64)
+    (heap_has_code : Bool)
+    (hctx_nw : ctx_base.val + 2112 < 2 ^ 64)
+    (hcode_nw : code_base.val + code_size.val < 2 ^ 64)
+    (hres : guard.strided_loop_guard ptr0 end_ptr stride ctx_base code_base code_size heap_has_code = ok true) :
+    heap_has_code = false ∧
+    1 ≤ stride.val ∧ stride.val ≤ 1073741824 ∧
+    ptr0.val < end_ptr.val ∧ end_ptr.val - ptr0.val ≤ 1073741824 ∧
+    end_ptr.val + stride.val < 2 ^ 64 ∧
+    (∀ p : Nat, ptr0.val ≤ p → p < end_ptr.val →
+      ctx_base.val ≤ p → p < ctx_base.val + 2112 → False) ∧
+    (∀ p : Nat, ptr0.val ≤ p → p < end_ptr.val →
+      code_base.val ≤ p → p < code_base.val + code_size.val → False) ∧
+    (∀ p : Std.U64, ptr0.val ≤ p.val → p.val < end_ptr.val + stride.val →
+      ((p.bv - end_ptr.bv).msb = true ↔ p.val < end_ptr.val)) := by
+  simp only [guard.strided_loop_guard, guard.MAX_HOIST_SPAN, guard.VMCTX_SIZE] at hres
+  cases heap_has_code
+  · simp only [Bool.false_eq_true, ↓reduceIte] at hres
+    split at hres; swap; · simp at hres
+    rename_i hs1
+    split at hres; swap; · simp at hres
+    rename_i hs2
+    split at hres; swap; · simp at hres
+    rename_i hpe
+    have hpe_nat : ptr0.val < end_ptr.val := hpe
+    rw [u64_sub_ok_of_le end_ptr ptr0 (Nat.le_of_lt hpe_nat), bind_ok] at hres
+    split at hres; swap; · simp at hres
+    rename_i hspan
+    have hspan_nat : end_ptr.val - ptr0.val ≤ 1073741824 := by
+      have hbv : ptr0.bv ≤ end_ptr.bv := by rw [BitVec.le_def]; exact Nat.le_of_lt hpe_nat
+      have h1 : (end_ptr.bv - ptr0.bv).toNat ≤ (1073741824#u64).val := hspan
+      rw [BitVec.toNat_sub_of_le hbv] at h1
+      have hc : (1073741824#u64).val = 1073741824 := by decide
+      change end_ptr.bv.toNat - ptr0.bv.toNat ≤ 1073741824
+      omega
+    rw [u64_sub_ok_of_le core.num.U64.MAX 1073741824#u64 (by decide), bind_ok] at hres
+    split at hres; swap; · simp at hres
+    rename_i hend_max
+    have hend_nat : end_ptr.val ≤ 18446744072635809791 := by
+      have h1 : end_ptr.val ≤ (⟨core.num.U64.MAX.bv - U64.bv 1073741824#u64⟩ : Std.U64).val := hend_max
+      have h2 : (⟨core.num.U64.MAX.bv - U64.bv 1073741824#u64⟩ : Std.U64).val = 18446744072635809791 := by decide
+      omega
+    have hs1_nat : 1 ≤ stride.val := hs1
+    have hs2_nat : stride.val ≤ 1073741824 := hs2
+    rcases interval_disjoint_total ptr0 end_ptr ctx_base 2112#u64 with ⟨b, hctx_b⟩
+    rw [hctx_b, bind_ok] at hres
+    cases b
+    · simp at hres
+    · simp only [↓reduceIte] at hres
+      have h2112 : (2112#u64).val = 2112 := by decide
+      have hdisj_ctx := interval_disjoint_sound ptr0 end_ptr ctx_base 2112#u64 (by omega) hctx_b
+      have hdisj_code := interval_disjoint_sound ptr0 end_ptr code_base code_size hcode_nw hres
+      refine ⟨rfl, hs1_nat, hs2_nat, hpe_nat, hspan_nat, by omega, ?_, hdisj_code, ?_⟩
+      · intro p hp1 hp2 hp3 hp4
+        exact hdisj_ctx p hp1 hp2 hp3 (by omega)
+      · intro p hp_lo hp_hi
+        exact signed_sub_msb_iff_lt_of_small_span p end_ptr (by omega) (by omega)
+  · simp at hres
+
+/-- Hoisted two-pointer byte-swap loop soundness (`rev_prefix` register-promoted fast path):
+    when `two_ptr_swap_guard` holds, every address in `[lo, hi]` is disjoint from
+    `VmCtx` and `code_arena`, and for any `lo ≤ lo' ≤ hi' ≤ hi`, unsigned `lo' < hi'`
+    is bit-exact with Variant's signed `(lo' - hi') < 0`. -/
+theorem two_ptr_swap_guard_sound
+    (lo hi ctx_base code_base code_size : Std.U64)
+    (heap_has_code : Bool)
+    (hctx_nw : ctx_base.val + 2112 < 2 ^ 64)
+    (hcode_nw : code_base.val + code_size.val < 2 ^ 64)
+    (hres : guard.two_ptr_swap_guard lo hi ctx_base code_base code_size heap_has_code = ok true) :
+    heap_has_code = false ∧
+    lo.val < hi.val ∧ hi.val - lo.val ≤ 1073741824 ∧
+    (∀ p : Nat, lo.val ≤ p → p ≤ hi.val →
+      ctx_base.val ≤ p → p < ctx_base.val + 2112 → False) ∧
+    (∀ p : Nat, lo.val ≤ p → p ≤ hi.val →
+      code_base.val ≤ p → p < code_base.val + code_size.val → False) ∧
+    (∀ lo' hi' : Std.U64, lo.val ≤ lo'.val → lo'.val ≤ hi.val + 1 →
+      lo.val ≤ hi'.val → hi'.val ≤ hi.val →
+      ((lo'.bv - hi'.bv).msb = true ↔ lo'.val < hi'.val)) := by
+  simp only [guard.two_ptr_swap_guard, guard.MAX_HOIST_SPAN, guard.VMCTX_SIZE] at hres
+  cases heap_has_code
+  · simp only [Bool.false_eq_true, ↓reduceIte] at hres
+    split at hres; swap; · simp at hres
+    rename_i hlh
+    have hlh_nat : lo.val < hi.val := hlh
+    rw [u64_sub_ok_of_le hi lo (Nat.le_of_lt hlh_nat), bind_ok] at hres
+    split at hres; swap; · simp at hres
+    rename_i hspan
+    have hspan_nat : hi.val - lo.val ≤ 1073741824 := by
+      have hbv : lo.bv ≤ hi.bv := by rw [BitVec.le_def]; exact Nat.le_of_lt hlh_nat
+      have h1 : (hi.bv - lo.bv).toNat ≤ (1073741824#u64).val := hspan
+      rw [BitVec.toNat_sub_of_le hbv] at h1
+      have hc : (1073741824#u64).val = 1073741824 := by decide
+      change hi.bv.toNat - lo.bv.toNat ≤ 1073741824
+      omega
+    split at hres; swap; · simp at hres
+    rename_i hhi_lt
+    have hhi_nat : hi.val < 2 ^ 64 - 1 := by
+      have h1 : hi.val < core.num.U64.MAX.val := hhi_lt
+      have hmax : core.num.U64.MAX.val = 2 ^ 64 - 1 := by decide
+      omega
+    have h1val : (1#u64).val = 1 := by decide
+    have hhi_add_lt : hi.val + (1#u64).val < 2 ^ 64 := by omega
+    rw [u64_add_ok_of_lt hi 1#u64 hhi_add_lt, bind_ok] at hres
+    let hi1 : Std.U64 := ⟨hi.bv + U64.bv 1#u64⟩
+    have hhi1_val : hi1.val = hi.val + 1 := by
+      change (hi.bv + U64.bv 1#u64).toNat = hi.bv.toNat + 1
+      rw [BitVec.toNat_add]
+      have h1b : (U64.bv 1#u64).toNat = 1 := by decide
+      rw [h1b]
+      have hlt64 : hi.bv.toNat + 1 < 2 ^ 64 := by
+        change hi.val + 1 < 2 ^ 64; omega
+      exact Nat.mod_eq_of_lt hlt64
+    rcases interval_disjoint_total lo hi1 ctx_base 2112#u64 with ⟨b, hctx_b⟩
+    rw [hctx_b, bind_ok] at hres
+    cases b
+    · simp at hres
+    · simp only [↓reduceIte] at hres
+      have h2112 : (2112#u64).val = 2112 := by decide
+      have hdisj_ctx := interval_disjoint_sound lo hi1 ctx_base 2112#u64 (by omega) hctx_b
+      have hdisj_code := interval_disjoint_sound lo hi1 code_base code_size hcode_nw hres
+      refine ⟨rfl, hlh_nat, hspan_nat, ?_, ?_, ?_⟩
+      · intro p hp1 hp2 hp3 hp4
+        exact hdisj_ctx p hp1 (by omega) hp3 (by omega)
+      · intro p hp1 hp2 hp3 hp4
+        exact hdisj_code p hp1 (by omega) hp3 hp4
+      · intro lo' hi' h1 h2 h3 h4
+        exact signed_sub_msb_iff_lt_of_small_span lo' hi' (by omega) (by omega)
+  · simp at hres
+
+end VariantCore.Verification

@@ -1,0 +1,43 @@
+// Viral Closures: clone a template routine into heap_base with 'v',
+// mutate its embedded literal byte to create specialized functions ('A' = +42, 'B' = +100),
+// hook them into the IVT, and invoke them as 1-byte opcodes!
+// Leaves 150 (= 8 + 42 + 100) on the stack.
+\include("std.var")
+
+j {->main}
+
+// 4-byte template routine: adds an inline immediate byte to TOS
+:tpl
+  # 0 + ;
+:tpl_end
+
+:main
+  // --- Clone #1 at heap_base + 0, specialize to +42, hook as 'A' ---
+  $ # {$ - 1 - tpl} -        // src = &tpl
+  % # 40 + [                 // dst = ctx.heap_base
+  # {tpl_end - tpl}          // len = 4
+  # 0                        // key = 0 (plain memmove)
+  v                          // replicate!
+
+  # 42                       // value = 42
+  % # 40 + [ # 1 +           // addr = heap_base + 1 (the literal byte after '#')
+  !                          // mutate clone #1!
+
+  % # 40 + [ # 'A' H         // hook 'A' -> heap_base + 0
+
+  // --- Clone #2 at heap_base + 16, specialize to +100, hook as 'B' ---
+  $ # {$ - 1 - tpl} -        // src = &tpl
+  % # 40 + [ # 16 +          // dst = heap_base + 16
+  # {tpl_end - tpl}          // len = 4
+  # 0                        // key = 0
+  v                          // replicate!
+
+  # 100
+  % # 40 + [ # 17 +          // addr = heap_base + 17
+  !                          // mutate clone #2!
+
+  % # 40 + [ # 16 + # 'B' H  // hook 'B' -> heap_base + 16
+
+  // Execute both cloned closures as 1-byte opcodes: 8 + 42 + 100 = 150
+  # 8 A B
+;

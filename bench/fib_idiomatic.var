@@ -1,0 +1,38 @@
+// Benchmark: 100,000 x fib(92) using idiomatic hooked F, O, +, ?
+\include("../examples/std.var")
+
+j {->install}
+
+:op_over
+  % # 8 + [ # 8 - [ ;
+
+:op_fib
+  # {fib_cnt - ($ + 2)} m
+  # 0 # 1
+:fib_loop
+  # :fib_cnt 0
+  # 1 - d
+  # 0 # {$ + 3 - fib_cnt} - m
+  # 63 >
+  ? {fib_done - fib_body}
+:fib_body
+  x O +
+  j {->fib_loop}
+:fib_done
+  p ;
+
+:install
+  $ # {$ - 1 - op_over} - # 'O' H
+  $ # {$ - 1 - op_fib} -  # 'F' H
+
+  L {{100000}} % # 40 + [ ]
+  # 0
+:bench_loop
+  # 92 F +
+  % # 40 + [ [ # 1 - d % # 40 + [ ]
+  # 1 - # 63 >
+  # 255 ^
+  # {(bench_loop - (bjmp + 1)) & 255} &
+  # {bjmp - ($ + 2)} m
+  j :bjmp 0
+;

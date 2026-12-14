@@ -1,0 +1,17 @@
+// Lesson 5 Exercise: Extending the Language via IVT Hooking
+// TODO:
+//   1. Define `:triple` computing 3*x (`( x -- 3*x )`).
+//   2. Hook `:triple` into opcode `'T'` using `H` and delta-offset `$`.
+//   3. Run `# 14 T` to leave 42 on the stack.
+\include("../../examples/std.var")
+
+j {->main}
+
+:triple
+  // TODO
+  ;
+
+:main
+  // TODO: hook 'T' and call `# 14 T`
+  # 0
+;

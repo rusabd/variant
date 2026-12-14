@@ -1,0 +1,147 @@
+// Forth-style human-readable standard library for Variant
+// Built 100% with \macro, \word, and compile-time \meta (no VM changes!).
+// Compiles down to exact self-modifying Variant bytecode (full x86-64 JIT speed).
+
+\include("std.var")
+
+// --- Readable stack & arithmetic macros (zero call overhead) ---
+\macro dup   ( d )
+\macro swap  ( x )
+\macro drop  ( p )
+\macro add   ( + )
+\macro sub   ( - )
+\macro xor   ( ^ )
+\macro and   ( & )
+\macro shl   ( < )
+\macro shr   ( > )
+\macro neg   ( # 0 x - )
+\macro not   ( # 0 # 1 - ^ )
+\macro ld8   ( @ )
+\macro st8   ( ! )
+\macro ld64  ( [ )
+\macro st64  ( ] )
+\macro ctx   ( % )
+\macro heap  ( % # 40 + [ )
+\macro ret   ( ; )
+
+// Forth-style signed comparisons: -1 = TRUE, 0 = FALSE
+\macro lt    ( - # 63 > )
+\macro gt    ( x - # 63 > )
+
+// Standard `over` (a b -- a b a) as a fast 1-byte auto-hooked word
+\word over   ( % # 8 + [ # 8 - [ )
+
+// --- Bootstrap compile-time meta VM helpers ---
+// Inside meta_vm:
+//   heap_base + 0  : here (u64, current output byte offset)
+//   heap_base + 8  : out_ptr (heap_base + 64)
+//   heap_base + 64 : live output bytecode buffer
+// Hooks inside meta_vm:
+//   'C' : ( -- here )          current output offset
+//   'P' : ( val off -- )       patch output[off] = val
+//   'E' : ( val -- )           emit byte val to output[here++]
+\meta_run (
+  \include("std.var")
+  j {->m_init}
+
+  :m_here
+    % # 40 + [ [ ;
+
+  :m_patch
+    % # 40 + [ # 64 + + ! ;
+
+  :m_emit
+    C d # 1 + % # 40 + [ ] P ;
+
+  :m_init
+    $ # {$ - 1 - m_here} -  # 'C' H
+    $ # {$ - 1 - m_patch} - # 'P' H
+    $ # {$ - 1 - m_emit} -  # 'E' H
+)
+
+// --- Structured self-modifying control flow (Forth IMMEDIATE words!) ---
+
+// `if`: runtime TOS is Forth bool (-1 = TRUE enter, 0 = FALSE skip).
+// Emits: `# 0 # 1 - ^ # <len> & # 1 m j 0` and pushes (patch_off, body_start) on meta stack.
+\meta if (
+  # '#' E # 0 E # '#' E # 1 E # '-' E # '^' E
+  # '#' E
+  C            // patch_off (where body_len will be patched)
+  # 0 E        // placeholder len
+  # '&' E
+  # '#' E # 1 E
+  # 'm' E
+  # 'j' E # 0 E
+  C            // body_start
+)
+
+// `else`: emits `j 0`, backpatches `if` to jump right after `j 0`, pushes (else_patch, else_start).
+\meta else (
+  # 'j' E # 0 E
+  C x - x P    // patch if_patch = here - if_body_start
+  C # 1 - C    // push (else_patch, else_body_start)
+)
+
+// `then`: backpatches `if` or `else` offset byte with `here - body_start`.
+\meta then (
+  C x - x P
+)
+
+// `begin`: marks loop header by pushing `here` onto the compile-time stack.
+\meta begin (
+  C
+)
+
+// `while`: mid-loop condition test (Forth `begin <cond> while <body> repeat`).
+// Runtime TOS is Forth bool (-1 = TRUE continue into body, 0 = FALSE exit past repeat).
+// Identical bytecode to `if`; pushes (patch_off, body_start) above `loop_start` on meta stack.
+\meta while (
+  # '#' E # 0 E # '#' E # 1 E # '-' E # '^' E
+  # '#' E
+  C            // patch_off
+  # 0 E        // placeholder len
+  # '&' E
+  # '#' E # 1 E
+  # 'm' E
+  # 'j' E # 0 E
+  C            // body_start
+)
+
+// `repeat`: emits static unconditional `j <rel8>` back to `begin` and backpatches `while`!
+// Meta stack on entry: ( loop_start, patch_off, body_start )
+\meta repeat (
+  // Save patch_off and body_start in heap[16] and heap[24] (meta_vm scratch below out_buf at +64)
+  % # 40 + [ # 24 + ]          // heap[24] = body_start
+  % # 40 + [ # 16 + ]          // heap[16] = patch_off
+  // Top of meta stack is now `loop_start`! Emit `j <rel8>` where rel8 = loop_start - (here + 2)
+  # 'j' E
+  C # 1 + - # 255 & E          // rel8 = loop_start - (here_of_rel + 1)
+  // Backpatch `while`'s length byte with `here - body_start`
+  C % # 40 + [ # 24 + [ -      // len = here - body_start
+  % # 40 + [ # 16 + [ P        // output[patch_off] = len
+)
+
+// `until`: runtime TOS is exit mask (-1 = exit loop, 0 = keep looping).
+// Emits self-modifying back-edge `# 255 ^ # <rel8> & # 1 m j 0`.
+\meta until (
+  # '#' E # 255 E # '^' E
+  # '#' E
+  C # 7 + - # 255 & E
+  # '&' E # '#' E # 1 E # 'm' E # 'j' E # 0 E
+)
+
+// `cnt_dec_until`: follows `# <N>` inside a `begin ... # <N> cnt_dec_until` loop.
+// Mutates the `<N>` literal byte in-place (N -> N-1 -> ... -> 0) and loops until 0!
+// Emits exact Idiom B bytecode recognized by the 4x unrolled x86-64 JIT.
+\meta cnt_dec_until (
+  // Decrement literal byte at (C - 1) in-place: `# 1 - d # 0 # 11 - m`
+  # '#' E # 1 E # '-' E # 'd' E
+  # '#' E # 0 E # '#' E # 11 E # '-' E # 'm' E
+  // Exit mask: `# 1 - # 63 >` (-1 when new count == 0, else 0)
+  # '#' E # 1 E # '-' E # '#' E # 63 E # '>' E
+  // Self-modifying back-edge to `begin`: `# 255 ^ # <rel8> & # 1 m j 0`
+  # '#' E # 255 E # '^' E
+  # '#' E
+  C # 7 + - # 255 & E
+  # '&' E # '#' E # 1 E # 'm' E # 'j' E # 0 E
+)

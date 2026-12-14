@@ -1,0 +1,9 @@
+// Lesson 8 Exercise: Raw C FFI via `~`
+// TODO:
+//   1. handle = dlopen(0)          -> # 0 # 6 ~
+//   2. fn_ptr = dlsym(handle, "labs\0")
+//   3. call labs(-42) via ccall (# 8 ~) and leave 42 on the stack!
+\include("../../examples/std.var")
+
+# 0
+;

@@ -1,0 +1,21 @@
+// Lesson 3 Solution: Branchless self-modifying max(a, b) via `m` + `j 0`
+\include("../../examples/std.var")
+
+# 17 # 42 // INPUTS
+
+// Save (a, b) in heap[0] and heap[8] so we can compare while keeping both on stack
+% # 40 + [ # 8 + ]              // heap[8] = b
+% # 40 + [ ]                    // heap[0] = a
+% # 40 + [ [                    // ( a )
+% # 40 + [ # 8 + [              // ( a, b )
+
+// mask = (a - b) >> 63 -> -1 if a < b (skip 'x'), 0 if a >= b (execute 'x')
+% # 40 + [ [ % # 40 + [ # 8 + [ - # 63 >
+# {end - body} &
+# 1 m
+j 0
+:body
+  x
+:end
+x p                             // drop smaller value -> leaves max(a, b)
+;

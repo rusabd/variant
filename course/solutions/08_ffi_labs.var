@@ -1,0 +1,10 @@
+// Lesson 8 Solution: Call libc labs(-42) via raw C FFI (~6, ~7, ~8)
+\include("../../examples/std.var")
+
+# 0 # 6 ~                       // handle = dlopen(NULL)
+S 5 "labs\0" p                  // ( handle, "labs" )
+# 7 ~                           // ( fn_ptr )
+# 0 # 42 -                      // ( fn_ptr, -42 )
+x # 1 x                         // ( -42, nargs=1, fn_ptr )
+# 8 ~                           // labs(-42) -> 42
+;

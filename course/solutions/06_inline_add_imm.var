@@ -1,0 +1,15 @@
+// Lesson 6 Solution: 1-byte macro 'K <u8>' via return-address patching
+\include("../../examples/std.var")
+
+j {->main}
+
+:add_imm
+  % [ [ @                       // read inline byte at *rp
+  +                             // add to TOS
+  % [ [ # 1 + % [ ]             // advance *rp past the inline byte
+  ;
+
+:main
+  $ # {$ - 1 - add_imm} - # 'K' H
+  # 30 K 12
+;

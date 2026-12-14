@@ -1,0 +1,62 @@
+// Shootout Benchmark 1: nsieve (Sieve of Eratosthenes)
+// Computes nsieve(10000<<8) + nsieve(10000<<7) + nsieve(10000<<6) using raw mmap memory (~3/~4).
+\include("../../examples/forth.var")
+
+// Make `hp` a 1-byte word pushing heap_base (5 bytes -> 1 byte per use!)
+\word hp ( % # 40 + [ )
+
+// Scratch globals in heap[0..40]:
+//   hp + 0  : flags (raw mmap ptr)
+//   hp + 8  : end   (flags + m)
+//   hp + 16 : count (prime count)
+//   hp + 24 : i     (stride / outer index)
+//   hp + 32 : m     (size in bytes for munmap)
+\macro G_FLAGS ( hp )
+\macro G_END   ( hp # 8 add )
+\macro G_CNT   ( hp # 16 add )
+\macro G_I     ( hp # 24 add )
+\macro G_M     ( hp # 32 add )
+
+// Inner marking loop: steps raw pointer `ptr = flags + 2*i` by stride `i` while `ptr < end`
+\word mark_multiples (
+  G_FLAGS ld64 G_I ld64 dup add add     // ( ptr = flags + 2*i )
+  dup G_END ld64 lt if
+    begin
+      # 1 over st8                      // *ptr = 1
+      G_I ld64 add                      // ptr += i
+      dup G_END ld64 lt not             // exit when !(ptr < end)
+    until
+  then
+  drop
+)
+
+// Outer loop: scan i = 2..m
+\word sieve_loop (
+  begin
+    G_FLAGS ld64 G_I ld64 add ld8       // flags[i]
+    # 1 lt if                           // if flags[i] == 0 (prime!)
+      G_CNT ld64 # 1 add G_CNT st64     // count++
+      mark_multiples
+    then
+    G_I ld64 # 1 add dup G_I st64       // i++
+    G_M ld64 lt not                     // exit when !(i < m)
+  until
+)
+
+// nsieve(m): ( m -- count )
+\word nsieve (
+  dup G_M st64                          // G_M = m
+  dup # 3 ~ dup G_FLAGS st64            // flags = mmap(m) (zeroed: 0 = prime)
+  add G_END st64                        // G_END = flags + m
+  # 0 G_CNT st64                        // count = 0
+  # 2 G_I st64                          // i = 2
+  sieve_loop
+  G_FLAGS ld64 G_M ld64 # 4 ~ drop      // munmap(flags, m)
+  G_CNT ld64
+)
+
+// Run Shootout n=8: m = 2560000, 1280000, 640000; leave total prime sum on stack
+L {{2560000}} nsieve
+L {{1280000}} nsieve add
+L {{640000}}  nsieve add
+;

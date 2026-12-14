@@ -1,0 +1,20 @@
+// Lesson 7 Exercise: Viral Polymorphism & Closures
+// TODO:
+//   1. Use `v` with key 0x33 to clone & decrypt `:tpl` into `heap_base`.
+//   2. Patch the literal byte at `heap_base + 1` to 25 using `!`.
+//   3. Hook `heap_base` into opcode `'Q'` using `H`.
+//   4. Execute `# 17 Q` -> 42.
+\include("../../examples/std.var")
+
+j {->main}
+
+:tpl
+\xor(0x33) (
+  # 0 + ;
+)
+:tpl_end
+
+:main
+  // TODO
+  # 0
+;

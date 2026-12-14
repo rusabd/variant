@@ -1,0 +1,55 @@
+// Variant Standard Extension Bootstrap
+// Hooks 1-byte opcodes into IVT:
+//   '+' : ( a b -- a+b )                  addition
+//   '<' : ( a n -- a<<n )                 left shift
+//   'H' : ( code_ptr op -- )              hook opcode into IVT
+//   '?' : ( mask -- ) ? <len> <body...>   skip <len> bytes if mask == -1
+//   'L' : ( -- u64 ) L {{val}}            inline 64-bit literal
+//   'S' : ( -- ptr len ) S <len> "..."    inline length-prefixed string
+
+j {->std_install}
+
+// '+' (5 bytes): a - (0 - b)
+:std_add
+  # 0 x - - ;
+
+// '<' (5 bytes): a >> (0 - n)
+:std_shl
+  # 0 x - > ;
+
+// 'H' (11 bytes): ivt[op] = code_ptr (requires '+' and '<')
+:std_hook
+  # 3 < # 64 + % + ] ;
+
+// '?' (16 bytes): if mask == -1 skip <len> bytes via return-address patching
+:std_if
+  % [ [ @ & # 1 + % [ [ + % [ ] ;
+
+// 'L' (14 bytes): push inline 8-byte little-endian u64
+:std_lit64
+  % [ [ d [ x # 8 + % [ ] ;
+
+// 'S' (22 bytes): push (ptr, len) of inline length-prefixed string
+:std_str
+  % [ [ # 1 + % [ [ @ d # 1 + % [ [ + % [ ] ;
+
+:std_install
+  // 1. Bootstrap '+' (0x2B = 43): slot = ctx + 64 + 43*8 = ctx + 408 = ctx + (51 << 3)
+  $ # {$ - 1 - std_add} -
+  % # 0 # 51 # 0 # 3 - > - -
+  ]
+
+  // 2. Bootstrap '<' (0x3C = 60): slot = ctx + 64 + 60*8 = ctx + 544 = ctx + (68 << 3)
+  $ # {$ - 1 - std_shl} -
+  % # 68 # 0 # 3 - > +
+  ]
+
+  // 3. Bootstrap 'H' (0x48 = 72): slot = ctx + 64 + 72*8
+  $ # {$ - 1 - std_hook} -
+  # 'H' # 3 < # 64 + % +
+  ]
+
+  // 4. Hook '?' 'L' 'S' cleanly using 'H'
+  $ # {$ - 1 - std_if} -    # '?' H
+  $ # {$ - 1 - std_lit64} - # 'L' H
+  $ # {$ - 1 - std_str} -   # 'S' H

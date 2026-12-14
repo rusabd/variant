@@ -1,0 +1,9 @@
+// Lesson 4 Exercise: Inline Mutable State & Self-Modifying Loops
+// TODO: Start with `# 1` on the stack and double it (`d +`) 10 times using an
+// inline self-modifying counter (`# :cnt 10`) and a mutated `j :jmp_off 0` loop.
+// Expected result: 2^10 = 1024
+\include("../../examples/std.var")
+
+# 1
+// TODO: write your self-modifying 10-iteration doubling loop here
+;

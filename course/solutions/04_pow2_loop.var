@@ -1,0 +1,14 @@
+// Lesson 4 Solution: 2^10 = 1024 via inline counter & self-modifying loop jump
+\include("../../examples/std.var")
+
+# 1                             // acc = 1
+:loop
+  d +                           // acc *= 2
+  # :cnt 10 # 1 - d             // ( acc, n-1, n-1 )
+  # 0 # {$ + 3 - cnt} - m       // mutate :cnt in-place
+  # 1 - # 63 >                  // -1 when n-1 == 0 (after 10 iterations), else 0
+  # 255 ^
+  # {(loop - (jmp_off + 1)) & 255} &
+  # {jmp_off - ($ + 2)} m
+  j :jmp_off 0
+;

@@ -1,0 +1,11 @@
+// Lesson 3 Exercise: Self-Modifying `if`
+// TODO: Compute max(a, b) from the two values pushed on the INPUTS line below,
+// using a self-modifying `m` + `j 0` branch (do NOT use `?`).
+// Keep the `// INPUTS` marker on the input line so verify.py can test multiple pairs!
+\include("../../examples/std.var")
+
+# 17 # 42 // INPUTS
+
+// TODO: replace the line below with your self-modifying max(a, b)
+p
+;

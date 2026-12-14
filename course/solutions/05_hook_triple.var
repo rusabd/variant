@@ -1,0 +1,12 @@
+// Lesson 5 Solution: Hook 'T' (triple: 3*x) via IVT & delta-offset '$'
+\include("../../examples/std.var")
+
+j {->main}
+
+:triple
+  d d + + ;
+
+:main
+  $ # {$ - 1 - triple} - # 'T' H
+  # 14 T
+;

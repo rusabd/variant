@@ -1,0 +1,9 @@
+// Lesson 1 Exercise: Stack & Core Primitives (no \include!)
+// TODO: Compute ((12 + 30) << 2) ^ 0xFF and leave 87 on the stack.
+// Hints:
+//   - Addition: a + b  ==  a - (0 - b)  ->  # 0 x - -
+//   - Left shift by 2:  # 0 # 2 - >
+//   - XOR with 0xFF:    # 0xFF ^
+
+# 0
+;

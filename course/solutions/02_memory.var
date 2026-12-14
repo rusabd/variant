@@ -1,0 +1,11 @@
+// Lesson 2 Solution: Raw 64-bit store, byte-1 patch, 64-bit reload
+\include("../../examples/std.var")
+
+L {{0x0102030405060708}}
+% # 40 + [ ]           // store u64 at heap_base
+
+# 0xFF
+% # 40 + [ # 1 + !     // patch byte 1 -> 0xFF
+
+% # 40 + [ [           // load u64 -> 0x010203040506FF08
+;

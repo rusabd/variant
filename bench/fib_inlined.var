@@ -1,0 +1,26 @@
+// Benchmark: 100,000 x fib(92) with inlined core ops (zero IVT calls in inner loop)
+\include("../examples/std.var")
+
+L {{100000}} % # 40 + [ ]
+# 0
+:bench_loop
+  # 92 # {cnt - ($ + 2)} m
+  # 0 # 1
+:fib_loop
+  x % # 0 # 8 - - [ # 8 - [ # 0 x - -
+  # :cnt 92 # 1 - d # 0 # {$ + 3 - cnt} - m
+  # 1 - # 63 >
+  # 255 ^
+  # {(fib_loop - (fjmp + 1)) & 255} &
+  # {fjmp - ($ + 2)} m
+  j :fjmp 0
+  p
+  # 0 x - -
+
+  % # 40 + [ [ # 1 - d % # 40 + [ ]
+  # 1 - # 63 >
+  # 255 ^
+  # {(bench_loop - (bjmp + 1)) & 255} &
+  # {bjmp - ($ + 2)} m
+  j :bjmp 0
+;

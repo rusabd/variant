@@ -1,0 +1,17 @@
+// Lesson 6 Exercise: Return-Address Patching Macros
+// TODO:
+//   1. Implement `:add_imm` so `K <u8>` reads the inline byte at `*rp`,
+//      adds it to TOS, advances `*rp` by 1, and returns.
+//   2. Hook `:add_imm` into `'K'` and run `# 30 K 12` -> 42.
+\include("../../examples/std.var")
+
+j {->main}
+
+:add_imm
+  // TODO: read inline byte via `% [ [ @`, add to TOS, patch `*rp += 1`, return
+  ;
+
+:main
+  $ # {$ - 1 - add_imm} - # 'K' H
+  # 30 K 12
+;

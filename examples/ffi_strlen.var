@@ -1,0 +1,17 @@
+// Raw C FFI via '~': resolve libc `strlen` using dlopen(0) + dlsym + ccall
+// Leaves 13 (strlen("Hello, C FFI!")) on the stack.
+\include("std.var")
+
+// 1. handle = dlopen(NULL)
+# 0 # 6 ~                     // ( handle )
+
+// 2. fn_ptr = dlsym(handle, "strlen\0")
+S 7 "strlen\0" p              // ( handle sym_ptr )
+# 7 ~                         // ( fn_ptr )
+
+// 3. res = ccall(str_ptr, nargs=1, fn_ptr)
+S 14 "Hello, C FFI!\0" p      // ( fn_ptr str_ptr )
+x                             // ( str_ptr fn_ptr )
+# 1 x                         // ( str_ptr 1 fn_ptr )
+# 8 ~                         // ( 13 )
+;

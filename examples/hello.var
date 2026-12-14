@@ -1,0 +1,8 @@
+// Hello World using std.var inline string extension 'S' and POSIX write trap (~2)
+\include("std.var")
+
+# 1                           // fd = 1 (stdout)
+S 20 "Hello from Variant!\n"  // pushes (ptr, 20)
+# 2 ~                         // write(1, ptr, 20)
+p                             // drop bytes written
+;

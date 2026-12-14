@@ -1,0 +1,10 @@
+[package]
+name = "variant-core"
+version = "0.1.0"
+edition = "2021"
+description = "Pure, safe, formally verifiable core semantics for the Variant VM and JIT"
+
+[dependencies]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(hax)', 'cfg(hax_backend_lean)'] }

@@ -1,0 +1,26 @@
+// Self-modifying loop + inline mutable counter (no variables, no conditional jump op!)
+// Computes sum(1..=10) = 55 on the data stack.
+\include("std.var")
+
+# 0                                   // acc = 0
+
+:loop
+  // 1. Inline mutable counter: literal byte at :counter mutates in-place (1 -> 2 -> ... -> 11)
+  # :counter 1                        // ( acc i )
+  d # 1 +                             // ( acc i i+1 )
+  # 0 # {$ + 3 - counter} -           // signed negative offset back to :counter
+  m                                   // overwrite :counter byte in-place!
+
+  // 2. Branchless condition mask: (9 - i) >> 63 -> 0 while i < 10, -1 when i == 10
+  d # 9 x - # 63 >                    // ( acc i mask )
+
+  // 3. Self-modifying loop jump: patch :jmp_off to {->loop} if mask==0, else 0 (fall through)
+  # 255 ^                             // 0 -> 0xFF, -1 -> 0xFFFF...FF00
+  # {(loop - (jmp_off + 1)) & 255} &  // mask==0 -> loop_rel8, mask==-1 -> 0
+  # {jmp_off - ($ + 2)}               // offset forward from post-'m' IP to :jmp_off
+  m                                   // mutate jump immediate byte!
+
+  // 4. Accumulate and execute the mutated jump
+  +                                   // ( acc+i )
+  j :jmp_off 0                        // loops back while i < 10, falls through on i == 10
+;

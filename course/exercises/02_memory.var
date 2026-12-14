@@ -1,0 +1,10 @@
+// Lesson 2 Exercise: Raw Memory & VmCtx
+// TODO:
+//   1. Store 0x0102030405060708 (64-bit) at heap_base (% # 40 + [).
+//   2. Overwrite byte 1 (heap_base + 1) with 0xFF using '!'.
+//   3. Read the 64-bit word back from heap_base using '['.
+// Expected result: 0x010203040506FF08
+\include("../../examples/std.var")
+
+# 0
+;

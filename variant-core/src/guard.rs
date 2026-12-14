@@ -1,0 +1,119 @@
+/// Pure, verifiable store-guard and address-disjointness logic used by `variant::jit`.
+
+/// Byte size of `VmCtx` (`rp`..`ivt[256]`), matching `std::mem::size_of::<VmCtx>()`.
+/// Header (`rp`, `sp`, bases, heap_size, reserved) is bytes `0..64`; `ivt[256]` is bytes `64..2112`.
+pub const VMCTX_SIZE: u64 = 2112;
+pub const VMCTX_HEADER_SIZE: u64 = 24;
+pub const VMCTX_IVT_OFFSET: u64 = 64;
+pub const VMCTX_IVT_SIZE: u64 = 2048;
+
+/// Unified single-range unsigned wraparound check for an unaligned store of `width` bytes
+/// at `addr` against a protected region `[base, base + size)`.
+///
+/// Returns `true` iff `[addr, addr + width)` could overlap `[base, base + size)`
+/// (assuming `width >= 1`, `size + width - 1 < 2^64`, and no 64-bit address-space wraparound
+/// of either interval).
+#[inline(always)]
+pub fn store_may_overlap_region(addr: u64, width: u64, base: u64, size: u64) -> bool {
+    let w_minus_1 = width.wrapping_sub(1);
+    let end_addr = addr.wrapping_add(w_minus_1);
+    let rel = end_addr.wrapping_sub(base);
+    rel < size.wrapping_add(w_minus_1)
+}
+
+/// Unified `VmCtx` store guard: covers BOTH the `VmCtx` header (`[ctx, ctx + 24)`)
+/// AND the full 256-entry IVT (`[ctx + 64, ctx + 2112)`) in one single unsigned compare.
+#[inline(always)]
+pub fn store_may_overlap_vmctx(addr: u64, width: u64, ctx_base: u64) -> bool {
+    store_may_overlap_region(addr, width, ctx_base, VMCTX_SIZE)
+}
+
+/// Guard-free proven-heap store check: returns `true` iff storing `width` bytes at
+/// `heap_base + off` stays strictly inside `[heap_base, heap_base + heap_size)` while
+/// `heap_has_code == false`.
+#[inline(always)]
+pub fn is_guard_free_heap_store(
+    off: u64,
+    width: u64,
+    heap_size: u64,
+    heap_has_code: bool,
+) -> bool {
+    !heap_has_code && width <= heap_size && off <= heap_size - width
+}
+
+/// Half-open interval disjointness check: returns `true` iff `[lo, hi)` is
+/// guaranteed disjoint from `[base, base + size)` (assuming `lo <= hi` and
+/// `base + size <= 2^64`).
+#[inline(always)]
+pub fn interval_disjoint(lo: u64, hi: u64, base: u64, size: u64) -> bool {
+    hi <= base || lo >= base.wrapping_add(size)
+}
+
+/// Maximum safe span/stride (`1 GiB`) used to guarantee zero 64-bit signed or
+/// unsigned wraparound in loop-invariant hoisted pointer loops.
+pub const MAX_HOIST_SPAN: u64 = 0x4000_0000;
+
+/// Pre-header safety guard for a hoisted strided byte-fill loop:
+/// `ptr` starts at `ptr0`, increments by `stride`, while `(ptr - end) as i64 < 0`.
+/// When this returns `true`, every byte written lies in `[ptr0, end)`, is strictly
+/// disjoint from `VmCtx` and `code_arena`, and unsigned `ptr < end` is bit-exact
+/// with signed `(ptr - end) < 0`.
+#[inline(always)]
+pub fn strided_loop_guard(
+    ptr0: u64,
+    end: u64,
+    stride: u64,
+    ctx_base: u64,
+    code_base: u64,
+    code_size: u64,
+    heap_has_code: bool,
+) -> bool {
+    !heap_has_code
+        && stride >= 1
+        && stride <= MAX_HOIST_SPAN
+        && ptr0 < end
+        && (end - ptr0) <= MAX_HOIST_SPAN
+        && end <= u64::MAX - MAX_HOIST_SPAN
+        && interval_disjoint(ptr0, end, ctx_base, VMCTX_SIZE)
+        && interval_disjoint(ptr0, end, code_base, code_size)
+}
+
+/// Pre-header safety guard for a hoisted two-pointer byte-swap loop (`rev_prefix`):
+/// `lo` increments by 1, `hi` decrements by 1, while `(lo - hi) as i64 < 0`.
+/// When this returns `true`, every byte read/written lies in `[lo, hi]`, is strictly
+/// disjoint from `VmCtx` and `code_arena`, and unsigned `lo < hi` is bit-exact
+/// with signed `(lo - hi) < 0`.
+#[inline(always)]
+pub fn two_ptr_swap_guard(
+    lo: u64,
+    hi: u64,
+    ctx_base: u64,
+    code_base: u64,
+    code_size: u64,
+    heap_has_code: bool,
+) -> bool {
+    !heap_has_code
+        && lo < hi
+        && (hi - lo) <= MAX_HOIST_SPAN
+        && hi < u64::MAX
+        && interval_disjoint(lo, hi + 1, ctx_base, VMCTX_SIZE)
+        && interval_disjoint(lo, hi + 1, code_base, code_size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_unaligned_overlap_boundaries() {
+        let base = 0x10000u64;
+        // 8-byte store starting at base - 8 touches [base-8, base-1]: disjoint
+        assert!(!store_may_overlap_vmctx(base - 8, 8, base));
+        // 8-byte store starting at base - 7 touches base: overlaps!
+        assert!(store_may_overlap_vmctx(base - 7, 8, base));
+        // 8-byte store at last byte of VmCtx (base + 2111): overlaps!
+        assert!(store_may_overlap_vmctx(base + VMCTX_SIZE - 1, 8, base));
+        // 8-byte store at base + 2112: disjoint!
+        assert!(!store_may_overlap_vmctx(base + VMCTX_SIZE, 8, base));
+    }
+}

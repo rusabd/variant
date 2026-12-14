@@ -1,0 +1,634 @@
+use std::mem::offset_of;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::io::Write;
+
+use variant::asm::{assemble_file, assemble_str};
+#[cfg(target_arch = "x86_64")]
+use variant::jit::JitEngine;
+use variant::vm::{HaltReason, Vm, VmCtx};
+
+fn run_var(src: &str) -> (Vm, HaltReason) {
+    let mut bytes = assemble_str(src, Some(Path::new("examples"))).expect("assemble failed");
+    bytes.push(b';');
+    let mut vm = Vm::new();
+    let res = vm.load_and_run(&bytes).expect("load_and_run failed");
+    (vm, res)
+}
+
+#[test]
+fn vmctx_offsets_match_spec() {
+    assert_eq!(offset_of!(VmCtx, rp), 0);
+    assert_eq!(offset_of!(VmCtx, sp), 8);
+    assert_eq!(offset_of!(VmCtx, rstack_base), 16);
+    assert_eq!(offset_of!(VmCtx, dstack_base), 24);
+    assert_eq!(offset_of!(VmCtx, code_base), 32);
+    assert_eq!(offset_of!(VmCtx, heap_base), 40);
+    assert_eq!(offset_of!(VmCtx, heap_size), 48);
+    assert_eq!(offset_of!(VmCtx, ivt), 64);
+}
+
+#[test]
+fn core_arithmetic_and_shifts() {
+    // 10 - 3 = 7
+    let (_, res) = run_var("# 10 # 3 -");
+    assert_eq!(res, HaltReason::Returned(Some(7)));
+
+    // Wrapping sub: 3 - 10 = -7; arithmetic right shift by 63 -> -1 (u64::MAX)
+    let (_, res) = run_var("# 3 # 10 - # 63 >");
+    assert_eq!(res, HaltReason::Returned(Some(u64::MAX)));
+
+    // Non-negative >> 63 -> 0
+    let (_, res) = run_var("# 10 # 3 - # 63 >");
+    assert_eq!(res, HaltReason::Returned(Some(0)));
+
+    // Right shift saturation >= 64
+    let (_, res) = run_var("# 0 # 1 - # 100 >");
+    assert_eq!(res, HaltReason::Returned(Some(u64::MAX)));
+
+    // Negative shift count = left shift: 1 << 8 = 256
+    let (_, res) = run_var("# 1 # 0 # 8 - >");
+    assert_eq!(res, HaltReason::Returned(Some(256)));
+
+    // Left shift >= 64 -> 0
+    let (_, res) = run_var("# 1 # 0 # 64 - >");
+    assert_eq!(res, HaltReason::Returned(Some(0)));
+
+    // XOR & AND
+    let (_, res) = run_var("# 0xF0 # 0xAA ^ # 0x0F &");
+    assert_eq!(res, HaltReason::Returned(Some(0x0A)));
+}
+
+#[test]
+fn raw_unaligned_memory_access() {
+    let (vm, res) = run_var(
+        r#"
+        \include("std.var")
+        // Write 64-bit value at unaligned heap_base + 3 and read it back
+        L {{0x1122334455667788}}
+        % # 40 + [ # 3 +
+        ]
+        % # 40 + [ # 3 +
+        [
+        "#,
+    );
+    assert_eq!(res, HaltReason::Returned(Some(0x1122_3344_5566_7788)));
+    // Verify low byte at heap_base + 3 via raw host pointer
+    let b = unsafe { *vm.ctx.heap_base.add(3) };
+    assert_eq!(b, 0x88);
+}
+
+#[test]
+fn viral_copy_xor_overlap_modes() {
+    // Test in-place XOR, non-overlapping copy-XOR, overlapping forward & backward
+    let (vm, res) = run_var(
+        r#"
+        \include("std.var")
+        // Write "ABCDEF" at heap_base + 0
+        S 6 "ABCDEF" p             // ( str_ptr )
+        % # 40 + [                 // ( str_ptr, heap )
+        # 6 # 0 v                  // plain memmove: heap[0..6] = "ABCDEF"
+
+        // Overlapping forward copy-XOR: heap[0..4] -> heap[2..6] with key 0x00 (memmove)
+        % # 40 + [ d # 2 + # 4 # 0 v
+        // heap[0..6] is now "ABABCD"
+
+        // Copy heap[0..6] -> heap[16..22] with key 0x20 (ASCII case flip!)
+        % # 40 + [ d # 16 + # 6 # 0x20 v
+        // heap[16..22] is now "ababcd"
+
+        // Overlapping forward with non-zero key: heap[16..20] -> heap[18..22] with key 0x20
+        // "abab" ^ 0x20 = "ABAB" -> heap[16..22] becomes "abABAB"
+        % # 40 + [ # 16 + d # 2 + # 4 # 0x20 v
+
+        // In-place XOR heap[16..22] with 0x20 -> "ABabab"
+        % # 40 + [ # 16 + d # 6 # 0x20 v
+
+        // Overlapping backward with non-zero key: heap[18..22] ("abab") -> heap[16..20] with 0x20 -> "ABABab"
+        % # 40 + [ # 18 + % # 40 + [ # 16 + # 4 # 0x20 v
+        "#,
+    );
+    assert_eq!(res, HaltReason::Returned(None));
+    let slice = unsafe { std::slice::from_raw_parts(vm.ctx.heap_base.add(16), 6) };
+    assert_eq!(slice, b"ABABab");
+}
+
+#[test]
+fn assembler_golfed_and_directives() {
+    // 1:1 golfed '?' macro
+    let bytes = assemble_str("%[[@&#1+%[[+%[];", None).unwrap();
+    assert_eq!(
+        bytes,
+        vec![
+            0x25, 0x5b, 0x5b, 0x40, 0x26, 0x23, 0x01, 0x2b, 0x25, 0x5b, 0x5b, 0x2b, 0x25, 0x5b,
+            0x5d, 0x3b
+        ]
+    );
+
+    // Negative signed byte vs Sub opcode
+    let bytes = assemble_str("j-5 #10 #3 -", None).unwrap();
+    assert_eq!(bytes, vec![b'j', (-5i8) as u8, b'#', 10, b'#', 3, b'-']);
+
+    // \xor + \pad + \align
+    let bytes = assemble_str("\\xor(0x5A) ( # 1 ) \\pad(2) \\align(8)", None).unwrap();
+    assert_eq!(bytes.len(), 8);
+    assert_eq!(bytes[0], b'#' ^ 0x5A);
+    assert_eq!(bytes[1], 1 ^ 0x5A);
+    assert_eq!(&bytes[2..], &[0, 0, 0, 0, 0, 0]);
+
+    // Error cases
+    assert!(assemble_str(":a :a", None).is_err());
+    assert!(assemble_str("{missing}", None).is_err());
+    assert!(assemble_str("{300}", None).is_err());
+    assert!(assemble_str("256", None).is_err());
+}
+
+#[test]
+fn std_if_macro_taken_and_skipped() {
+    // mask == 0 -> enter body -> pushes 99
+    let (_, res) = run_var(
+        r#"
+        \include("std.var")
+        # 1
+        # 0 ? {end - body}
+        :body
+          p # 99
+        :end
+        "#,
+    );
+    assert_eq!(res, HaltReason::Returned(Some(99)));
+
+    // mask == -1 -> skip body -> keeps 1
+    let (_, res) = run_var(
+        r#"
+        \include("std.var")
+        # 1
+        # 0 # 1 - ? {end - body}
+        :body
+          p # 99
+        :end
+        "#,
+    );
+    assert_eq!(res, HaltReason::Returned(Some(1)));
+}
+
+#[test]
+fn example_if_loop_computes_55() {
+    let mut bytes = assemble_file(Path::new("examples/if_loop.var")).unwrap();
+    bytes.push(b';');
+    let mut vm = Vm::new();
+    let res = vm.load_and_run(&bytes).unwrap();
+    assert_eq!(res, HaltReason::Returned(Some(55)));
+}
+
+#[test]
+fn example_poly_executes_and_reencrypts() {
+    let bytes = assemble_file(Path::new("examples/poly.var")).unwrap();
+    let mut run_bytes = bytes.clone();
+    run_bytes.push(b';');
+    let mut vm = Vm::new();
+    let res = vm.load_and_run(&run_bytes).unwrap();
+    assert_eq!(res, HaltReason::Returned(Some(42)));
+
+    // Confirm memory matches the original encrypted binary image after re-encryption!
+    let live = unsafe { std::slice::from_raw_parts(vm.ctx.code_base, bytes.len()) };
+    assert_eq!(live, bytes.as_slice());
+}
+
+#[test]
+fn example_closure_clones_and_mutates() {
+    let mut bytes = assemble_file(Path::new("examples/closure.var")).unwrap();
+    bytes.push(b';');
+    let mut vm = Vm::new();
+    let res = vm.load_and_run(&bytes).unwrap();
+    assert_eq!(res, HaltReason::Returned(Some(150)));
+}
+
+#[test]
+fn core_opcode_hooking_and_chaining() {
+    // Relocate PRIM_STORE8 (7) to 'W', hook '!' to add +1 to every stored byte, then chain to 'W'!
+    let (vm, res) = run_var(
+        r#"
+        \include("std.var")
+        j {->main}
+
+        // Wrapper for '!': ( val addr -- ) -> stores (val + 1) using relocated primitive 'W'
+        :store_hook
+          x # 1 + x W ;
+
+        :main
+          // Move primitive ID 7 (STORE8) to IVT['W']
+          # 7 # 'W' H
+          // Hook '!' to :store_hook
+          $ # {$ - 1 - store_hook} - # '!' H
+          // Now use '!' normally: stores 41, hook turns it into 42!
+          # 41 % # 40 + [ !
+          % # 40 + [ @
+        "#,
+    );
+    assert_eq!(res, HaltReason::Returned(Some(42)));
+    assert_eq!(unsafe { *vm.ctx.heap_base }, 42);
+}
+
+#[test]
+fn raw_c_ffi_strlen_and_mmap() {
+    let mut bytes = assemble_file(Path::new("examples/ffi_strlen.var")).unwrap();
+    bytes.push(b';');
+    let mut vm = Vm::new();
+    let res = vm.load_and_run(&bytes).unwrap();
+    assert_eq!(res, HaltReason::Returned(Some(13)));
+
+    // Test ~3 (alloc) and ~4 (free)
+    let (_, res) = run_var(
+        r#"
+        \include("std.var")
+        # 64 # 3 ~        // ptr = alloc(64)
+        d # 77 x !        // *ptr = 77
+        d @               // ( ptr 77 )
+        x # 64 # 4 ~      // ( 77 munmap_res )
+        p                 // ( 77 )
+        "#,
+    );
+    assert_eq!(res, HaltReason::Returned(Some(77)));
+}
+
+#[test]
+fn repl_persistent_state_and_hooks() {
+    let bin = env!("CARGO_BIN_EXE_variant");
+    let mut child = Command::new(bin)
+        .arg("repl")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn variant repl");
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "/load examples/std.var").unwrap();
+        // Define a new 1-byte opcode 'D' (double: d + ;) in the REPL and call it on the next line!
+        writeln!(stdin, "j {{->done}} :dbl d + ; :done $ # {{$ - 1 - dbl}} - # 'D' H").unwrap();
+        writeln!(stdin, "# 21 D").unwrap();
+        writeln!(stdin, "/stack").unwrap();
+        writeln!(stdin, "/ivt").unwrap();
+        writeln!(stdin, "/q").unwrap();
+    }
+
+    let output = child.wait_with_output().expect("wait failed");
+    assert!(
+        output.status.success(),
+        "repl failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("[1] 42 (0x2a)"), "stdout was:\n{}", stdout);
+    assert!(stdout.contains("'D' (0x44) -> HOOK"), "stdout was:\n{}", stdout);
+}
+
+#[test]
+fn cli_asm_and_raw_vbin_execution() {
+    let bin = env!("CARGO_BIN_EXE_variant");
+    let tmp_bin = std::env::temp_dir().join("variant_test_if_loop.vbin");
+
+    let status = Command::new(bin)
+        .args(["asm", "examples/if_loop.var", "-o"])
+        .arg(&tmp_bin)
+        .status()
+        .expect("asm failed");
+    assert!(status.success());
+
+    let out = Command::new(bin)
+        .arg("run")
+        .arg(&tmp_bin)
+        .arg("--stack")
+        .output()
+        .expect("run vbin failed");
+    let _ = std::fs::remove_file(&tmp_bin);
+
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("55"), "stdout was:\n{}", stdout);
+}
+
+#[test]
+fn example_fib_computes_exact_values() {
+    let mut bytes = assemble_file(Path::new("examples/fib.var")).unwrap();
+    bytes.push(b';');
+    let mut vm = Vm::new();
+    let res = vm.load_and_run(&bytes).unwrap();
+    assert_eq!(res, HaltReason::Returned(Some(12_586_269_025)));
+
+    // Verify F is re-entrant in the live VM across edge cases up to u64 max (fib(93))
+    let cases: &[(u8, u64)] = &[
+        (0, 0),
+        (1, 1),
+        (2, 1),
+        (10, 55),
+        (20, 6_765),
+        (50, 12_586_269_025),
+        (92, 7_540_113_804_746_346_429),
+        (93, 12_200_160_415_121_876_738),
+    ];
+    for &(n, expected) in cases {
+        let mut snippet = assemble_str(&format!("p # {} F", n), None).unwrap();
+        snippet.push(b';');
+        let r = vm.load_and_run(&snippet).unwrap();
+        assert_eq!(
+            r,
+            HaltReason::Returned(Some(expected)),
+            "fib({}) mismatch",
+            n
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn run_var_jit(src: &str) -> (Vm, JitEngine, HaltReason) {
+    let mut bytes = assemble_str(src, Some(Path::new("examples"))).expect("assemble failed");
+    bytes.push(b';');
+    let mut vm = Vm::new();
+    let entry = vm.load_chunk(&bytes).expect("load_chunk failed");
+    let mut jit = JitEngine::new(&mut vm);
+    let res = jit.run(&mut vm, entry);
+    (vm, jit, res)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn jit_matches_interpreter_on_all_examples() {
+    // 1. if_loop (self-modifying counter + mutated jump)
+    let mut bytes = assemble_file(Path::new("examples/if_loop.var")).unwrap();
+    bytes.push(b';');
+    let mut vm = Vm::new();
+    let entry = vm.load_chunk(&bytes).unwrap();
+    let mut jit = JitEngine::new(&mut vm);
+    assert_eq!(jit.run(&mut vm, entry), HaltReason::Returned(Some(55)));
+
+    // 2. poly (polymorphic decrypt + execute + re-encrypt)
+    let orig = assemble_file(Path::new("examples/poly.var")).unwrap();
+    let mut bytes = orig.clone();
+    bytes.push(b';');
+    let mut vm = Vm::new();
+    let entry = vm.load_chunk(&bytes).unwrap();
+    let mut jit = JitEngine::new(&mut vm);
+    assert_eq!(jit.run(&mut vm, entry), HaltReason::Returned(Some(42)));
+    let live = unsafe { std::slice::from_raw_parts(vm.ctx.code_base, orig.len()) };
+    assert_eq!(live, orig.as_slice());
+
+    // 3. closure (viral template cloning into heap_base + literal patching + IVT hook)
+    let mut bytes = assemble_file(Path::new("examples/closure.var")).unwrap();
+    bytes.push(b';');
+    let mut vm = Vm::new();
+    let entry = vm.load_chunk(&bytes).unwrap();
+    let mut jit = JitEngine::new(&mut vm);
+    assert_eq!(jit.run(&mut vm, entry), HaltReason::Returned(Some(150)));
+
+    // 4. raw C FFI strlen
+    let mut bytes = assemble_file(Path::new("examples/ffi_strlen.var")).unwrap();
+    bytes.push(b';');
+    let mut vm = Vm::new();
+    let entry = vm.load_chunk(&bytes).unwrap();
+    let mut jit = JitEngine::new(&mut vm);
+    assert_eq!(jit.run(&mut vm, entry), HaltReason::Returned(Some(13)));
+
+    // 5. fib (with zero invalidations during repeated fib(93) calls!)
+    let mut bytes = assemble_file(Path::new("examples/fib.var")).unwrap();
+    bytes.push(b';');
+    let mut vm = Vm::new();
+    let entry = vm.load_chunk(&bytes).unwrap();
+    let mut jit = JitEngine::new(&mut vm);
+    assert_eq!(
+        jit.run(&mut vm, entry),
+        HaltReason::Returned(Some(12_586_269_025))
+    );
+
+    let inv_before = jit.invalidations;
+    for &(n, expected) in &[(0u8, 0u64), (1, 1), (10, 55), (92, 7_540_113_804_746_346_429), (93, 12_200_160_415_121_876_738)] {
+        let mut s = assemble_str(&format!("p # {} F", n), None).unwrap();
+        s.push(b';');
+        let e = vm.load_chunk(&s).unwrap();
+        assert_eq!(jit.run(&mut vm, e), HaltReason::Returned(Some(expected)));
+    }
+    assert_eq!(
+        jit.invalidations, inv_before,
+        "operand-live fib(n) mutations must trigger ZERO JIT invalidations!"
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn jit_invalidates_on_opcode_mutation_and_ivt_hooking() {
+    // 1. Live opcode morphing: call a routine twice; first run executes NOP '.' and returns 10,
+    //    then mutates that exact compiled '.' opcode into ';' (RET) -> second run exits early with 7!
+    let (_, jit, res) = run_var_jit(
+        r#"
+        \include("std.var")
+        j {->main}
+
+        :morph
+          # 7
+          :slot .
+          p # 10
+          ;
+
+        :main
+          $ # {$ - 1 - morph} - # 'M' H
+          M                          // pushes 10 (slot is '.')
+          // Mutate compiled opcode byte :slot from '.' to ';'
+          # ';' $ # {$ - 1 - slot} - !
+          M                          // pushes 7 (slot is now ';', returns early!)
+          +                          // 10 + 7 = 17
+        "#,
+    );
+    assert_eq!(res, HaltReason::Returned(Some(17)));
+    assert!(jit.invalidations >= 2, "expected IVT hook + opcode mutation invalidations");
+
+    // 2. Core opcode hooking & chaining under JIT
+    let (vm, _, res) = run_var_jit(
+        r#"
+        \include("std.var")
+        j {->main}
+        :store_hook
+          x # 1 + x W ;
+        :main
+          # 7 # 'W' H
+          $ # {$ - 1 - store_hook} - # '!' H
+          # 41 % # 40 + [ !
+          % # 40 + [ @
+        "#,
+    );
+    assert_eq!(res, HaltReason::Returned(Some(42)));
+    assert_eq!(unsafe { *vm.ctx.heap_base }, 42);
+
+    // 3. Stack underflow detection under JIT
+    let (_, _, res) = run_var_jit("# 1 -");
+    assert_eq!(res, HaltReason::StackUnderflow);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn repl_jit_mode_works_interactively() {
+    let bin = env!("CARGO_BIN_EXE_variant");
+    let mut child = Command::new(bin)
+        .args(["repl", "--jit"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn variant repl --jit");
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "/load examples/fib.var").unwrap();
+        writeln!(stdin, "p # 93 F").unwrap();
+        writeln!(stdin, "/jit").unwrap();
+        writeln!(stdin, "p # 10 F").unwrap();
+        writeln!(stdin, "/q").unwrap();
+    }
+
+    let output = child.wait_with_output().expect("wait failed");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("12200160415121876738") || stdout.contains("a94fad42221f2702"), "stdout:\n{}", stdout);
+    assert!(stdout.contains("jit = false"), "stdout:\n{}", stdout);
+    assert!(stdout.contains("[1] 55 (0x37)"), "stdout:\n{}", stdout);
+}
+
+#[test]
+fn meta_hygienic_macros_and_standalone_words() {
+    // 1. Hygienic local labels inside \macro expanded twice without collision
+    // 2. \word works WITHOUT std.var (uses core ops only!)
+    let src = r#"
+        \macro add_core ( # 0 x - - )
+        \macro skip_one (
+            j {->local_end}
+            # 99
+            :local_end
+        )
+        \word triple ( d d add_core add_core )
+
+        skip_one
+        skip_one
+        # 14 triple
+    "#;
+    let (_, res) = run_var(src);
+    assert_eq!(res, HaltReason::Returned(Some(42)));
+    #[cfg(target_arch = "x86_64")]
+    {
+        let (_, _, jres) = run_var_jit(src);
+        assert_eq!(jres, HaltReason::Returned(Some(42)));
+    }
+}
+
+#[test]
+fn meta_forth_structured_control_flow_and_fib() {
+    // Nested if/else/then + begin/cnt_dec_until in both Interpreter and JIT!
+    let cases: &[(&str, u64)] = &[
+        (
+            r#"
+            \include("forth.var")
+            # 5 # 10 lt if
+                # 20 # 30 lt if # 100 else # 200 then
+            else
+                # 250
+            then
+            "#,
+            100,
+        ),
+        (
+            r#"
+            \include("forth.var")
+            # 5 # 10 lt if
+                # 30 # 20 lt if # 100 else # 200 then
+            else
+                # 250
+            then
+            "#,
+            200,
+        ),
+        (
+            r#"
+            \include("forth.var")
+            # 10 # 5 lt if
+                # 100
+            else
+                # 250
+            then
+            "#,
+            250,
+        ),
+        (
+            r#"
+            \include("forth.var")
+            # 1
+            begin
+                dup add
+            # 10 cnt_dec_until
+            "#,
+            1024,
+        ),
+    ];
+
+    for (src, expected) in cases {
+        let (_, res) = run_var(src);
+        assert_eq!(res, HaltReason::Returned(Some(*expected)));
+        #[cfg(target_arch = "x86_64")]
+        {
+            let (_, _, jres) = run_var_jit(src);
+            assert_eq!(jres, HaltReason::Returned(Some(*expected)));
+        }
+    }
+
+    // Verify examples/fib_forth.var in both Interpreter and JIT
+    let mut bytes = assemble_file(Path::new("examples/fib_forth.var")).unwrap();
+    bytes.push(b';');
+    let mut vm = Vm::new();
+    assert_eq!(
+        vm.load_and_run(&bytes).unwrap(),
+        HaltReason::Returned(Some(7_540_113_804_746_346_429))
+    );
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut vm2 = Vm::new();
+        let entry = vm2.load_chunk(&bytes).unwrap();
+        let mut jit = JitEngine::new(&mut vm2);
+        assert_eq!(
+            jit.run(&mut vm2, entry),
+            HaltReason::Returned(Some(7_540_113_804_746_346_429))
+        );
+    }
+}
+
+#[test]
+fn repl_persistent_metaprogramming_and_dict() {
+    let bin = env!("CARGO_BIN_EXE_variant");
+    let mut child = Command::new(bin)
+        .args(["repl", "--jit"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn variant repl");
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "/load examples/forth.var").unwrap();
+        writeln!(stdin, "\\word triple ( dup dup add add )").unwrap();
+        writeln!(stdin, "# 14 triple").unwrap();
+        writeln!(stdin, "# 10 # 20 lt if # 99 else # 77 then").unwrap();
+        writeln!(stdin, "/dict").unwrap();
+        writeln!(stdin, "/q").unwrap();
+    }
+
+    let output = child.wait_with_output().expect("wait failed");
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("[1] 42 (0x2a)"), "stdout:\n{}", stdout);
+    assert!(stdout.contains("99 (0x63)"), "stdout:\n{}", stdout);
+    assert!(stdout.contains("triple(0x81)"), "stdout:\n{}", stdout);
+    assert!(stdout.contains("if"), "stdout:\n{}", stdout);
+}
