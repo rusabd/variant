@@ -1,0 +1,53 @@
+// Matrix Benchmark 4: DGEMM (N = 1024, 2.147B FLOPs) via Variant `dgemm` (`V # 6`, BLIS 6x8 AVX2+FMA)!
+\include("../../examples/forth.var")
+
+// Fill a power-of-two buffer of `r3` f64 elements at `r0` via viral block-copy doubling (`v`).
+// Pattern: {1.0, -0.5, 0.25, -0.125}
+\word fill_pat_a (
+  L {{0x3ff0000000000000}} r 0 st64
+  L {{0xbfe0000000000000}} r 0 # 8 add st64
+  L {{0x3fd0000000000000}} r 0 # 16 add st64
+  L {{0xbfc0000000000000}} r 0 # 24 add st64
+  # 32 w 2
+  r 3 # 3 shl w 3
+  begin
+    r 2 r 3 lt
+  while
+    r 0 r 0 r 2 add r 2 # 0 v
+    r 2 r 2 add w 2
+  repeat
+)
+
+// Pattern: {0.5, 0.25, -0.5, 0.125}
+\word fill_pat_b (
+  L {{0x3fe0000000000000}} r 0 st64
+  L {{0x3fd0000000000000}} r 0 # 8 add st64
+  L {{0xbfe0000000000000}} r 0 # 16 add st64
+  L {{0x3fc0000000000000}} r 0 # 24 add st64
+  # 32 w 2
+  r 3 # 3 shl w 3
+  begin
+    r 2 r 3 lt
+  while
+    r 0 r 0 r 2 add r 2 # 0 v
+    r 2 r 2 add w 2
+  repeat
+)
+
+// Allocate 24 MiB + 4 KiB via mmap (A, B, C each 1024*1024*8 = 8 MiB)
+L {{25169920}} # 3 ~ w 8
+r 8 w 4                                 // A
+r 8 L {{8388608}} add w 5               // B
+r 8 L {{16777216}} add w 6              // C
+
+r 4 w 0 L {{1048576}} w 3 fill_pat_a
+r 5 w 0 L {{1048576}} w 3 fill_pat_b
+
+// C += A * B (1024 x 1024 f64)
+r 4 r 5 r 6 L {{1024}} dgemm
+
+// Checksum: dot(C, A, 1048576)
+r 6 r 4 r 8 L {{25165824}} add L {{1048576}} vdot
+r 8 L {{25165824}} add ld64
+r 8 L {{25169920}} # 4 ~ drop
+;

@@ -1,31 +1,33 @@
-// Matrix Benchmark 2b: DGEMM (N = 512, 268.4M FLOPs) via Variant `dgemm` (`V # 6`, 4x12 AVX2+FMA tile)!
+// Matrix Benchmark 2b: DGEMM (N = 512, 268.4M FLOPs) via Variant `dgemm` (`V # 6`, BLIS 6x8 AVX2+FMA)!
 \include("../../examples/forth.var")
 
 \word fill_pat_a (
-  # 0 w 2
+  L {{0x3ff0000000000000}} r 0 st64
+  L {{0xbfe0000000000000}} r 0 # 8 add st64
+  L {{0x3fd0000000000000}} r 0 # 16 add st64
+  L {{0xbfc0000000000000}} r 0 # 24 add st64
+  # 32 w 2
+  r 3 # 3 shl w 3
   begin
     r 2 r 3 lt
   while
-    L {{0x3ff0000000000000}} r 0 st64
-    L {{0xbfe0000000000000}} r 0 # 8 add st64
-    L {{0x3fd0000000000000}} r 0 # 16 add st64
-    L {{0xbfc0000000000000}} r 0 # 24 add st64
-    r 0 # 32 add w 0
-    r 2 # 4 add w 2
+    r 0 r 0 r 2 add r 2 # 0 v
+    r 2 r 2 add w 2
   repeat
 )
 
 \word fill_pat_b (
-  # 0 w 2
+  L {{0x3fe0000000000000}} r 0 st64
+  L {{0x3fd0000000000000}} r 0 # 8 add st64
+  L {{0xbfe0000000000000}} r 0 # 16 add st64
+  L {{0x3fc0000000000000}} r 0 # 24 add st64
+  # 32 w 2
+  r 3 # 3 shl w 3
   begin
     r 2 r 3 lt
   while
-    L {{0x3fe0000000000000}} r 0 st64
-    L {{0x3fd0000000000000}} r 0 # 8 add st64
-    L {{0xbfe0000000000000}} r 0 # 16 add st64
-    L {{0x3fc0000000000000}} r 0 # 24 add st64
-    r 0 # 32 add w 0
-    r 2 # 4 add w 2
+    r 0 r 0 r 2 add r 2 # 0 v
+    r 2 r 2 add w 2
   repeat
 )
 

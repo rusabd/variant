@@ -623,6 +623,215 @@ unsafe fn microkernel_6x8_f64(
 }
 
 #[cfg(target_arch = "x86_64")]
+use std::cell::RefCell;
+
+#[cfg(target_arch = "x86_64")]
+thread_local! {
+    static SCRATCH_F64_A: RefCell<Vec<Align64F64>> = const { RefCell::new(Vec::new()) };
+    static SCRATCH_F64_B: RefCell<Vec<Align64F64>> = const { RefCell::new(Vec::new()) };
+    static SCRATCH_F32_A: RefCell<Vec<Align64F32>> = const { RefCell::new(Vec::new()) };
+    static SCRATCH_F32_B: RefCell<Vec<Align64F32>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[inline]
+unsafe fn hsum256_pd(v: std::arch::x86_64::__m256d) -> f64 {
+    use std::arch::x86_64::*;
+    let hi = _mm256_extractf128_pd(v, 1);
+    let lo = _mm256_castpd256_pd128(v);
+    let s = _mm_add_pd(lo, hi);
+    let shuf = _mm_unpackhi_pd(s, s);
+    _mm_cvtsd_f64(_mm_add_sd(s, shuf))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[inline]
+unsafe fn hsum256_ps(v: std::arch::x86_64::__m256) -> f32 {
+    use std::arch::x86_64::*;
+    let hi = _mm256_extractf128_ps(v, 1);
+    let lo = _mm256_castps256_ps128(v);
+    let s = _mm_add_ps(lo, hi);
+    let s2 = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    let s3 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+    _mm_cvtss_f32(s3)
+}
+
+/// Fast 4-row-unrolled AVX2+FMA `y += A * x` (`n == 1` GEMM fast path).
+/// Shares every `x` vector load across 4 rows of `A` (4x lower L1 traffic, 8 independent FMA chains).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn gemv_f64_avx2(a: *const f64, x: *const f64, y: *mut f64, m: usize, k: usize) {
+    use std::arch::x86_64::*;
+
+    let mut i = 0;
+    while i + 4 <= m {
+        let r0 = a.add(i * k);
+        let r1 = a.add((i + 1) * k);
+        let r2 = a.add((i + 2) * k);
+        let r3 = a.add((i + 3) * k);
+
+        let mut s0a = _mm256_setzero_pd();
+        let mut s0b = _mm256_setzero_pd();
+        let mut s1a = _mm256_setzero_pd();
+        let mut s1b = _mm256_setzero_pd();
+        let mut s2a = _mm256_setzero_pd();
+        let mut s2b = _mm256_setzero_pd();
+        let mut s3a = _mm256_setzero_pd();
+        let mut s3b = _mm256_setzero_pd();
+
+        let mut kk = 0;
+        while kk + 8 <= k {
+            _mm_prefetch(r0.add(kk + 32) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(r1.add(kk + 32) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(r2.add(kk + 32) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(r3.add(kk + 32) as *const i8, _MM_HINT_T0);
+            let x0 = _mm256_loadu_pd(x.add(kk));
+            let x1 = _mm256_loadu_pd(x.add(kk + 4));
+            s0a = _mm256_fmadd_pd(_mm256_loadu_pd(r0.add(kk)), x0, s0a);
+            s0b = _mm256_fmadd_pd(_mm256_loadu_pd(r0.add(kk + 4)), x1, s0b);
+            s1a = _mm256_fmadd_pd(_mm256_loadu_pd(r1.add(kk)), x0, s1a);
+            s1b = _mm256_fmadd_pd(_mm256_loadu_pd(r1.add(kk + 4)), x1, s1b);
+            s2a = _mm256_fmadd_pd(_mm256_loadu_pd(r2.add(kk)), x0, s2a);
+            s2b = _mm256_fmadd_pd(_mm256_loadu_pd(r2.add(kk + 4)), x1, s2b);
+            s3a = _mm256_fmadd_pd(_mm256_loadu_pd(r3.add(kk)), x0, s3a);
+            s3b = _mm256_fmadd_pd(_mm256_loadu_pd(r3.add(kk + 4)), x1, s3b);
+            kk += 8;
+        }
+        s0a = _mm256_add_pd(s0a, s0b);
+        s1a = _mm256_add_pd(s1a, s1b);
+        s2a = _mm256_add_pd(s2a, s2b);
+        s3a = _mm256_add_pd(s3a, s3b);
+        while kk + 4 <= k {
+            let x0 = _mm256_loadu_pd(x.add(kk));
+            s0a = _mm256_fmadd_pd(_mm256_loadu_pd(r0.add(kk)), x0, s0a);
+            s1a = _mm256_fmadd_pd(_mm256_loadu_pd(r1.add(kk)), x0, s1a);
+            s2a = _mm256_fmadd_pd(_mm256_loadu_pd(r2.add(kk)), x0, s2a);
+            s3a = _mm256_fmadd_pd(_mm256_loadu_pd(r3.add(kk)), x0, s3a);
+            kk += 4;
+        }
+        let mut t0 = hsum256_pd(s0a);
+        let mut t1 = hsum256_pd(s1a);
+        let mut t2 = hsum256_pd(s2a);
+        let mut t3 = hsum256_pd(s3a);
+        while kk < k {
+            let xv = *x.add(kk);
+            t0 += *r0.add(kk) * xv;
+            t1 += *r1.add(kk) * xv;
+            t2 += *r2.add(kk) * xv;
+            t3 += *r3.add(kk) * xv;
+            kk += 1;
+        }
+        *y.add(i) += t0;
+        *y.add(i + 1) += t1;
+        *y.add(i + 2) += t2;
+        *y.add(i + 3) += t3;
+        i += 4;
+    }
+    while i < m {
+        let r0 = a.add(i * k);
+        let mut s0 = _mm256_setzero_pd();
+        let mut kk = 0;
+        while kk + 4 <= k {
+            s0 = _mm256_fmadd_pd(_mm256_loadu_pd(r0.add(kk)), _mm256_loadu_pd(x.add(kk)), s0);
+            kk += 4;
+        }
+        let mut t0 = hsum256_pd(s0);
+        while kk < k {
+            t0 += *r0.add(kk) * *x.add(kk);
+            kk += 1;
+        }
+        *y.add(i) += t0;
+        i += 1;
+    }
+}
+
+/// Fast 4-row-unrolled AVX2+FMA `f32` `y += A * x` (`n == 1` GEMM fast path).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn gemv_f32_avx2(a: *const f32, x: *const f32, y: *mut f32, m: usize, k: usize) {
+    use std::arch::x86_64::*;
+
+    let mut i = 0;
+    while i + 4 <= m {
+        let r0 = a.add(i * k);
+        let r1 = a.add((i + 1) * k);
+        let r2 = a.add((i + 2) * k);
+        let r3 = a.add((i + 3) * k);
+
+        let mut s0a = _mm256_setzero_ps();
+        let mut s0b = _mm256_setzero_ps();
+        let mut s1a = _mm256_setzero_ps();
+        let mut s1b = _mm256_setzero_ps();
+        let mut s2a = _mm256_setzero_ps();
+        let mut s2b = _mm256_setzero_ps();
+        let mut s3a = _mm256_setzero_ps();
+        let mut s3b = _mm256_setzero_ps();
+
+        let mut kk = 0;
+        while kk + 16 <= k {
+            let x0 = _mm256_loadu_ps(x.add(kk));
+            let x1 = _mm256_loadu_ps(x.add(kk + 8));
+            s0a = _mm256_fmadd_ps(_mm256_loadu_ps(r0.add(kk)), x0, s0a);
+            s0b = _mm256_fmadd_ps(_mm256_loadu_ps(r0.add(kk + 8)), x1, s0b);
+            s1a = _mm256_fmadd_ps(_mm256_loadu_ps(r1.add(kk)), x0, s1a);
+            s1b = _mm256_fmadd_ps(_mm256_loadu_ps(r1.add(kk + 8)), x1, s1b);
+            s2a = _mm256_fmadd_ps(_mm256_loadu_ps(r2.add(kk)), x0, s2a);
+            s2b = _mm256_fmadd_ps(_mm256_loadu_ps(r2.add(kk + 8)), x1, s2b);
+            s3a = _mm256_fmadd_ps(_mm256_loadu_ps(r3.add(kk)), x0, s3a);
+            s3b = _mm256_fmadd_ps(_mm256_loadu_ps(r3.add(kk + 8)), x1, s3b);
+            kk += 16;
+        }
+        s0a = _mm256_add_ps(s0a, s0b);
+        s1a = _mm256_add_ps(s1a, s1b);
+        s2a = _mm256_add_ps(s2a, s2b);
+        s3a = _mm256_add_ps(s3a, s3b);
+        while kk + 8 <= k {
+            let x0 = _mm256_loadu_ps(x.add(kk));
+            s0a = _mm256_fmadd_ps(_mm256_loadu_ps(r0.add(kk)), x0, s0a);
+            s1a = _mm256_fmadd_ps(_mm256_loadu_ps(r1.add(kk)), x0, s1a);
+            s2a = _mm256_fmadd_ps(_mm256_loadu_ps(r2.add(kk)), x0, s2a);
+            s3a = _mm256_fmadd_ps(_mm256_loadu_ps(r3.add(kk)), x0, s3a);
+            kk += 8;
+        }
+        let mut t0 = hsum256_ps(s0a);
+        let mut t1 = hsum256_ps(s1a);
+        let mut t2 = hsum256_ps(s2a);
+        let mut t3 = hsum256_ps(s3a);
+        while kk < k {
+            let xv = *x.add(kk);
+            t0 += *r0.add(kk) * xv;
+            t1 += *r1.add(kk) * xv;
+            t2 += *r2.add(kk) * xv;
+            t3 += *r3.add(kk) * xv;
+            kk += 1;
+        }
+        *y.add(i) += t0;
+        *y.add(i + 1) += t1;
+        *y.add(i + 2) += t2;
+        *y.add(i + 3) += t3;
+        i += 4;
+    }
+    while i < m {
+        let r0 = a.add(i * k);
+        let mut s0 = _mm256_setzero_ps();
+        let mut kk = 0;
+        while kk + 8 <= k {
+            s0 = _mm256_fmadd_ps(_mm256_loadu_ps(r0.add(kk)), _mm256_loadu_ps(x.add(kk)), s0);
+            kk += 8;
+        }
+        let mut t0 = hsum256_ps(s0);
+        while kk < k {
+            t0 += *r0.add(kk) * *x.add(kk);
+            kk += 1;
+        }
+        *y.add(i) += t0;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn gemm_f64_avx2(
     a: *const f64,
@@ -635,61 +844,77 @@ unsafe fn gemm_f64_avx2(
     if m == 0 || n == 0 || k == 0 {
         return;
     }
+    if n == 1 {
+        gemv_f64_avx2(a, b, c, m, k);
+        return;
+    }
     const MR: usize = 6;
     const NR: usize = 8;
     const MC: usize = 72;  // 12 * MR  -> 72 * 256 * 8 = 144 KiB (L2)
     const KC: usize = 256; // 256 * 8 * 8 = 16 KiB (L1d)
     const NC: usize = 256; // 32 * NR  -> 256 * 256 * 8 = 512 KiB (L3)
 
-    let mut a_pack = vec![Align64F64([0.0; 8]); (MC * KC + 7) / 8];
-    let mut b_pack = vec![Align64F64([0.0; 8]); (KC * NC + 7) / 8];
-    let ap_base = a_pack.as_mut_ptr() as *mut f64;
-    let bp_base = b_pack.as_mut_ptr() as *mut f64;
-
-    let mut jc = 0;
-    while jc < n {
-        let nb = (n - jc).min(NC);
-        let mut pc = 0;
-        while pc < k {
-            let kb = (k - pc).min(KC);
-            pack_b_f64(b.add(pc * n + jc), n, kb, nb, bp_base);
-
-            let mut ic = 0;
-            while ic < m {
-                let mb = (m - ic).min(MC);
-                pack_a_f64(a.add(ic * k + pc), k, mb, kb, ap_base);
-
-                let mut jr = 0;
-                let mut b_panel_idx = 0usize;
-                while jr < nb {
-                    let nr_rem = (nb - jr).min(NR);
-                    let bp = bp_base.add(b_panel_idx * kb * NR);
-                    let mut ir = 0;
-                    let mut a_panel_idx = 0usize;
-                    while ir < mb {
-                        let mr_rem = (mb - ir).min(MR);
-                        let ap = ap_base.add(a_panel_idx * kb * MR);
-                        microkernel_6x8_f64(
-                            kb,
-                            ap,
-                            bp,
-                            c.add((ic + ir) * n + jc + jr),
-                            n,
-                            mr_rem,
-                            nr_rem,
-                        );
-                        ir += MR;
-                        a_panel_idx += 1;
-                    }
-                    jr += NR;
-                    b_panel_idx += 1;
-                }
-                ic += MC;
+    let a_chunks = (MC * KC + 7) / 8;
+    let b_chunks = (KC * NC + 7) / 8;
+    SCRATCH_F64_A.with(|a_cell| {
+        SCRATCH_F64_B.with(|b_cell| {
+            let mut a_pack = a_cell.borrow_mut();
+            let mut b_pack = b_cell.borrow_mut();
+            if a_pack.len() < a_chunks {
+                a_pack.resize(a_chunks, Align64F64([0.0; 8]));
             }
-            pc += KC;
-        }
-        jc += NC;
-    }
+            if b_pack.len() < b_chunks {
+                b_pack.resize(b_chunks, Align64F64([0.0; 8]));
+            }
+            let ap_base = a_pack.as_mut_ptr() as *mut f64;
+            let bp_base = b_pack.as_mut_ptr() as *mut f64;
+
+            let mut jc = 0;
+            while jc < n {
+                let nb = (n - jc).min(NC);
+                let mut pc = 0;
+                while pc < k {
+                    let kb = (k - pc).min(KC);
+                    pack_b_f64(b.add(pc * n + jc), n, kb, nb, bp_base);
+
+                    let mut ic = 0;
+                    while ic < m {
+                        let mb = (m - ic).min(MC);
+                        pack_a_f64(a.add(ic * k + pc), k, mb, kb, ap_base);
+
+                        let mut jr = 0;
+                        let mut b_panel_idx = 0usize;
+                        while jr < nb {
+                            let nr_rem = (nb - jr).min(NR);
+                            let bp = bp_base.add(b_panel_idx * kb * NR);
+                            let mut ir = 0;
+                            let mut a_panel_idx = 0usize;
+                            while ir < mb {
+                                let mr_rem = (mb - ir).min(MR);
+                                let ap = ap_base.add(a_panel_idx * kb * MR);
+                                microkernel_6x8_f64(
+                                    kb,
+                                    ap,
+                                    bp,
+                                    c.add((ic + ir) * n + jc + jr),
+                                    n,
+                                    mr_rem,
+                                    nr_rem,
+                                );
+                                ir += MR;
+                                a_panel_idx += 1;
+                            }
+                            jr += NR;
+                            b_panel_idx += 1;
+                        }
+                        ic += MC;
+                    }
+                    pc += KC;
+                }
+                jc += NC;
+            }
+        });
+    });
 }
 
 /// Pack `A[0..mb, 0..kb]` (f32, row-major stride `lda`) into contiguous `MR=6` interleaved panels.
@@ -895,59 +1120,75 @@ unsafe fn gemm_f32_avx2(
     if m == 0 || n == 0 || k == 0 {
         return;
     }
+    if n == 1 {
+        gemv_f32_avx2(a, b, c, m, k);
+        return;
+    }
     const MR: usize = 6;
     const NR: usize = 16;
     const MC: usize = 96;  // 16 * MR -> 96 * 256 * 4 = 96 KiB (L2)
     const KC: usize = 256; // 256 * 16 * 4 = 16 KiB (L1d)
     const NC: usize = 512; // 32 * NR -> 512 * 256 * 4 = 512 KiB (L3)
 
-    let mut a_pack = vec![Align64F32([0.0; 16]); (MC * KC + 15) / 16];
-    let mut b_pack = vec![Align64F32([0.0; 16]); (KC * NC + 15) / 16];
-    let ap_base = a_pack.as_mut_ptr() as *mut f32;
-    let bp_base = b_pack.as_mut_ptr() as *mut f32;
-
-    let mut jc = 0;
-    while jc < n {
-        let nb = (n - jc).min(NC);
-        let mut pc = 0;
-        while pc < k {
-            let kb = (k - pc).min(KC);
-            pack_b_f32(b.add(pc * n + jc), n, kb, nb, bp_base);
-
-            let mut ic = 0;
-            while ic < m {
-                let mb = (m - ic).min(MC);
-                pack_a_f32(a.add(ic * k + pc), k, mb, kb, ap_base);
-
-                let mut jr = 0;
-                let mut b_panel_idx = 0usize;
-                while jr < nb {
-                    let nr_rem = (nb - jr).min(NR);
-                    let bp = bp_base.add(b_panel_idx * kb * NR);
-                    let mut ir = 0;
-                    let mut a_panel_idx = 0usize;
-                    while ir < mb {
-                        let mr_rem = (mb - ir).min(MR);
-                        let ap = ap_base.add(a_panel_idx * kb * MR);
-                        microkernel_6x16_f32(
-                            kb,
-                            ap,
-                            bp,
-                            c.add((ic + ir) * n + jc + jr),
-                            n,
-                            mr_rem,
-                            nr_rem,
-                        );
-                        ir += MR;
-                        a_panel_idx += 1;
-                    }
-                    jr += NR;
-                    b_panel_idx += 1;
-                }
-                ic += MC;
+    let a_chunks = (MC * KC + 15) / 16;
+    let b_chunks = (KC * NC + 15) / 16;
+    SCRATCH_F32_A.with(|a_cell| {
+        SCRATCH_F32_B.with(|b_cell| {
+            let mut a_pack = a_cell.borrow_mut();
+            let mut b_pack = b_cell.borrow_mut();
+            if a_pack.len() < a_chunks {
+                a_pack.resize(a_chunks, Align64F32([0.0; 16]));
             }
-            pc += KC;
-        }
-        jc += NC;
-    }
+            if b_pack.len() < b_chunks {
+                b_pack.resize(b_chunks, Align64F32([0.0; 16]));
+            }
+            let ap_base = a_pack.as_mut_ptr() as *mut f32;
+            let bp_base = b_pack.as_mut_ptr() as *mut f32;
+
+            let mut jc = 0;
+            while jc < n {
+                let nb = (n - jc).min(NC);
+                let mut pc = 0;
+                while pc < k {
+                    let kb = (k - pc).min(KC);
+                    pack_b_f32(b.add(pc * n + jc), n, kb, nb, bp_base);
+
+                    let mut ic = 0;
+                    while ic < m {
+                        let mb = (m - ic).min(MC);
+                        pack_a_f32(a.add(ic * k + pc), k, mb, kb, ap_base);
+
+                        let mut jr = 0;
+                        let mut b_panel_idx = 0usize;
+                        while jr < nb {
+                            let nr_rem = (nb - jr).min(NR);
+                            let bp = bp_base.add(b_panel_idx * kb * NR);
+                            let mut ir = 0;
+                            let mut a_panel_idx = 0usize;
+                            while ir < mb {
+                                let mr_rem = (mb - ir).min(MR);
+                                let ap = ap_base.add(a_panel_idx * kb * MR);
+                                microkernel_6x16_f32(
+                                    kb,
+                                    ap,
+                                    bp,
+                                    c.add((ic + ir) * n + jc + jr),
+                                    n,
+                                    mr_rem,
+                                    nr_rem,
+                                );
+                                ir += MR;
+                                a_panel_idx += 1;
+                            }
+                            jr += NR;
+                            b_panel_idx += 1;
+                        }
+                        ic += MC;
+                    }
+                    pc += KC;
+                }
+                jc += NC;
+            }
+        });
+    });
 }

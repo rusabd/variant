@@ -18,6 +18,11 @@ static void fill_pat_a32(float *p, size_t n) {
     for (size_t i = 0; i < n; i++) p[i] = pat[i & 3];
 }
 
+static void fill_pat_a32_1024(float *p, size_t n) {
+    static const float pat[4] = {1.0f, -0.5f, 0.25f, -0.25f};
+    for (size_t i = 0; i < n; i++) p[i] = pat[i & 3];
+}
+
 static void fill_pat_b32(float *p, size_t n) {
     static const float pat[4] = {0.5f, 0.25f, -0.5f, 0.125f};
     for (size_t i = 0; i < n; i++) p[i] = pat[i & 3];
@@ -56,8 +61,7 @@ static uint64_t run_matvec(void) {
 }
 
 __attribute__((noinline))
-static uint64_t run_dgemm(void) {
-    const size_t N = 512;
+static uint64_t run_dgemm_n(size_t N) {
     double *A = (double *)malloc(N * N * sizeof(double));
     double *B = (double *)malloc(N * N * sizeof(double));
     double *C = (double *)calloc(N * N, sizeof(double));
@@ -83,12 +87,12 @@ static uint64_t run_dgemm(void) {
 }
 
 __attribute__((noinline))
-static uint64_t run_sgemm(void) {
-    const size_t N = 512;
+static uint64_t run_sgemm_n(size_t N) {
     float *A = (float *)malloc(N * N * sizeof(float));
     float *B = (float *)malloc(N * N * sizeof(float));
     float *C = (float *)calloc(N * N, sizeof(float));
-    fill_pat_a32(A, N * N);
+    if (N == 1024) fill_pat_a32_1024(A, N * N);
+    else fill_pat_a32(A, N * N);
     fill_pat_b32(B, N * N);
     for (size_t i = 0; i < N; i++) {
         float *ci = C + i * N;
@@ -113,8 +117,10 @@ int main(int argc, char **argv) {
     if (argc < 2) return 1;
     uint64_t bits = 0;
     if (strcmp(argv[1], "matvec") == 0) bits = run_matvec();
-    else if (strcmp(argv[1], "dgemm") == 0) bits = run_dgemm();
-    else if (strcmp(argv[1], "sgemm") == 0) bits = run_sgemm();
+    else if (strcmp(argv[1], "dgemm") == 0) bits = run_dgemm_n(512);
+    else if (strcmp(argv[1], "sgemm") == 0) bits = run_sgemm_n(512);
+    else if (strcmp(argv[1], "dgemm1024") == 0) bits = run_dgemm_n(1024);
+    else if (strcmp(argv[1], "sgemm1024") == 0) bits = run_sgemm_n(1024);
     else return 2;
     printf("%s: bits=0x%016llx\n", argv[1], (unsigned long long)bits);
     return 0;

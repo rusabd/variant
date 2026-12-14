@@ -28,7 +28,10 @@ BENCHMARKS = [
         "id": "matvec",
         "title": "matvec + bias + ReLU + dot (N=1024 f64 x 25, 52.5M FLOPs)",
         "flops": 25 * (2 * 1024 * 1024 + 3 * 1024),
+        "runs": RUNS,
+        "skip_o0": False,
         "var_targets": [
+            ("Variant JIT (V dgemm N=1)", "matvec_gemv.var", True),
             ("Variant JIT (inline AVX2 V)", "matvec.var", True),
             ("Variant Interp (AVX2 V)", "matvec.var", False),
         ],
@@ -37,6 +40,8 @@ BENCHMARKS = [
         "id": "dgemm",
         "title": "DGEMM C += A*B (512x512 f64, 268.4M FLOPs)",
         "flops": 2 * 512 * 512 * 512,
+        "runs": RUNS,
+        "skip_o0": False,
         "var_targets": [
             ("Variant JIT (`V #6` 6x8 tile)", "dgemm.var", True),
             ("Variant JIT (i-k loop `vaxpy`)", "dgemm_axpy.var", True),
@@ -47,9 +52,31 @@ BENCHMARKS = [
         "id": "sgemm",
         "title": "SGEMM C += A*B (512x512 f32, 268.4M FLOPs)",
         "flops": 2 * 512 * 512 * 512,
+        "runs": RUNS,
+        "skip_o0": False,
         "var_targets": [
             ("Variant JIT (`V #9` 6x16 tile)", "sgemm.var", True),
             ("Variant Interp (`V #9` tile)", "sgemm.var", False),
+        ],
+    },
+    {
+        "id": "dgemm1024",
+        "title": "DGEMM C += A*B (1024x1024 f64, 2.15G FLOPs)",
+        "flops": 2 * 1024 * 1024 * 1024,
+        "runs": 3,
+        "skip_o0": True,
+        "var_targets": [
+            ("Variant JIT (`V #6` 6x8 tile)", "dgemm1024.var", True),
+        ],
+    },
+    {
+        "id": "sgemm1024",
+        "title": "SGEMM C += A*B (1024x1024 f32, 2.15G FLOPs)",
+        "flops": 2 * 1024 * 1024 * 1024,
+        "runs": 3,
+        "skip_o0": True,
+        "var_targets": [
+            ("Variant JIT (`V #9` 6x16 tile)", "sgemm1024.var", True),
         ],
     },
 ]
@@ -133,6 +160,8 @@ def main():
                 targets.append(("C (OpenBLAS 1-thread)", [str(openblas_bin), b["id"]], False, env_1t))
                 targets.append(("C (OpenBLAS multi-thread)", [str(openblas_bin), b["id"]], False, env_mt))
             for label, path in c_bins:
+                if b.get("skip_o0") and "-O0" in label:
+                    continue
                 targets.append((label, [str(path), b["id"]], False, None))
             for label, path in rs_bins:
                 targets.append((label, [str(path), b["id"]], False, None))
@@ -150,7 +179,8 @@ def main():
                     cmd.append("--jit")
                 targets.append((label, cmd, True, None))
 
-            print(f"\n=== {b['title']} (median of {RUNS} runs) ===")
+            runs = b.get("runs", RUNS)
+            print(f"\n=== {b['title']} (median of {runs} runs) ===")
             print(f"{'Target':<32} {'Median (ms)':>11} {'Min–Max (ms)':>17} {'GFLOP/s':>10}")
             print("-" * 74)
 
@@ -163,7 +193,7 @@ def main():
                     expected_bits = bits
                 elif bits != expected_bits:
                     sys.exit(f"Checksum mismatch on {b['id']} / {label}: got 0x{bits}, expected 0x{expected_bits}")
-                med, mn, mx = bench_cmd(cmd, env=env)
+                med, mn, mx = bench_cmd(cmd, runs=runs, env=env)
                 gflops = (b["flops"] / (med * 1e-3)) / 1e9
                 print(f"{label:<32} {med:>11.2f} {mn:>7.2f}–{mx:<8.2f} {gflops:>10.2f}")
 

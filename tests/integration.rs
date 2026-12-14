@@ -842,3 +842,55 @@ fn vec_primitive_all_modes_and_jit_parity() {
     }
     assert!((id32 - jd32).abs() < 1e-4);
 }
+
+#[test]
+fn test_vec_gemv_n1_f64_f32_parity() {
+    // Verify the n==1 AVX2+FMA GEMV fast path for non-multiple-of-4 M=11, K=19
+    let m = 11usize;
+    let k = 19usize;
+    let packed: u64 = (m as u64) | (1u64 << 20) | ((k as u64) << 40);
+
+    let mut a64 = vec![0.0f64; m * k];
+    let mut x64 = vec![0.0f64; k];
+    let mut y64 = vec![1.25f64; m];
+    let mut ref64 = y64.clone();
+    for i in 0..(m * k) {
+        a64[i] = ((i % 7) as f64) * 0.5 - 1.5;
+    }
+    for j in 0..k {
+        x64[j] = ((j % 5) as f64) * 0.25 - 0.5;
+    }
+    for i in 0..m {
+        for j in 0..k {
+            ref64[i] += a64[i * k + j] * x64[j];
+        }
+    }
+    unsafe {
+        variant::vec_ops::exec_vec_op(
+            a64.as_ptr() as u64,
+            x64.as_ptr() as u64,
+            y64.as_mut_ptr() as u64,
+            packed,
+            variant_core::VEC_F64_GEMM,
+        );
+    }
+    for i in 0..m {
+        assert!((y64[i] - ref64[i]).abs() < 1e-12, "f64 gemv row {i}: {} vs {}", y64[i], ref64[i]);
+    }
+
+    let a32: Vec<f32> = a64.iter().map(|&v| v as f32).collect();
+    let x32: Vec<f32> = x64.iter().map(|&v| v as f32).collect();
+    let mut y32 = vec![1.25f32; m];
+    unsafe {
+        variant::vec_ops::exec_vec_op(
+            a32.as_ptr() as u64,
+            x32.as_ptr() as u64,
+            y32.as_mut_ptr() as u64,
+            packed,
+            variant_core::VEC_F32_GEMM,
+        );
+    }
+    for i in 0..m {
+        assert!((y32[i] as f64 - ref64[i]).abs() < 1e-5, "f32 gemv row {i}: {} vs {}", y32[i], ref64[i]);
+    }
+}
