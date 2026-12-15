@@ -93,14 +93,14 @@ All operations operate on 64-bit stack cells. `ip` is incremented past the fetch
 | `24` | `q` | **Poke** | `( val addr -- )` | Explicit arbitrary-address code/meta byte write `*(addr as *mut u8) = val as u8` with full JIT SMC invalidation. |
 | `25` | `t` | **ToR** | `( val -- )` | Move top of data stack onto return stack (`>r`). |
 | `26` | `f` | **FromR** | `( -- val )` | Move top of return stack onto data stack (`r>`). |
-| `27` | `V` | **Vec** | `( a b dst len op -- )` | Pure-data SIMD/matrix block primitive (`op = 0..5`: `f64` `add`/`mul`/`axpy`/`dot`/`scale`/`relu`; `6`: `f64` `gemm`; `7..9`: `f32` `axpy`/`dot`/`gemm`). |
+| `27` | `V` | **Vec** | `( a b dst len op -- )` | Pure-data SIMD/matrix block primitive (`op = 0..5`: `f64` `add`/`mul`/`axpy`/`dot`/`scale`/`relu`; `6`/`22`: `f64` `gemm` `+=`/`=`; `7..8`: `f32` `axpy`/`dot`; `9`/`25`: `f32` `gemm` `+=`/`=`). |
 
 ### Notes on `V` (Block-Vector & Matrix Primitive)
 
 Symmetric with `v` (viral block copy-XOR), `V` provides a single minimal, pure-data (`StoreKind::Data`, zero SMC guards) vector/matrix primitive over raw Variant pointers:
-- **`op = 0..5` (`f64` vector ops)**: `0` `add` (`dst = a + b`), `1` `mul` (`dst = a * b`), `2` `axpy` (`dst += (*a) * b`), `3` `dot` (`*dst = sum(a * b)`), `4` `scale` (`dst = (*a) * b`), `5` `relu` (`dst = max(0, a)`). Under `--jit` on AVX2+FMA CPUs, `# <op> V` emits direct **4×-unrolled inline x86-64 AVX2+FMA machine code** (`vfmadd231pd` / `vaddpd` / `vmulpd` / `vmaxpd` + `vzeroupper`) with zero C calls.
-- **`op = 6` (`f64` GEMM) & `op = 9` (`f32` GEMM)**: `C[M×N] += A[M×K] * B[K×N]` using cache-blocked 4×12 (`f64`) / 4×24 (`f32`) AVX2+FMA register-blocked micro-kernels. `len < 2^20` encodes square `(len, len, len)`; otherwise `M | (N << 20) | (K << 40)` packs arbitrary 20-bit rectangular dimensions (`decode_gemm_dims` proven in Lean 4).
-- **`op = 7..8` (`f32` vector ops)**: `7` `saxpy` and `8` `sdot` (8× `f32`/YMM).
+- **`op = 0..5` (`f64` vector ops)**: `0` `add` (`dst = a + b`), `1` `mul` (`dst = a * b`), `2` `axpy` (`dst += (*a) * b`), `3` `dot` (`*dst = sum(a * b)`), `4` `scale` (`dst = (*a) * b`), `5` `relu` (`dst = max(0, a)`). Under `--jit` on AVX2+FMA CPUs, `# <op> V` emits direct **4×-unrolled inline x86-64 AVX2+FMA machine code** (`vfmadd231pd` / `vaddpd` / `vmulpd` / `vmaxpd` + `vzeroupper`) for L1/L2/L3-sized vectors (`len < 65,536`), fuses chained `vadd` + `vrelu` into single-pass `vaddpd + vmaxpd`, and dispatches large out-of-L3 vectors (`len >= 65,536`, including fused `VEC_F64_ADD_RELU_FUSED = 32`) across the multi-threaded `ParallelPool` (`~200 GB/s`, with deterministic chunk-ordered `vdot`/`sdot` reduction).
+- **`op = 6` / `22` (`f64` GEMM `+=` / `=`) & `op = 9` / `25` (`f32` GEMM `+=` / `=`)**: Bit `0x10` (`VEC_FLAG_ZERO_C`) selects overwrite mode (`C = A * B`, `beta = 0`: `VEC_F64_GEMM_SET = 22`, `VEC_F32_GEMM_SET = 25`, exposed as `dgemm_set`/`sgemm_set`/`dgemv_set`/`sgemv_set`) vs. accumulate mode (`C += A * B`, `beta = 1`: `6`, `9`), avoiding wasted initial `C` reads (`vec_elem_bytes_valid_spec` proven in Lean 4). Uses 4-level L1d/L2/L3/THP cache-blocked GEMM with hand-scheduled `core::arch::asm!` `6×8` (`f64`) and `6×16` (`f32`) AVX2+FMA3 micro-kernels and 16-core dynamic-chunk L3 GEMV (`n == 1`). `len < 2^20` encodes square `(len, len, len)`; otherwise `M | (N << 20) | (K << 40)` packs arbitrary 20-bit rectangular dimensions (`decode_gemm_dims` proven in Lean 4).
+- **`op = 7..8` (`f32` vector ops)**: `7` `saxpy` and `8` `sdot` (8× `f32`/YMM, auto-parallelized across `ParallelPool` for `len >= 65,536`).
 
 ### Notes on `v` (Viral Block Copy-XOR)
 
@@ -128,7 +128,7 @@ Because `>` performs an **arithmetic** right shift for positive counts:
 | `0` | `exit` | `( code 0 -- ! )` | Immediately terminate process with exit code `code as i32`. |
 | `1` | `read` | `( fd buf len 1 -- n )` | POSIX `read(fd, buf, len)` into raw pointer `buf`. Returns bytes read or `-errno`. |
 | `2` | `write` | `( fd buf len 2 -- n )` | POSIX `write(fd, buf, len)` from raw pointer `buf`. Returns bytes written or `-errno`. |
-| `3` | `alloc` | `( size 3 -- ptr )` | Allocate `size` zeroed bytes via `mmap(MAP_PRIVATE \| MAP_ANONYMOUS)` (raw RW memory). Returns pointer or `0` on failure. |
+| `3` | `alloc` | `( size 3 -- ptr )` | Allocate `size` zeroed bytes via `mmap(MAP_PRIVATE \| MAP_ANONYMOUS)` (raw RW memory; allocations `>= 2 MiB` are 2 MiB-aligned and advised with `MADV_HUGEPAGE`). Returns pointer or `0` on failure. |
 | `4` | `free` | `( ptr size 4 -- res )` | Release `mmap` region via `munmap(ptr, size)`. Returns `0` or `-1`. |
 | `5` | `syscall` | `( a0 a1 a2 a3 a4 a5 nr 5 -- res )` | Raw Linux `syscall(nr, a0..a5)` passthrough. |
 | `6` | `dlopen` | `( cstr_ptr 6 -- handle )` | Load shared library via `dlopen(cstr_ptr, RTLD_LAZY)`. Passing `0` opens the host process symbol table. |
@@ -297,12 +297,12 @@ src/
   lib.rs                      // Library exports (`asm`, `jit`, `sys`, `vec_ops`, `vm`)
   main.rs                     // CLI (`run`, `asm`, `repl`, `-e`) + persistent REPL
   vm.rs                       // VmCtx, mmap arenas, IVT initialization, register-cached dispatch loop
-  vec_ops.rs                  // AVX2+FMA vector ops, BLIS 6x8/6x16 A+B-packed GEMM, 4-row GEMV, MT thread pool
-  jit.rs                      // x86-64 optimizing JIT, inline AVX2+FMA `V`, `L {{imm64}}` fusions, pure-return ABI/inliner, TCE
-  sys.rs                      // `~` host traps: POSIX read/write, mmap/munmap, raw syscall, dlopen/dlsym/ccall
+  vec_ops.rs                  // AVX2+FMA3 asm! 6x8/6x16 4-level THP GEMM, dynamic-chunk L3 GEMV, MT Level-1 vector pool
+  jit.rs                      // x86-64 optimizing JIT, inline/fused AVX2+FMA `V`, register-direct `V` calls, pure-return ABI/inliner, TCE
+  sys.rs                      // `~` host traps: POSIX read/write, 2 MiB THP mmap/munmap, raw syscall, dlopen/dlsym/ccall
   asm.rs                      // Two-pass `.var` byte-assembler, `\macro`/`\word`, embedded `meta_vm`
 tests/
-  integration.rs              // 26 end-to-end tests (primitives, registers, `V` AVX2/MT parity, linalg macros, REPL, FFI, Forth, JIT)
+  integration.rs              // 28 end-to-end tests (primitives, registers, `V` AVX2/SET/fused/MT parity, linalg macros, REPL, FFI, Forth, JIT)
 examples/
   std.var                     // Reusable extension hooks (`+`, `<`, `H`, `?`, `L`, `S`)
   forth.var                   // Forth-style metaprogramming library (`if`/`else`/`then`, `begin`/`until`, etc.)
@@ -372,8 +372,8 @@ Activated with `--jit` (or `/jit` in REPL), executing compiled native code from 
   - Immediate ALU/shift folding (`# a # b -`, `# k -`, `# k ^`, `# k &`, `# k >`, `# 0 -` negate, `dup ^` zero, `forth.var` fused branches without dead `rel_addr` stores).
   - Inline heap-offset & `v` fusions when `heap_has_code == 0`: `hp # off + d w i + w j`, `hp # off + @` (plus `dup # 0 gt while` loop-test fusion), `hp # off + r i + @/!`, `dup hp # off + r i + !`, static heap-to-heap `v` (`<= 16` bytes), and byte-granularity left-shift heap `v` (avoiding 8B/1B store-to-load forwarding stalls).
   - Specialized hot-loop compilers: scratch-first guarded 4× chunked countdown compiler (1 branch per 4 iterations, zero `R8..R11` spills on `fib`), 16-byte-aligned 4-way parallel SIB 8× unrolled guard-free register strided byte-fill loop (`nsieve`), and 16-byte-aligned guarded do-while byte-slice reversal loop (`fannkuch`).
-  - Inline `std.var` `L {{imm64}}` 64-bit literal specialization (`movabs rbp, imm64`, `L {{imm64}} w i`, and `L {{imm64}} r i [# off +] ]` direct store fusions) and direct JIT-emitted 4×-unrolled AVX2+FMA codegen for `V # 0..5` (zero C calls).
-  - BLIS 5-loop cache-blocked `6×8` (`f64`) and `6×16` (`f32`) `A`+`B`-packed AVX2+FMA GEMM micro-kernels (`V # 6`, `V # 9`) with AVX2/SSE 6×4 in-register `pack_a` transpose, 4× K-unroll, `A`/`B`/`C` software prefetching, thread-local 64B-aligned pack scratch buffers, 4-row-unrolled `n == 1` GEMV fast paths, and a zero-dependency lazy-grow persistent worker pool (`VARIANT_THREADS`, 12 ns `getenv` check) with per-worker 64B-aligned `WorkerSlot`s, L3-resident `B`-prepack (`<= 8 MiB`), and **1-barrier lock-free 2D `(tile_m, tile_n)` atomic work-stealing** (reaching **>720 GFLOP/s `f32`** and **>329 GFLOP/s `f64`**).
+  - Inline `std.var` `L {{imm64}}` 64-bit literal specialization (`movabs rbp, imm64`, `L {{imm64}} w i`, and `L {{imm64}} r i [# off +] ]` direct store fusions), register-direct `PRIM_VEC` helper dispatch (zero `[r13]` guest-stack writes), inline 4×-unrolled AVX2+FMA codegen for `V # 0..5` (`len < 65,536`) with chained `vadd + vrelu` single-pass fusion, and automatic parallel `ParallelPool` dispatch for `len >= 65,536` (`~200 GB/s`).
+  - 4-level L1d/L2/L3/THP cache-blocked GEMM (`V # 6`/`22`, `V # 9`/`25`) with 2 MiB Transparent Huge Page arenas (`MADV_HUGEPAGE`), single-write `C` accumulation (`c_col` in L1d / `c_buf` in L2), shared once-packed `A` across outer `N`-strips, hand-scheduled `core::arch::asm!` `6×8` (`f64`) and `6×16` (`f32`) AVX2+FMA3 micro-kernels (`ymm0..ymm15` explicitly pinned, `disp8` VEX offsets, cross-step pipelining, cold edge-tile fallbacks), 16-core lock-free 16-row dynamic-chunk L3 GEMV (`~60 GFLOP/s` on `1024×1024`), and 1-barrier 2D `(tile_m, tile_n)` atomic work-stealing (reaching **>810 GFLOP/s `f32`** and **~386–397 GFLOP/s `f64`**).
   - Built-in profiler & disassembler (`--profile`, `--dump-jit`): 20 kHz sampling profiler + per-block execution counters + JIT exit telemetry, with optional `objdump` disassembly of the hottest compiled blocks.
 
 ### Verification & Formal Proofs
@@ -382,6 +382,6 @@ Activated with `--jit` (or `/jit` in REPL), executing compiled native code from 
    - Core semantics in `variant-core/src/` are extracted to Lean 4 via `cargo hax into lean` and checked by `lake build` in `variant-core/proofs/lean/`.
    - **44 `sorry`-free Lean 4 theorems** (`ProofObligations.lean`) prove ALU shift saturation/bounds, domain-separated zero-guard data stores (`store_data_no_smc_guard`), unified `VmCtx` store-guard soundness, non-aliasing register index bounds/layout/read-after-write/non-interference/fused add-sub equivalence, `PRIM_VEC` primitive bounds & GEMM dimension packing, `v` overlap copy direction and XOR involution, and semantic equivalence of JIT peephole/unroll rewrites.
 2. **Unit & Integration Tests (`cargo test --workspace`)**:
-   - `variant-core` unit tests (4 tests) and `tests/integration.rs` (26 end-to-end tests) verifying all 28 primitives, non-aliasing registers (`r0..r15`), all 10 `V` vector/matrix AVX2+FMA modes (including `n == 1` GEMV and `VARIANT_THREADS=4` vs `1` multi-threaded parity), assembler float/vector/matrix directives & `examples/linalg.var`, REPL `/show`/`/f64`, metaprogramming directives, self-modifying `if`, inline mutable counters, IVT hooking & chaining, polymorphic `\xor` payloads, viral closures, raw C FFI (`dlopen`/`dlsym`/`ccall`), `forth.var`, and interpreter-vs-JIT parity.
+   - `variant-core` unit tests (4 tests) and `tests/integration.rs` (28 end-to-end tests) verifying all 28 primitives, non-aliasing registers (`r0..r15`), all `V` vector/matrix AVX2+FMA modes (including `beta = 0` `GEMM_SET` overwrite modes, JIT-fused `vadd + vrelu`, `n == 1` GEMV, and multi-threaded GEMM/GEMV & Level-1 parity), assembler float/vector/matrix directives & `examples/linalg.var`, REPL `/show`/`/f64`, metaprogramming directives, self-modifying `if`, inline mutable counters, IVT hooking & chaining, polymorphic `\xor` payloads, viral closures, raw C FFI (`dlopen`/`dlsym`/`ccall`), `forth.var`, and interpreter-vs-JIT parity.
 3. **Interactive Course Verification (`python3 course/verify.py --solutions`)**:
    - Verifies all 8 lessons end-to-end across both interpreter and JIT modes.
