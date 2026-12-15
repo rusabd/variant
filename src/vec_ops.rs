@@ -8,8 +8,9 @@
 
 use variant_core::guard::decode_gemm_dims;
 use variant_core::{
-    VEC_F32_AXPY, VEC_F32_DOT, VEC_F32_GEMM, VEC_F64_ADD, VEC_F64_AXPY, VEC_F64_DOT, VEC_F64_GEMM,
-    VEC_F64_MUL, VEC_F64_RELU, VEC_F64_SCALE,
+    VEC_F32_AXPY, VEC_F32_DOT, VEC_F32_GEMM, VEC_F32_GEMM_SET, VEC_F64_ADD, VEC_F64_AXPY,
+    VEC_F64_DOT, VEC_F64_GEMM, VEC_F64_GEMM_SET, VEC_F64_MUL, VEC_F64_RELU, VEC_F64_SCALE,
+    VEC_FLAG_ZERO_C,
 };
 
 #[inline]
@@ -80,7 +81,8 @@ unsafe fn exec_vec_op_scalar(a: u64, b: u64, dst: u64, len: u64, op: u64) {
                 *pd.add(i) = if v > 0.0 { v } else { 0.0 };
             }
         }
-        VEC_F64_GEMM => {
+        VEC_F64_GEMM | VEC_F64_GEMM_SET => {
+            let zero_c = (op & VEC_FLAG_ZERO_C) != 0;
             let (m, nn, k) = decode_gemm_dims(len);
             let (m, nn, k) = (m as usize, nn as usize, k as usize);
             let pa = a as *const f64;
@@ -88,6 +90,11 @@ unsafe fn exec_vec_op_scalar(a: u64, b: u64, dst: u64, len: u64, op: u64) {
             let pc = dst as *mut f64;
             for i in 0..m {
                 let c_row = pc.add(i * nn);
+                if zero_c {
+                    for j in 0..nn {
+                        *c_row.add(j) = 0.0;
+                    }
+                }
                 let a_row = pa.add(i * k);
                 for kk in 0..k {
                     let aik = *a_row.add(kk);
@@ -115,7 +122,8 @@ unsafe fn exec_vec_op_scalar(a: u64, b: u64, dst: u64, len: u64, op: u64) {
             }
             *(dst as *mut f32) = sum;
         }
-        VEC_F32_GEMM => {
+        VEC_F32_GEMM | VEC_F32_GEMM_SET => {
+            let zero_c = (op & VEC_FLAG_ZERO_C) != 0;
             let (m, nn, k) = decode_gemm_dims(len);
             let (m, nn, k) = (m as usize, nn as usize, k as usize);
             let pa = a as *const f32;
@@ -123,6 +131,11 @@ unsafe fn exec_vec_op_scalar(a: u64, b: u64, dst: u64, len: u64, op: u64) {
             let pc = dst as *mut f32;
             for i in 0..m {
                 let c_row = pc.add(i * nn);
+                if zero_c {
+                    for j in 0..nn {
+                        *c_row.add(j) = 0.0;
+                    }
+                }
                 let a_row = pa.add(i * k);
                 for kk in 0..k {
                     let aik = *a_row.add(kk);
@@ -316,7 +329,7 @@ unsafe fn exec_vec_op_avx2(a: u64, b: u64, dst: u64, len: u64, op: u64) {
                 i += 1;
             }
         }
-        VEC_F64_GEMM => {
+        VEC_F64_GEMM | VEC_F64_GEMM_SET => {
             let (m, nn, k) = decode_gemm_dims(len);
             gemm_f64_avx2(
                 a as *const f64,
@@ -325,6 +338,7 @@ unsafe fn exec_vec_op_avx2(a: u64, b: u64, dst: u64, len: u64, op: u64) {
                 m as usize,
                 nn as usize,
                 k as usize,
+                (op & VEC_FLAG_ZERO_C) != 0,
             );
         }
         VEC_F32_AXPY => {
@@ -397,7 +411,7 @@ unsafe fn exec_vec_op_avx2(a: u64, b: u64, dst: u64, len: u64, op: u64) {
             }
             *(dst as *mut f32) = total;
         }
-        VEC_F32_GEMM => {
+        VEC_F32_GEMM | VEC_F32_GEMM_SET => {
             let (m, nn, k) = decode_gemm_dims(len);
             gemm_f32_avx2(
                 a as *const f32,
@@ -406,6 +420,7 @@ unsafe fn exec_vec_op_avx2(a: u64, b: u64, dst: u64, len: u64, op: u64) {
                 m as usize,
                 nn as usize,
                 k as usize,
+                (op & VEC_FLAG_ZERO_C) != 0,
             );
         }
         _ => {}
@@ -1067,11 +1082,18 @@ unsafe fn hsum256_ps(v: std::arch::x86_64::__m256) -> f32 {
     _mm_cvtss_f32(s3)
 }
 
-/// Fast 4-row-unrolled AVX2+FMA `y += A * x` (`n == 1` GEMM fast path).
+/// Fast 4-row-unrolled AVX2+FMA `y = A * x` / `y += A * x` (`n == 1` GEMM fast path).
 /// Shares every `x` vector load across 4 rows of `A` (4x lower L1 traffic, 8 independent FMA chains).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
-unsafe fn gemv_f64_avx2_slice(a: *const f64, x: *const f64, y: *mut f64, m: usize, k: usize) {
+unsafe fn gemv_f64_avx2_slice(
+    a: *const f64,
+    x: *const f64,
+    y: *mut f64,
+    m: usize,
+    k: usize,
+    zero_c: bool,
+) {
     use std::arch::x86_64::*;
 
     let mut i = 0;
@@ -1132,10 +1154,17 @@ unsafe fn gemv_f64_avx2_slice(a: *const f64, x: *const f64, y: *mut f64, m: usiz
             t3 += *r3.add(kk) * xv;
             kk += 1;
         }
-        *y.add(i) += t0;
-        *y.add(i + 1) += t1;
-        *y.add(i + 2) += t2;
-        *y.add(i + 3) += t3;
+        if zero_c {
+            *y.add(i) = t0;
+            *y.add(i + 1) = t1;
+            *y.add(i + 2) = t2;
+            *y.add(i + 3) = t3;
+        } else {
+            *y.add(i) += t0;
+            *y.add(i + 1) += t1;
+            *y.add(i + 2) += t2;
+            *y.add(i + 3) += t3;
+        }
         i += 4;
     }
     while i < m {
@@ -1151,23 +1180,39 @@ unsafe fn gemv_f64_avx2_slice(a: *const f64, x: *const f64, y: *mut f64, m: usiz
             t0 += *r0.add(kk) * *x.add(kk);
             kk += 1;
         }
-        *y.add(i) += t0;
+        if zero_c {
+            *y.add(i) = t0;
+        } else {
+            *y.add(i) += t0;
+        }
         i += 1;
     }
 }
 
-/// Fast 4-row-unrolled AVX2+FMA `f32` `y += A * x` (`n == 1` GEMM fast path).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
-unsafe fn gemv_f64_avx2(a: *const f64, x: *const f64, y: *mut f64, m: usize, k: usize) {
+unsafe fn gemv_f64_avx2(
+    a: *const f64,
+    x: *const f64,
+    y: *mut f64,
+    m: usize,
+    k: usize,
+    zero_c: bool,
+) {
     let (hw_threads, explicit) = variant_threads_config();
-    // L3-bandwidth bound (~40us/call): 8 threads saturates L3 read BW without vCPU oversubscription
-    let threads = if explicit { hw_threads } else { hw_threads.min(8) };
     let ops = m.saturating_mul(k);
+    // Use all cores when L3-resident (<= 12 MiB, e.g. 1024x1024 = 8 MiB -> 16 L3 slices in parallel!);
+    // cap at 8 when DRAM-bandwidth bound (> 12 MiB) unless VARIANT_THREADS is explicitly set.
+    let threads = if explicit || ops * 8 <= 12 * 1024 * 1024 {
+        hw_threads
+    } else {
+        hw_threads.min(8)
+    };
     if threads > 1 && m >= 64 && ops >= 262_144 {
-        const CHUNK_M: usize = 32; // multiple of 4 rows
-        let total_chunks = (m + CHUNK_M - 1) / CHUNK_M;
-        let nt = threads.min(total_chunks).max(1);
+        // Cache-line-aligned (16 rows = 128B of `y`) lock-free dynamic work-stealing (immune to vCPU preemption!)
+        const CHUNK_M: usize = 16;
+        let groups = m.div_ceil(CHUNK_M);
+        let nt = threads.min(groups).max(1);
         let next_chunk = CachePadded(AtomicUsize::new(0));
         let a_addr = a as usize;
         let x_addr = x as usize;
@@ -1175,7 +1220,7 @@ unsafe fn gemv_f64_avx2(a: *const f64, x: *const f64, y: *mut f64, m: usize, k: 
         ParallelPool::global().run(nt, |_tid, _n| {
             loop {
                 let c = next_chunk.0.fetch_add(1, Ordering::Relaxed);
-                if c >= total_chunks {
+                if c >= groups {
                     break;
                 }
                 let r0 = c * CHUNK_M;
@@ -1187,19 +1232,27 @@ unsafe fn gemv_f64_avx2(a: *const f64, x: *const f64, y: *mut f64, m: usize, k: 
                         (y_addr as *mut f64).add(r0),
                         r1 - r0,
                         k,
+                        zero_c,
                     );
                 }
             }
         });
     } else {
-        gemv_f64_avx2_slice(a, x, y, m, k);
+        gemv_f64_avx2_slice(a, x, y, m, k, zero_c);
     }
 }
 
-/// Fast 4-row-unrolled AVX2+FMA `f32` `y += A * x` (`n == 1` GEMM fast path).
+/// Fast 4-row-unrolled AVX2+FMA `f32` `y = A * x` / `y += A * x` (`n == 1` GEMM fast path).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
-unsafe fn gemv_f32_avx2_slice(a: *const f32, x: *const f32, y: *mut f32, m: usize, k: usize) {
+unsafe fn gemv_f32_avx2_slice(
+    a: *const f32,
+    x: *const f32,
+    y: *mut f32,
+    m: usize,
+    k: usize,
+    zero_c: bool,
+) {
     use std::arch::x86_64::*;
 
     let mut i = 0;
@@ -1256,10 +1309,17 @@ unsafe fn gemv_f32_avx2_slice(a: *const f32, x: *const f32, y: *mut f32, m: usiz
             t3 += *r3.add(kk) * xv;
             kk += 1;
         }
-        *y.add(i) += t0;
-        *y.add(i + 1) += t1;
-        *y.add(i + 2) += t2;
-        *y.add(i + 3) += t3;
+        if zero_c {
+            *y.add(i) = t0;
+            *y.add(i + 1) = t1;
+            *y.add(i + 2) = t2;
+            *y.add(i + 3) = t3;
+        } else {
+            *y.add(i) += t0;
+            *y.add(i + 1) += t1;
+            *y.add(i + 2) += t2;
+            *y.add(i + 3) += t3;
+        }
         i += 4;
     }
     while i < m {
@@ -1275,20 +1335,36 @@ unsafe fn gemv_f32_avx2_slice(a: *const f32, x: *const f32, y: *mut f32, m: usiz
             t0 += *r0.add(kk) * *x.add(kk);
             kk += 1;
         }
-        *y.add(i) += t0;
+        if zero_c {
+            *y.add(i) = t0;
+        } else {
+            *y.add(i) += t0;
+        }
         i += 1;
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
-unsafe fn gemv_f32_avx2(a: *const f32, x: *const f32, y: *mut f32, m: usize, k: usize) {
+unsafe fn gemv_f32_avx2(
+    a: *const f32,
+    x: *const f32,
+    y: *mut f32,
+    m: usize,
+    k: usize,
+    zero_c: bool,
+) {
     let (hw_threads, explicit) = variant_threads_config();
-    let threads = if explicit { hw_threads } else { hw_threads.min(8) };
-    if threads > 1 && m >= 64 && m.saturating_mul(k) >= 262_144 {
-        const CHUNK_M: usize = 32;
-        let total_chunks = (m + CHUNK_M - 1) / CHUNK_M;
-        let nt = threads.min(total_chunks).max(1);
+    let ops = m.saturating_mul(k);
+    let threads = if explicit || ops * 4 <= 12 * 1024 * 1024 {
+        hw_threads
+    } else {
+        hw_threads.min(8)
+    };
+    if threads > 1 && m >= 64 && ops >= 262_144 {
+        const CHUNK_M: usize = 16;
+        let groups = m.div_ceil(CHUNK_M);
+        let nt = threads.min(groups).max(1);
         let next_chunk = CachePadded(AtomicUsize::new(0));
         let a_addr = a as usize;
         let x_addr = x as usize;
@@ -1296,7 +1372,7 @@ unsafe fn gemv_f32_avx2(a: *const f32, x: *const f32, y: *mut f32, m: usize, k: 
         ParallelPool::global().run(nt, |_tid, _n| {
             loop {
                 let c = next_chunk.0.fetch_add(1, Ordering::Relaxed);
-                if c >= total_chunks {
+                if c >= groups {
                     break;
                 }
                 let r0 = c * CHUNK_M;
@@ -1308,12 +1384,13 @@ unsafe fn gemv_f32_avx2(a: *const f32, x: *const f32, y: *mut f32, m: usize, k: 
                         (y_addr as *mut f32).add(r0),
                         r1 - r0,
                         k,
+                        zero_c,
                     );
                 }
             }
         });
     } else {
-        gemv_f32_avx2_slice(a, x, y, m, k);
+        gemv_f32_avx2_slice(a, x, y, m, k, zero_c);
     }
 }
 
@@ -1326,12 +1403,13 @@ unsafe fn gemm_f64_avx2(
     m: usize,
     n: usize,
     k: usize,
+    zero_c: bool,
 ) {
     if m == 0 || n == 0 || k == 0 {
         return;
     }
     if n == 1 {
-        gemv_f64_avx2(a, b, c, m, k);
+        gemv_f64_avx2(a, b, c, m, k, zero_c);
         return;
     }
     const MR: usize = 6;
@@ -1551,12 +1629,17 @@ unsafe fn gemm_f64_avx2(
                                                 let ap = ap_sub.add(a_idx * kb * MR);
                                                 let c_dst = c_ptr
                                                     .add((ic + ir) * n + jc_outer + jr_start + jr);
+                                                let c_init = if zero_c && ks_super == 0 {
+                                                    std::ptr::null()
+                                                } else {
+                                                    c_dst as *const f64
+                                                };
                                                 let (c_in, ldc_in, c_out, ldc_out) =
                                                     if sub_steps == 1 {
-                                                        (c_dst as *const f64, n, c_dst, n)
+                                                        (c_init, n, c_dst, n)
                                                     } else if first_sub {
                                                         let cb = cb_col.add(ir * NR);
-                                                        (c_dst as *const f64, n, cb, NR)
+                                                        (c_init, n, cb, NR)
                                                     } else if last_sub {
                                                         let cb = cb_col.add(ir * NR);
                                                         (cb as *const f64, NR, c_dst, n)
@@ -1677,11 +1760,16 @@ unsafe fn gemm_f64_avx2(
                                     let mr_rem = (mb - ir).min(MR);
                                     let ap = ap_slab.add(a_panel_idx * kb * MR);
                                     let c_dst = c.add((ic + ir) * n + jc + jr);
+                                    let c_init = if zero_c {
+                                        std::ptr::null()
+                                    } else {
+                                        c_dst as *const f64
+                                    };
                                     let (c_in, ldc_in, c_out, ldc_out) = if k_steps == 1 {
-                                        (c_dst as *const f64, n, c_dst, n)
+                                        (c_init, n, c_dst, n)
                                     } else if first_k {
                                         let cb = cb_base.add(ir * ldc_buf_1t + jr);
-                                        (c_dst as *const f64, n, cb, ldc_buf_1t)
+                                        (c_init, n, cb, ldc_buf_1t)
                                     } else if last_k {
                                         let cb = cb_base.add(ir * ldc_buf_1t + jr);
                                         (cb as *const f64, ldc_buf_1t, c_dst, n)
@@ -2014,12 +2102,13 @@ unsafe fn gemm_f32_avx2(
     m: usize,
     n: usize,
     k: usize,
+    zero_c: bool,
 ) {
     if m == 0 || n == 0 || k == 0 {
         return;
     }
     if n == 1 {
-        gemv_f32_avx2(a, b, c, m, k);
+        gemv_f32_avx2(a, b, c, m, k, zero_c);
         return;
     }
     const MR: usize = 6;
@@ -2231,12 +2320,17 @@ unsafe fn gemm_f32_avx2(
                                                 let ap = ap_sub.add(a_idx * kb * MR);
                                                 let c_dst = c_ptr
                                                     .add((ic + ir) * n + jc_outer + jr_start + jr);
+                                                let c_init = if zero_c && ks_super == 0 {
+                                                    std::ptr::null()
+                                                } else {
+                                                    c_dst as *const f32
+                                                };
                                                 let (c_in, ldc_in, c_out, ldc_out) =
                                                     if sub_steps == 1 {
-                                                        (c_dst as *const f32, n, c_dst, n)
+                                                        (c_init, n, c_dst, n)
                                                     } else if first_sub {
                                                         let cb = cb_col.add(ir * NR);
-                                                        (c_dst as *const f32, n, cb, NR)
+                                                        (c_init, n, cb, NR)
                                                     } else if last_sub {
                                                         let cb = cb_col.add(ir * NR);
                                                         (cb as *const f32, NR, c_dst, n)
@@ -2356,11 +2450,16 @@ unsafe fn gemm_f32_avx2(
                                     let mr_rem = (mb - ir).min(MR);
                                     let ap = ap_slab.add(a_panel_idx * kb * MR);
                                     let c_dst = c.add((ic + ir) * n + jc + jr);
+                                    let c_init = if zero_c {
+                                        std::ptr::null()
+                                    } else {
+                                        c_dst as *const f32
+                                    };
                                     let (c_in, ldc_in, c_out, ldc_out) = if k_steps == 1 {
-                                        (c_dst as *const f32, n, c_dst, n)
+                                        (c_init, n, c_dst, n)
                                     } else if first_k {
                                         let cb = cb_base.add(ir * ldc_buf_1t + jr);
-                                        (c_dst as *const f32, n, cb, ldc_buf_1t)
+                                        (c_init, n, cb, ldc_buf_1t)
                                     } else if last_k {
                                         let cb = cb_base.add(ir * ldc_buf_1t + jr);
                                         (cb as *const f32, ldc_buf_1t, c_dst, n)

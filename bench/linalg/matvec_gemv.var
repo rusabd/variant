@@ -34,8 +34,7 @@
 )
 
 \word matvec_pass (
-  r 13 r 6 r 6 r 11 vscale
-  r 4 r 1 r 6 r 12 dgemm
+  r 4 r 1 r 6 r 12 dgemm_set
   r 6 r 5 r 6 r 11 vadd
   r 6 # 0 r 6 r 11 vrelu
   r 6 r 1 r 7 r 11 vdot

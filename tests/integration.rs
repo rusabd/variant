@@ -1095,3 +1095,138 @@ x y # 2 vdot_val
     // dot([5, 7], [19, 43]) = 95 + 301 = 396
     assert!(stdout.contains("[1] 396"), "missing dot result 396 in:\n{}", stdout);
 }
+
+#[test]
+fn test_gemm_set_overwrite_and_fused_vadd_vrelu_jit_parity() {
+    // 1. Test `VEC_F64_GEMM_SET` (22) and `VEC_F32_GEMM_SET` (25) overwrite dirty C/y buffers
+    //    across odd multi-K-slab dimensions (M=67, N=53, K=301 -> >1 KC=256 slab) and 1T vs MT!
+    let (m, n, k) = (211usize, 209usize, 301usize);
+    let packed: u64 = (m as u64) | ((n as u64) << 20) | ((k as u64) << 40);
+    let a64: Vec<f64> = (0..m * k).map(|i| [1.0, -0.5, 0.25, -0.125][i & 3]).collect();
+    let b64: Vec<f64> = (0..k * n).map(|i| [0.5, 0.25, -0.5, 0.125][i & 3]).collect();
+    let mut c64_dirty_1t = vec![999.0f64; m * n];
+    let mut c64_dirty_mt = vec![-777.0f64; m * n];
+    let mut c64_ref = vec![0.0f64; m * n];
+
+    let a32: Vec<f32> = a64.iter().map(|&v| v as f32).collect();
+    let b32: Vec<f32> = b64.iter().map(|&v| v as f32).collect();
+    let mut c32_dirty_1t = vec![999.0f32; m * n];
+    let mut c32_dirty_mt = vec![-777.0f32; m * n];
+    let mut c32_ref = vec![0.0f32; m * n];
+
+    unsafe {
+        std::env::set_var("VARIANT_THREADS", "1");
+        variant::vec_ops::exec_vec_op(
+            a64.as_ptr() as u64,
+            b64.as_ptr() as u64,
+            c64_ref.as_mut_ptr() as u64,
+            packed,
+            variant_core::VEC_F64_GEMM,
+        );
+        variant::vec_ops::exec_vec_op(
+            a64.as_ptr() as u64,
+            b64.as_ptr() as u64,
+            c64_dirty_1t.as_mut_ptr() as u64,
+            packed,
+            variant_core::VEC_F64_GEMM_SET,
+        );
+        variant::vec_ops::exec_vec_op(
+            a32.as_ptr() as u64,
+            b32.as_ptr() as u64,
+            c32_ref.as_mut_ptr() as u64,
+            packed,
+            variant_core::VEC_F32_GEMM,
+        );
+        variant::vec_ops::exec_vec_op(
+            a32.as_ptr() as u64,
+            b32.as_ptr() as u64,
+            c32_dirty_1t.as_mut_ptr() as u64,
+            packed,
+            variant_core::VEC_F32_GEMM_SET,
+        );
+
+        std::env::set_var("VARIANT_THREADS", "4");
+        variant::vec_ops::exec_vec_op(
+            a64.as_ptr() as u64,
+            b64.as_ptr() as u64,
+            c64_dirty_mt.as_mut_ptr() as u64,
+            packed,
+            variant_core::VEC_F64_GEMM_SET,
+        );
+        variant::vec_ops::exec_vec_op(
+            a32.as_ptr() as u64,
+            b32.as_ptr() as u64,
+            c32_dirty_mt.as_mut_ptr() as u64,
+            packed,
+            variant_core::VEC_F32_GEMM_SET,
+        );
+        std::env::remove_var("VARIANT_THREADS");
+    }
+    for i in 0..(m * n) {
+        assert_eq!(c64_dirty_1t[i].to_bits(), c64_ref[i].to_bits());
+        assert_eq!(c64_dirty_mt[i].to_bits(), c64_ref[i].to_bits());
+        assert_eq!(c32_dirty_1t[i].to_bits(), c32_ref[i].to_bits());
+        assert_eq!(c32_dirty_mt[i].to_bits(), c32_ref[i].to_bits());
+    }
+
+    // 2. Test JIT register-direct `dgemm_set` + fused `vadd` + `vrelu` + `vdot` on odd tail len=37
+    let src = r#"
+        \include("linalg.var")
+        // Allocate dirty y[37], x[37], bias[37], A[37*37], out_dot[1] on heap + 8192
+        heap L {{8192}} add w 4                      // A (37*37 f64)
+        heap L {{19648}} add w 1                     // x (37 f64)
+        heap L {{20000}} add w 5                     // b (37 f64)
+        heap L {{20352}} add w 6                     // y (37 f64, pre-filled with 999.0!)
+        heap L {{20704}} add w 7                     // dot scalar
+        # 37 w 11
+        L {{0x0000250000100025}} w 12                // M=37, N=1, K=37
+
+        # 0 w 0
+        begin r 0 # 37 lt while
+          \f64(999.0) r 6 r 0 f64_set
+          \f64(0.5)   r 1 r 0 f64_set
+          \f64(-2.0)  r 5 r 0 f64_set
+          r 0 # 1 add w 0
+        repeat
+        # 0 w 0
+        begin r 0 L {{1369}} lt while
+          \f64(0.25) r 4 r 0 f64_set
+          r 0 # 1 add w 0
+        repeat
+        // Make row 3 positive after bias (-2.0): 37 * (1.0 * 0.5) - 2.0 = 16.5
+        # 0 w 0
+        begin r 0 # 37 lt while
+          \f64(1.0) r 4 # 111 r 0 add f64_set
+          r 0 # 1 add w 0
+        repeat
+
+        r 4 r 1 r 6 r 12 dgemm_set
+        r 6 r 5 r 6 r 11 vadd
+        r 6 # 0 r 6 r 11 vrelu
+        r 6 r 1 r 7 r 11 vdot
+        r 7 ld64
+        ;
+    "#;
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let code = assemble_str(src, Some(&base)).expect("assemble fused vadd+vrelu");
+
+    let run = |use_jit: bool| -> u64 {
+        let mut vm = Vm::new();
+        let entry = vm.load_chunk(&code).expect("load");
+        let res = if use_jit {
+            let mut jit = variant::jit::JitEngine::new(&mut vm);
+            jit.run(&mut vm, entry)
+        } else {
+            vm.run_from(entry)
+        };
+        assert!(matches!(res, HaltReason::Returned(_)));
+        vm.stack_slice()[0]
+    };
+    let v_interp = run(false);
+    let v_jit = run(true);
+    assert_eq!(v_interp, v_jit);
+    // All rows != 3 have 37*(0.25*0.5) - 2.0 = 4.625 - 2.0 = 2.625 (36 rows)
+    // Row 3 has 37*(1.0*0.5) - 2.0 = 18.5 - 2.0 = 16.5 (1 row)
+    // dot with x=0.5: 0.5 * (36 * 2.625 + 16.5) = 0.5 * (94.5 + 16.5) = 55.5
+    assert_eq!(f64::from_bits(v_jit), 55.5);
+}

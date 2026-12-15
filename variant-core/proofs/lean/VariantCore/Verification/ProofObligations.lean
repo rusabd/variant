@@ -1155,30 +1155,59 @@ theorem decode_gemm_dims_bounded (packed : Std.U64) :
     simp only [guard.decode_gemm_dims, hlim, hmask, bind_ok, hnlt, ↓reduceIte, lift, hshr20, hshr40]
     rfl
 
-/-- Element byte width classification is exact: `f64` ops (`0..=6`) -> `8`, `f32` ops (`7..=9`) -> `4`,
-    and every valid op (`vec_is_valid_op op = ok true`) has positive width. -/
+/-- Element byte width classification is exact: `f64` ops (`0..=6` and `22`) -> `8`,
+    `f32` ops (`7..=9` and `25`) -> `4`, and every valid op (`vec_is_valid_op op = ok true`)
+    has positive width. -/
 theorem vec_elem_bytes_valid_spec (op : Std.U64) :
     guard.vec_elem_bytes op =
-      ok (if op.val ≤ 6 then 8#u64 else if op.val ≤ 9 then 4#u64 else 0#u64) ∧
-    (guard.vec_is_valid_op op = ok true ↔ op.val ≤ 9) := by
-  constructor
-  · simp only [guard.vec_elem_bytes]
-    have h6 : (op ≤ 6#u64) ↔ op.val ≤ 6 := by
-      change (op.val ≤ (6#u64).val) ↔ op.val ≤ 6
-      have : (6#u64).val = 6 := by decide
-      omega
-    have h9 : (op ≤ 9#u64) ↔ op.val ≤ 9 := by
-      change (op.val ≤ (9#u64).val) ↔ op.val ≤ 9
-      have : (9#u64).val = 9 := by decide
-      omega
-    by_cases hc6 : op.val ≤ 6
-    · simp [h6.mpr hc6, hc6]
-    · by_cases hc9 : op.val ≤ 9
-      · simp [mt h6.mp hc6, hc6, h9.mpr hc9, hc9]
-      · simp [mt h6.mp hc6, hc6, mt h9.mp hc9, hc9]
-  · simp only [guard.vec_is_valid_op, ok.injEq, decide_eq_true_eq]
+      ok (if op.val ≤ 6 ∨ op.val = 22 then 8#u64
+          else if op.val ≤ 9 ∨ op.val = 25 then 4#u64
+          else 0#u64) ∧
+    (guard.vec_is_valid_op op = ok true ↔ (op.val ≤ 9 ∨ op.val = 22 ∨ op.val = 25)) := by
+  have h6 : (op ≤ 6#u64) ↔ op.val ≤ 6 := by
+    change (op.val ≤ (6#u64).val) ↔ op.val ≤ 6
+    have : (6#u64).val = 6 := by decide
+    omega
+  have h9 : (op ≤ 9#u64) ↔ op.val ≤ 9 := by
     change (op.val ≤ (9#u64).val) ↔ op.val ≤ 9
     have : (9#u64).val = 9 := by decide
     omega
+  have h22 : (op = 22#u64) ↔ op.val = 22 := by
+    constructor
+    · intro h; subst h; decide
+    · intro h
+      apply uscalar_ext
+      apply BitVec.eq_of_toNat_eq
+      change op.val = (22#u64).val
+      have : (22#u64).val = 22 := by decide
+      omega
+  have h25 : (op = 25#u64) ↔ op.val = 25 := by
+    constructor
+    · intro h; subst h; decide
+    · intro h
+      apply uscalar_ext
+      apply BitVec.eq_of_toNat_eq
+      change op.val = (25#u64).val
+      have : (25#u64).val = 25 := by decide
+      omega
+  constructor
+  · simp only [guard.vec_elem_bytes]
+    by_cases hc6 : op.val ≤ 6
+    · simp [h6.mpr hc6, hc6]
+    · by_cases hc22 : op.val = 22
+      · simp [h22.mpr hc22]
+      · by_cases hc9 : op.val ≤ 9
+        · simp [mt h6.mp hc6, mt h22.mp hc22, h9.mpr hc9, hc6, hc22, hc9]
+        · by_cases hc25 : op.val = 25
+          · simp [h25.mpr hc25]
+          · simp [mt h6.mp hc6, mt h22.mp hc22, mt h9.mp hc9, mt h25.mp hc25, hc6, hc22, hc9, hc25]
+  · simp only [guard.vec_is_valid_op]
+    by_cases hc9 : op.val ≤ 9
+    · simp [h9.mpr hc9, hc9]
+    · by_cases hc22 : op.val = 22
+      · simp [h22.mpr hc22]
+      · by_cases hc25 : op.val = 25
+        · simp [h25.mpr hc25]
+        · simp [mt h9.mp hc9, mt h22.mp hc22, mt h25.mp hc25, hc9, hc22, hc25]
 
 end VariantCore.Verification

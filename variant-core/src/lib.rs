@@ -51,6 +51,10 @@ pub const VEC_F32_AXPY: u64 = 7;
 pub const VEC_F32_DOT: u64 = 8;
 pub const VEC_F32_GEMM: u64 = 9;
 pub const VEC_OP_COUNT: u64 = 10;
+pub const VEC_MODE_MASK: u64 = 0x0F;
+pub const VEC_FLAG_ZERO_C: u64 = 0x10;
+pub const VEC_F64_GEMM_SET: u64 = 22; // VEC_F64_GEMM | VEC_FLAG_ZERO_C
+pub const VEC_F32_GEMM_SET: u64 = 25; // VEC_F32_GEMM | VEC_FLAG_ZERO_C
 
 pub const DEFAULT_OPS: &[(u8, u64)] = &[
     (0x00, PRIM_NOP),

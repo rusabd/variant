@@ -74,23 +74,23 @@ pub fn decode_gemm_dims(packed: u64) -> (u64, u64, u64) {
     }
 }
 
-/// Element byte width for `PRIM_VEC` operation `op`:
-/// `8` for `f64` modes (`0..=6`), `4` for `f32` modes (`7..=9`), `0` for unknown modes.
+/// Element byte width for `PRIM_VEC` operation `op` (including `beta = 0` overwrite GEMM modes `22` and `25`):
+/// `8` for `f64` modes (`0..=6`, `22`), `4` for `f32` modes (`7..=9`, `25`), `0` for unknown modes.
 #[inline(always)]
 pub fn vec_elem_bytes(op: u64) -> u64 {
-    if op <= 6 {
+    if op <= 6 || op == 22 {
         8
-    } else if op <= 9 {
+    } else if op <= 9 || op == 25 {
         4
     } else {
         0
     }
 }
 
-/// Returns `true` iff `op` is a defined `PRIM_VEC` mode (`0..=9`).
+/// Returns `true` iff `op` is a defined `PRIM_VEC` mode (`0..=9`, `22`, or `25`).
 #[inline(always)]
 pub fn vec_is_valid_op(op: u64) -> bool {
-    op <= 9
+    op <= 9 || op == 22 || op == 25
 }
 
 /// Unified single-range unsigned wraparound check for an unaligned store of `width` bytes

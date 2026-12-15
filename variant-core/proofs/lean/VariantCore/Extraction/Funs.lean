@@ -387,15 +387,25 @@ def guard.decode_gemm_dims
 def guard.vec_elem_bytes (op : Std.U64) : RustM Std.U64 := do
   if op <= 6#u64
   then ok 8#u64
-  else if op <= 9#u64
-       then ok 4#u64
-       else ok 0#u64
+  else
+    if op = 22#u64
+    then ok 8#u64
+    else
+      if op <= 9#u64
+      then ok 4#u64
+      else if op = 25#u64
+           then ok 4#u64
+           else ok 0#u64
 
 /-- [variant_core::guard::vec_is_valid_op]:
     Source: 'src/guard.rs', lines 92:0-94:1
     Visibility: public -/
 def guard.vec_is_valid_op (op : Std.U64) : RustM Bool := do
-  ok (op <= 9#u64)
+  if op <= 9#u64
+  then ok true
+  else if op = 22#u64
+       then ok true
+       else ok (op = 25#u64)
 
 /-- [variant_core::guard::store_may_overlap_region]:
     Source: 'src/guard.rs', lines 103:0-108:1
@@ -727,8 +737,28 @@ def guard.two_ptr_swap_guard
     Visibility: public -/
 @[global_simps, irreducible] def VEC_OP_COUNT : Std.U64 := 10#u64
 
+/-- [variant_core::VEC_MODE_MASK]
+    Source: 'src/lib.rs', lines 54:0-54:36
+    Visibility: public -/
+@[global_simps, irreducible] def VEC_MODE_MASK : Std.U64 := 15#u64
+
+/-- [variant_core::VEC_FLAG_ZERO_C]
+    Source: 'src/lib.rs', lines 55:0-55:38
+    Visibility: public -/
+@[global_simps, irreducible] def VEC_FLAG_ZERO_C : Std.U64 := 16#u64
+
+/-- [variant_core::VEC_F64_GEMM_SET]
+    Source: 'src/lib.rs', lines 56:0-56:37
+    Visibility: public -/
+@[global_simps, irreducible] def VEC_F64_GEMM_SET : Std.U64 := 22#u64
+
+/-- [variant_core::VEC_F32_GEMM_SET]
+    Source: 'src/lib.rs', lines 57:0-57:37
+    Visibility: public -/
+@[global_simps, irreducible] def VEC_F32_GEMM_SET : Std.U64 := 25#u64
+
 /-- [variant_core::DEFAULT_OPS]
-    Source: 'src/lib.rs', lines 55:0-85:2
+    Source: 'src/lib.rs', lines 59:0-89:2
     Visibility: public -/
 @[global_simps, irreducible]
 def DEFAULT_OPS : RustM (Slice (Std.U8 × Std.U64)) :=
@@ -746,7 +776,7 @@ def DEFAULT_OPS : RustM (Slice (Std.U8 × Std.U64)) :=
       ])
 
 /-- [variant_core::is_primitive_entry]:
-    Source: 'src/lib.rs', lines 90:0-92:1
+    Source: 'src/lib.rs', lines 94:0-96:1
     Visibility: public -/
 def is_primitive_entry (ivt_entry : Std.U64) : RustM Bool := do
   ok (ivt_entry < PRIM_LIMIT)

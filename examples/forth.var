@@ -39,6 +39,8 @@
 \macro saxpy  ( # 7 V )
 \macro sdot   ( # 8 V )
 \macro sgemm  ( # 9 V )
+\macro dgemm_set ( # 22 V )
+\macro sgemm_set ( # 25 V )
 
 // Forth-style signed comparisons: -1 = TRUE, 0 = FALSE
 \macro lt    ( - # 63 > )

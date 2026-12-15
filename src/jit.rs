@@ -3269,6 +3269,147 @@ impl JitEngine {
                     let b2 = unsafe { *((cur_ip + 2) as *const u8) };
                     let e2 = vm.ctx.ivt[b2 as usize];
 
+                    // 0a. Register-direct `PRIM_VEC` (`r ra r rb r rd (r rn | # n8 | L {{n64}}) # op V`)
+                    //     + fused `vadd` + `vrelu` (`dst[i] = max(0.0, a[i] + b[i])`) with ZERO `[r13]` traffic!
+                    if e2 == PRIM_REG_GET
+                        && vm.ctx.ivt[unsafe { *((cur_ip + 4) as *const u8) } as usize]
+                            == PRIM_REG_GET
+                    {
+                        let rb = unsafe { *((cur_ip + 3) as *const u8) } & REG_INDEX_MASK;
+                        let rd = unsafe { *((cur_ip + 5) as *const u8) } & REG_INDEX_MASK;
+                        let p_len = cur_ip + 6;
+                        let e_len = vm.ctx.ivt[unsafe { *(p_len as *const u8) } as usize];
+                        // Parse `<LEN>`: `(is_reg, reg_or_0, imm_val, byte_len, opt_lit64_targets)`
+                        let len_parsed: Option<(bool, u8, u64, u64, Option<(u64, u64)>)> =
+                            if e_len == PRIM_REG_GET {
+                                let rn =
+                                    unsafe { *((p_len + 1) as *const u8) } & REG_INDEX_MASK;
+                                Some((true, rn, 0, 2, None))
+                            } else if e_len == PRIM_LIT8
+                                && !self.live_operands.contains(&(p_len + 1))
+                            {
+                                let n8 = unsafe { *((p_len + 1) as *const u8) } as u64;
+                                Some((false, 0, n8, 2, None))
+                            } else if e_len >= PRIM_LIMIT {
+                                if let Some(add_t) = self.match_std_lit64_routine(vm, e_len) {
+                                    let any_live = (0..8u64)
+                                        .any(|k| self.live_operands.contains(&(p_len + 1 + k)));
+                                    if !any_live {
+                                        let n64 = unsafe {
+                                            ((p_len + 1) as *const u64).read_unaligned()
+                                        };
+                                        Some((false, 0, n64, 9, Some((e_len, add_t))))
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+
+                        if let Some((len_is_reg, rn, n_imm, len_bytes, opt_l64)) = len_parsed {
+                            let p_op = p_len + len_bytes;
+                            if vm.ctx.ivt[unsafe { *(p_op as *const u8) } as usize] == PRIM_LIT8
+                                && !self.live_operands.contains(&(p_op + 1))
+                                && vm.ctx.ivt[unsafe { *((p_op + 2) as *const u8) } as usize]
+                                    == PRIM_VEC
+                            {
+                                let vec_op = unsafe { *((p_op + 1) as *const u8) } as u64;
+                                let after_v1 = p_op + 3;
+
+                                // Check chained `r rd # _ r rd <same LEN> # 5 V` after `vadd` (`vec_op == 0`)!
+                                let mut fused_relu_end: Option<u64> = None;
+                                if self.has_avx2_fma
+                                    && vec_op == VEC_F64_ADD
+                                    && (idx == rd || rb == rd)
+                                    && len_is_reg
+                                    && unsafe {
+                                        let q = after_v1 as *const u8;
+                                        vm.ctx.ivt[*q as usize] == PRIM_REG_GET
+                                            && (*q.add(1) & REG_INDEX_MASK) == rd
+                                            && vm.ctx.ivt[*q.add(2) as usize] == PRIM_LIT8
+                                            && !self.live_operands.contains(&(after_v1 + 3))
+                                            && vm.ctx.ivt[*q.add(4) as usize] == PRIM_REG_GET
+                                            && (*q.add(5) & REG_INDEX_MASK) == rd
+                                            && vm.ctx.ivt[*q.add(6) as usize] == PRIM_REG_GET
+                                            && (*q.add(7) & REG_INDEX_MASK) == rn
+                                            && vm.ctx.ivt[*q.add(8) as usize] == PRIM_LIT8
+                                            && !self.live_operands.contains(&(after_v1 + 9))
+                                            && *q.add(9) == (VEC_F64_RELU as u8)
+                                            && vm.ctx.ivt[*q.add(10) as usize] == PRIM_VEC
+                                    }
+                                {
+                                    fused_relu_end = Some(after_v1 + 11);
+                                }
+
+                                let end_ip = fused_relu_end.unwrap_or(after_v1);
+                                self.mark_all_bytes(cur_ip, end_ip - cur_ip);
+                                self.operand_addrs.insert(p_op + 1);
+                                if !len_is_reg {
+                                    for k in 0..(len_bytes - 1) {
+                                        self.operand_addrs.insert(p_len + 1 + k);
+                                    }
+                                    if let Some((l_entry, add_t)) = opt_l64 {
+                                        self.mark_all_bytes(l_entry, 9);
+                                        self.operand_addrs.insert(l_entry + 5);
+                                        self.mark_all_bytes(add_t, 6);
+                                    }
+                                }
+                                if fused_relu_end.is_some() {
+                                    self.operand_addrs.insert(after_v1 + 3);
+                                    self.operand_addrs.insert(after_v1 + 9);
+                                    emit_reg_load_to(&mut e, RAX, idx);
+                                    emit_reg_load_to(&mut e, RSI, rb);
+                                    emit_reg_load_to(&mut e, RDX, rd);
+                                    emit_reg_load_to(&mut e, RCX, rn);
+                                    emit_inline_vec_add_relu_f64(&mut e);
+                                    cur_ip = end_ip;
+                                    continue;
+                                }
+                                if self.has_avx2_fma && vec_op <= 5 {
+                                    emit_reg_load_to(&mut e, RAX, idx);
+                                    emit_reg_load_to(&mut e, RSI, rb);
+                                    emit_reg_load_to(&mut e, RDX, rd);
+                                    if len_is_reg {
+                                        emit_reg_load_to(&mut e, RCX, rn);
+                                    } else if n_imm <= u32::MAX as u64 {
+                                        e.mov_r32_imm32(RCX, n_imm as u32);
+                                    } else {
+                                        e.mov_r64_imm64(RCX, n_imm);
+                                    }
+                                    emit_inline_vec_f64(&mut e, vec_op);
+                                    cur_ip = end_ip;
+                                    continue;
+                                }
+                                // Direct register-to-C-ABI call to `jit_helper_vec(a, b, dst, len, op)`!
+                                st.flush_tos(&mut e);
+                                emit_reg_load_to(&mut e, RDI, idx);
+                                emit_reg_load_to(&mut e, RSI, rb);
+                                emit_reg_load_to(&mut e, RDX, rd);
+                                if len_is_reg {
+                                    emit_reg_load_to(&mut e, RCX, rn);
+                                } else if n_imm <= u32::MAX as u64 {
+                                    e.mov_r32_imm32(RCX, n_imm as u32);
+                                } else {
+                                    e.mov_r64_imm64(RCX, n_imm);
+                                }
+                                emit_spill_hw_regs(&mut e);
+                                e.mov_r32_imm32(R8, vec_op as u32);
+                                e.mov_r64_mem(
+                                    RAX,
+                                    RBX,
+                                    offset_of!(JitRuntime, helper_vec) as i32,
+                                );
+                                e.call_r64(RAX);
+                                emit_reload_hw_regs(&mut e);
+                                cur_ip = end_ip;
+                                continue;
+                            }
+                        }
+                    }
+
                     // 0. `r i lt not until` (e.g. `sieve_loop`: `r 3 # 1 + d w 3; r 4 lt not until`)!
                     if self.match_lt_at(vm, cur_ip + 2) && self.match_not_at(vm, cur_ip + 6) {
                         if let Some((rel, rel_addr, fallthrough_ip)) =
@@ -8464,6 +8605,68 @@ fn emit_inline_vec_f64(e: &mut Emitter, op: u64) {
     }
 }
 
+/// Fused inline 4x-unrolled AVX2 `vadd` + `vrelu`: `dst[i] = max(0.0, a[i] + b[i])`.
+/// Inputs: `RAX = a`, `RSI = b`, `RDX = dst`, `RCX = len`. Preserves `RBP, RBX, R8..R15`.
+fn emit_inline_vec_add_relu_f64(e: &mut Emitter) {
+    e.vxorpd_ymm(4, 4, 4);
+    e.cmp_r64_imm8(RCX, 16);
+    let j_t4 = e.jb_rel32_placeholder();
+    while e.pos % 16 != 0 {
+        e.u8(0x90);
+    }
+    let l16 = e.pos;
+    for u in 0..4 {
+        let d = (u * 32) as i32;
+        let y = u as u8;
+        e.vmovupd_ymm_mem(y, RAX, d);
+        e.vaddpd_ymm_mem(y, y, RSI, d);
+        e.vmaxpd_ymm(y, 4, y);
+        e.vmovupd_mem_ymm(RDX, d, y);
+    }
+    e.add_r64_imm32(RAX, 128);
+    e.add_r64_imm32(RSI, 128);
+    e.add_r64_imm32(RDX, 128);
+    e.sub_r64_imm8(RCX, 16);
+    e.cmp_r64_imm8(RCX, 16);
+    e.jae_rel32_to(l16);
+
+    let t4_pos = e.pos;
+    e.patch_rel32(j_t4, t4_pos);
+    e.cmp_r64_imm8(RCX, 4);
+    let j_t1 = e.jb_rel32_placeholder();
+    let l4 = e.pos;
+    e.vmovupd_ymm_mem(0, RAX, 0);
+    e.vaddpd_ymm_mem(0, 0, RSI, 0);
+    e.vmaxpd_ymm(0, 4, 0);
+    e.vmovupd_mem_ymm(RDX, 0, 0);
+    e.add_r64_imm8(RAX, 32);
+    e.add_r64_imm8(RSI, 32);
+    e.add_r64_imm8(RDX, 32);
+    e.sub_r64_imm8(RCX, 4);
+    e.cmp_r64_imm8(RCX, 4);
+    e.jae_rel32_to(l4);
+
+    let t1_pos = e.pos;
+    e.patch_rel32(j_t1, t1_pos);
+    e.test_r64_r64(RCX, RCX);
+    let j_done = e.jz_rel32_placeholder();
+    let l1 = e.pos;
+    e.vmovsd_xmm_mem(0, RAX, 0);
+    e.vaddsd_xmm_mem(0, 0, RSI, 0);
+    e.vmaxsd_xmm(0, 4, 0);
+    e.vmovsd_mem_xmm(RDX, 0, 0);
+    e.add_r64_imm8(RAX, 8);
+    e.add_r64_imm8(RSI, 8);
+    e.add_r64_imm8(RDX, 8);
+    e.sub_r64_imm8(RCX, 1);
+    let j_back = e.jne_rel32_placeholder();
+    e.patch_rel32(j_back, l1);
+
+    let done_pos = e.pos;
+    e.patch_rel32(j_done, done_pos);
+    e.vzeroupper();
+}
+
 extern "C" fn jit_helper_viral(
     rt: *mut JitRuntime,
     src: u64,
@@ -9353,6 +9556,12 @@ impl Emitter {
         self.emit_modrm_disp(dst, base, disp);
     }
 
+    fn vmaxpd_ymm(&mut self, dst: u8, a: u8, b: u8) {
+        self.vex3(1, false, dst, 0, b, a, true, 1);
+        self.u8(0x5F);
+        self.u8(0xC0 | ((dst & 7) << 3) | (b & 7));
+    }
+
     fn vmaxpd_ymm_mem(&mut self, dst: u8, a: u8, base: u8, disp: i32) {
         self.vex3(1, false, dst, 0, base, a, true, 1);
         self.u8(0x5F);
@@ -9375,6 +9584,12 @@ impl Emitter {
         self.vex3(1, false, dst, 0, base, a, false, 3);
         self.u8(0x59);
         self.emit_modrm_disp(dst, base, disp);
+    }
+
+    fn vmaxsd_xmm(&mut self, dst: u8, a: u8, b: u8) {
+        self.vex3(1, false, dst, 0, b, a, false, 3);
+        self.u8(0x5F);
+        self.u8(0xC0 | ((dst & 7) << 3) | (b & 7));
     }
 
     fn vmaxsd_xmm_mem(&mut self, dst: u8, a: u8, base: u8, disp: i32) {
