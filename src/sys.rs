@@ -7,6 +7,9 @@ pub const MAP_PRIVATE: i32 = 0x02;
 pub const MAP_ANONYMOUS: i32 = 0x20;
 pub const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
 pub const RTLD_LAZY: i32 = 0x00001;
+#[cfg(target_os = "linux")]
+const MADV_HUGEPAGE: i32 = 14;
+const HUGEPAGE_BYTES: usize = 2 * 1024 * 1024;
 
 unsafe extern "C" {
     fn read(fd: i32, buf: *mut c_void, count: usize) -> isize;
@@ -20,6 +23,8 @@ unsafe extern "C" {
         offset: isize,
     ) -> *mut c_void;
     fn munmap(addr: *mut c_void, length: usize) -> i32;
+    #[cfg(target_os = "linux")]
+    fn madvise(addr: *mut c_void, length: usize, advice: i32) -> i32;
     fn syscall(number: i64, ...) -> i64;
     fn dlopen(filename: *const i8, flag: i32) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const i8) -> *mut c_void;
@@ -39,6 +44,40 @@ pub fn alloc_rwx(size: usize) -> *mut u8 {
 fn alloc_mmap(size: usize, prot: i32) -> *mut u8 {
     if size == 0 {
         return std::ptr::null_mut();
+    }
+    // For >= 2 MiB RW data allocations on Linux, 2 MiB-align the virtual range and opt into
+    // Transparent Huge Pages (MADV_HUGEPAGE) so 100% of pages map via 2 MiB PMD TLB entries.
+    #[cfg(target_os = "linux")]
+    if size >= HUGEPAGE_BYTES && (prot & PROT_EXEC) == 0 {
+        let aligned_size = (size + HUGEPAGE_BYTES - 1) & !(HUGEPAGE_BYTES - 1);
+        if let Some(reserve) = aligned_size.checked_add(HUGEPAGE_BYTES) {
+            let raw = unsafe {
+                mmap(
+                    std::ptr::null_mut(),
+                    reserve,
+                    prot,
+                    MAP_PRIVATE | MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if raw != MAP_FAILED {
+                let raw_addr = raw as usize;
+                let base = (raw_addr + HUGEPAGE_BYTES - 1) & !(HUGEPAGE_BYTES - 1);
+                let prefix = base - raw_addr;
+                let suffix = (raw_addr + reserve) - (base + aligned_size);
+                unsafe {
+                    if prefix > 0 {
+                        munmap(raw, prefix);
+                    }
+                    if suffix > 0 {
+                        munmap((base + aligned_size) as *mut c_void, suffix);
+                    }
+                    let _ = madvise(base as *mut c_void, aligned_size, MADV_HUGEPAGE);
+                }
+                return base as *mut u8;
+            }
+        }
     }
     let ptr = unsafe {
         mmap(
@@ -62,7 +101,15 @@ pub fn free_rw(ptr: *mut u8, size: usize) -> i32 {
     if ptr.is_null() || size == 0 {
         return 0;
     }
-    unsafe { munmap(ptr as *mut c_void, size) }
+    #[cfg(target_os = "linux")]
+    let unmap_len = if size >= HUGEPAGE_BYTES && (ptr as usize) % HUGEPAGE_BYTES == 0 {
+        (size + HUGEPAGE_BYTES - 1) & !(HUGEPAGE_BYTES - 1)
+    } else {
+        size
+    };
+    #[cfg(not(target_os = "linux"))]
+    let unmap_len = size;
+    unsafe { munmap(ptr as *mut c_void, unmap_len) }
 }
 
 pub enum TrapOutcome {

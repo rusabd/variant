@@ -944,12 +944,56 @@ impl ParallelPool {
     }
 }
 
+/// Lazy `mmap`-backed 64B/2MiB-aligned scratch buffer (opts into `MADV_HUGEPAGE` >= 2 MiB
+/// and avoids Rust `Vec::resize`'s eager single-thread `memset` on cold allocation).
+#[cfg(target_arch = "x86_64")]
+struct MmapScratch {
+    ptr: *mut u8,
+    cap_bytes: usize,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl MmapScratch {
+    const fn new() -> Self {
+        Self {
+            ptr: std::ptr::null_mut(),
+            cap_bytes: 0,
+        }
+    }
+
+    #[inline]
+    fn ensure_bytes(&mut self, needed: usize) -> *mut u8 {
+        if needed > self.cap_bytes {
+            if !self.ptr.is_null() {
+                crate::sys::free_rw(self.ptr, self.cap_bytes);
+            }
+            let alloc_len = ((needed.max(4096) + 4095) / 4096) * 4096;
+            let p = crate::sys::alloc_rw(alloc_len);
+            assert!(!p.is_null(), "MmapScratch alloc_rw failed");
+            self.ptr = p;
+            self.cap_bytes = alloc_len;
+        }
+        self.ptr
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Drop for MmapScratch {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            crate::sys::free_rw(self.ptr, self.cap_bytes);
+            self.ptr = std::ptr::null_mut();
+            self.cap_bytes = 0;
+        }
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 thread_local! {
-    static SCRATCH_F64_A: RefCell<Vec<Align64F64>> = const { RefCell::new(Vec::new()) };
-    static SCRATCH_F64_B: RefCell<Vec<Align64F64>> = const { RefCell::new(Vec::new()) };
-    static SCRATCH_F32_A: RefCell<Vec<Align64F32>> = const { RefCell::new(Vec::new()) };
-    static SCRATCH_F32_B: RefCell<Vec<Align64F32>> = const { RefCell::new(Vec::new()) };
+    static SCRATCH_F64_A: RefCell<MmapScratch> = const { RefCell::new(MmapScratch::new()) };
+    static SCRATCH_F64_B: RefCell<MmapScratch> = const { RefCell::new(MmapScratch::new()) };
+    static SCRATCH_F32_A: RefCell<MmapScratch> = const { RefCell::new(MmapScratch::new()) };
+    static SCRATCH_F32_B: RefCell<MmapScratch> = const { RefCell::new(MmapScratch::new()) };
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1278,10 +1322,7 @@ unsafe fn gemm_f64_avx2(
 
         SCRATCH_F64_B.with(|b_cell| {
             let mut b_pack = b_cell.borrow_mut();
-            if b_pack.len() < b_outer_chunks {
-                b_pack.resize(b_outer_chunks, Align64F64([0.0; 8]));
-            }
-            let bp_outer_addr = b_pack.as_mut_ptr() as usize;
+            let bp_outer_addr = b_pack.ensure_bytes(b_outer_chunks * 64) as usize;
             let a_addr = a as usize;
             let b_addr = b as usize;
             let c_addr = c as usize;
@@ -1292,10 +1333,7 @@ unsafe fn gemm_f64_avx2(
                 let my_a_chunks = (tile_m * k.min(KC) + 7) / 8;
                 SCRATCH_F64_A.with(|a_cell| {
                     let mut a_pack = a_cell.borrow_mut();
-                    if a_pack.len() < my_a_chunks {
-                        a_pack.resize(my_a_chunks, Align64F64([0.0; 8]));
-                    }
-                    let ap_base = a_pack.as_mut_ptr() as *mut f64;
+                    let ap_base = a_pack.ensure_bytes(my_a_chunks * 64) as *mut f64;
                     let bp_outer = bp_outer_addr as *mut f64;
                     let a_ptr = a_addr as *const f64;
                     let b_ptr = b_addr as *const f64;
@@ -1408,14 +1446,8 @@ unsafe fn gemm_f64_avx2(
         SCRATCH_F64_B.with(|b_cell| {
             let mut a_pack = a_cell.borrow_mut();
             let mut b_pack = b_cell.borrow_mut();
-            if a_pack.len() < a_chunks {
-                a_pack.resize(a_chunks, Align64F64([0.0; 8]));
-            }
-            if b_pack.len() < b_chunks {
-                b_pack.resize(b_chunks, Align64F64([0.0; 8]));
-            }
-            let ap_base = a_pack.as_mut_ptr() as *mut f64;
-            let bp_base = b_pack.as_mut_ptr() as *mut f64;
+            let ap_base = a_pack.ensure_bytes(a_chunks * 64) as *mut f64;
+            let bp_base = b_pack.ensure_bytes(b_chunks * 64) as *mut f64;
 
             let mut jc = 0;
             while jc < n {
@@ -1771,10 +1803,7 @@ unsafe fn gemm_f32_avx2(
 
         SCRATCH_F32_B.with(|b_cell| {
             let mut b_pack = b_cell.borrow_mut();
-            if b_pack.len() < b_outer_chunks {
-                b_pack.resize(b_outer_chunks, Align64F32([0.0; 16]));
-            }
-            let bp_outer_addr = b_pack.as_mut_ptr() as usize;
+            let bp_outer_addr = b_pack.ensure_bytes(b_outer_chunks * 64) as usize;
             let a_addr = a as usize;
             let b_addr = b as usize;
             let c_addr = c as usize;
@@ -1785,10 +1814,7 @@ unsafe fn gemm_f32_avx2(
                 let my_a_chunks = (tile_m * k.min(KC) + 15) / 16;
                 SCRATCH_F32_A.with(|a_cell| {
                     let mut a_pack = a_cell.borrow_mut();
-                    if a_pack.len() < my_a_chunks {
-                        a_pack.resize(my_a_chunks, Align64F32([0.0; 16]));
-                    }
-                    let ap_base = a_pack.as_mut_ptr() as *mut f32;
+                    let ap_base = a_pack.ensure_bytes(my_a_chunks * 64) as *mut f32;
                     let bp_outer = bp_outer_addr as *mut f32;
                     let a_ptr = a_addr as *const f32;
                     let b_ptr = b_addr as *const f32;
@@ -1901,14 +1927,8 @@ unsafe fn gemm_f32_avx2(
         SCRATCH_F32_B.with(|b_cell| {
             let mut a_pack = a_cell.borrow_mut();
             let mut b_pack = b_cell.borrow_mut();
-            if a_pack.len() < a_chunks {
-                a_pack.resize(a_chunks, Align64F32([0.0; 16]));
-            }
-            if b_pack.len() < b_chunks {
-                b_pack.resize(b_chunks, Align64F32([0.0; 16]));
-            }
-            let ap_base = a_pack.as_mut_ptr() as *mut f32;
-            let bp_base = b_pack.as_mut_ptr() as *mut f32;
+            let ap_base = a_pack.ensure_bytes(a_chunks * 64) as *mut f32;
+            let bp_base = b_pack.ensure_bytes(b_chunks * 64) as *mut f32;
 
             let mut jc = 0;
             while jc < n {
