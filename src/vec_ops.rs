@@ -846,13 +846,11 @@ unsafe fn pack_b_f64(b: *const f64, ldb: usize, kb: usize, nb: usize, dst: *mut 
     pack_b_f64_panels(b, ldb, kb, nb, dst, 0, n_panels);
 }
 
-/// 6×8 AVX2+FMA `f64` micro-kernel: 12 `ymm` accumulators, 4× K-unroll, software prefetch.
-/// Reads initial tile from `(c_in, ldc_in)` (or treats initial tile as zero if `c_in.is_null()`)
-/// and writes accumulated tile to `(c_out, ldc_out)`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
-#[inline]
-unsafe fn microkernel_6x8_f64(
+#[cold]
+#[inline(never)]
+unsafe fn microkernel_6x8_f64_edge(
     kb: usize,
     mut ap: *const f64,
     mut bp: *const f64,
@@ -864,25 +862,6 @@ unsafe fn microkernel_6x8_f64(
     nr_rem: usize,
 ) {
     use std::arch::x86_64::*;
-
-    if mr_rem == 6 && nr_rem == 8 {
-        if !c_in.is_null() {
-            _mm_prefetch(c_in as *const i8, _MM_HINT_T0);
-            _mm_prefetch(c_in.add(ldc_in) as *const i8, _MM_HINT_T0);
-            _mm_prefetch(c_in.add(2 * ldc_in) as *const i8, _MM_HINT_T0);
-            _mm_prefetch(c_in.add(3 * ldc_in) as *const i8, _MM_HINT_T0);
-            _mm_prefetch(c_in.add(4 * ldc_in) as *const i8, _MM_HINT_T0);
-            _mm_prefetch(c_in.add(5 * ldc_in) as *const i8, _MM_HINT_T0);
-        }
-        if (c_out as *const f64) != c_in {
-            _mm_prefetch(c_out as *const i8, _MM_HINT_T0);
-            _mm_prefetch(c_out.add(ldc_out) as *const i8, _MM_HINT_T0);
-            _mm_prefetch(c_out.add(2 * ldc_out) as *const i8, _MM_HINT_T0);
-            _mm_prefetch(c_out.add(3 * ldc_out) as *const i8, _MM_HINT_T0);
-            _mm_prefetch(c_out.add(4 * ldc_out) as *const i8, _MM_HINT_T0);
-            _mm_prefetch(c_out.add(5 * ldc_out) as *const i8, _MM_HINT_T0);
-        }
-    }
 
     let mut c00 = _mm256_setzero_pd();
     let mut c01 = _mm256_setzero_pd();
@@ -944,76 +923,291 @@ unsafe fn microkernel_6x8_f64(
         kk += 1;
     }
 
-    if mr_rem == 6 && nr_rem == 8 {
-        let o0 = c_out;
-        let o1 = c_out.add(ldc_out);
-        let o2 = c_out.add(2 * ldc_out);
-        let o3 = c_out.add(3 * ldc_out);
-        let o4 = c_out.add(4 * ldc_out);
-        let o5 = c_out.add(5 * ldc_out);
+    let mut tmp = [Align64F64([0.0; 8]); 6];
+    let tp = tmp.as_mut_ptr() as *mut f64;
+    _mm256_store_pd(tp, c00);
+    _mm256_store_pd(tp.add(4), c01);
+    _mm256_store_pd(tp.add(8), c10);
+    _mm256_store_pd(tp.add(12), c11);
+    _mm256_store_pd(tp.add(16), c20);
+    _mm256_store_pd(tp.add(20), c21);
+    _mm256_store_pd(tp.add(24), c30);
+    _mm256_store_pd(tp.add(28), c31);
+    _mm256_store_pd(tp.add(32), c40);
+    _mm256_store_pd(tp.add(36), c41);
+    _mm256_store_pd(tp.add(40), c50);
+    _mm256_store_pd(tp.add(44), c51);
+    for r in 0..mr_rem {
+        let out_row = c_out.add(r * ldc_out);
+        let trow = tp.add(r * 8);
         if c_in.is_null() {
-            _mm256_storeu_pd(o0, c00);
-            _mm256_storeu_pd(o0.add(4), c01);
-            _mm256_storeu_pd(o1, c10);
-            _mm256_storeu_pd(o1.add(4), c11);
-            _mm256_storeu_pd(o2, c20);
-            _mm256_storeu_pd(o2.add(4), c21);
-            _mm256_storeu_pd(o3, c30);
-            _mm256_storeu_pd(o3.add(4), c31);
-            _mm256_storeu_pd(o4, c40);
-            _mm256_storeu_pd(o4.add(4), c41);
-            _mm256_storeu_pd(o5, c50);
-            _mm256_storeu_pd(o5.add(4), c51);
+            for col in 0..nr_rem {
+                *out_row.add(col) = *trow.add(col);
+            }
         } else {
-            let i0 = c_in;
-            let i1 = c_in.add(ldc_in);
-            let i2 = c_in.add(2 * ldc_in);
-            let i3 = c_in.add(3 * ldc_in);
-            let i4 = c_in.add(4 * ldc_in);
-            let i5 = c_in.add(5 * ldc_in);
-            _mm256_storeu_pd(o0, _mm256_add_pd(_mm256_loadu_pd(i0), c00));
-            _mm256_storeu_pd(o0.add(4), _mm256_add_pd(_mm256_loadu_pd(i0.add(4)), c01));
-            _mm256_storeu_pd(o1, _mm256_add_pd(_mm256_loadu_pd(i1), c10));
-            _mm256_storeu_pd(o1.add(4), _mm256_add_pd(_mm256_loadu_pd(i1.add(4)), c11));
-            _mm256_storeu_pd(o2, _mm256_add_pd(_mm256_loadu_pd(i2), c20));
-            _mm256_storeu_pd(o2.add(4), _mm256_add_pd(_mm256_loadu_pd(i2.add(4)), c21));
-            _mm256_storeu_pd(o3, _mm256_add_pd(_mm256_loadu_pd(i3), c30));
-            _mm256_storeu_pd(o3.add(4), _mm256_add_pd(_mm256_loadu_pd(i3.add(4)), c31));
-            _mm256_storeu_pd(o4, _mm256_add_pd(_mm256_loadu_pd(i4), c40));
-            _mm256_storeu_pd(o4.add(4), _mm256_add_pd(_mm256_loadu_pd(i4.add(4)), c41));
-            _mm256_storeu_pd(o5, _mm256_add_pd(_mm256_loadu_pd(i5), c50));
-            _mm256_storeu_pd(o5.add(4), _mm256_add_pd(_mm256_loadu_pd(i5.add(4)), c51));
-        }
-    } else {
-        let mut tmp = [Align64F64([0.0; 8]); 6];
-        let tp = tmp.as_mut_ptr() as *mut f64;
-        _mm256_store_pd(tp, c00);
-        _mm256_store_pd(tp.add(4), c01);
-        _mm256_store_pd(tp.add(8), c10);
-        _mm256_store_pd(tp.add(12), c11);
-        _mm256_store_pd(tp.add(16), c20);
-        _mm256_store_pd(tp.add(20), c21);
-        _mm256_store_pd(tp.add(24), c30);
-        _mm256_store_pd(tp.add(28), c31);
-        _mm256_store_pd(tp.add(32), c40);
-        _mm256_store_pd(tp.add(36), c41);
-        _mm256_store_pd(tp.add(40), c50);
-        _mm256_store_pd(tp.add(44), c51);
-        for r in 0..mr_rem {
-            let out_row = c_out.add(r * ldc_out);
-            let trow = tp.add(r * 8);
-            if c_in.is_null() {
-                for col in 0..nr_rem {
-                    *out_row.add(col) = *trow.add(col);
-                }
-            } else {
-                let in_row = c_in.add(r * ldc_in);
-                for col in 0..nr_rem {
-                    *out_row.add(col) = *in_row.add(col) + *trow.add(col);
-                }
+            let in_row = c_in.add(r * ldc_in);
+            for col in 0..nr_rem {
+                *out_row.add(col) = *in_row.add(col) + *trow.add(col);
             }
         }
     }
+}
+
+/// 6×8 AVX2+FMA `f64` micro-kernel: hand-scheduled `asm!` with all 16 `ymm0..ymm15` registers
+/// explicitly pinned (zero spills), `+128B`-biased `disp8` VEX encodings, cross-step pipelined
+/// `vmovapd` + alternating `vbroadcastsd`, and folded memory-source `vaddpd` epilogue.
+/// Reads initial tile from `(c_in, ldc_in)` (or treats initial tile as zero if `c_in.is_null()`)
+/// and writes accumulated tile to `(c_out, ldc_out)`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[inline]
+unsafe fn microkernel_6x8_f64(
+    kb: usize,
+    ap: *const f64,
+    bp: *const f64,
+    c_in: *const f64,
+    ldc_in: usize,
+    c_out: *mut f64,
+    ldc_out: usize,
+    mr_rem: usize,
+    nr_rem: usize,
+) {
+    use std::arch::x86_64::*;
+
+    if mr_rem != 6 || nr_rem != 8 {
+        microkernel_6x8_f64_edge(kb, ap, bp, c_in, ldc_in, c_out, ldc_out, mr_rem, nr_rem);
+        return;
+    }
+
+    if !c_in.is_null() {
+        _mm_prefetch(c_in as *const i8, _MM_HINT_T0);
+        _mm_prefetch(c_in.add(ldc_in) as *const i8, _MM_HINT_T0);
+        _mm_prefetch(c_in.add(2 * ldc_in) as *const i8, _MM_HINT_T0);
+        _mm_prefetch(c_in.add(3 * ldc_in) as *const i8, _MM_HINT_T0);
+        _mm_prefetch(c_in.add(4 * ldc_in) as *const i8, _MM_HINT_T0);
+        _mm_prefetch(c_in.add(5 * ldc_in) as *const i8, _MM_HINT_T0);
+    }
+    if (c_out as *const f64) != c_in {
+        _mm_prefetch(c_out as *const i8, _MM_HINT_T0);
+        _mm_prefetch(c_out.add(ldc_out) as *const i8, _MM_HINT_T0);
+        _mm_prefetch(c_out.add(2 * ldc_out) as *const i8, _MM_HINT_T0);
+        _mm_prefetch(c_out.add(3 * ldc_out) as *const i8, _MM_HINT_T0);
+        _mm_prefetch(c_out.add(4 * ldc_out) as *const i8, _MM_HINT_T0);
+        _mm_prefetch(c_out.add(5 * ldc_out) as *const i8, _MM_HINT_T0);
+    }
+
+    let mut ap_b = (ap as *const u8).wrapping_add(128);
+    let mut bp_b = (bp as *const u8).wrapping_add(128);
+    let mut k_rem = kb;
+    let mut cin = c_in as *const u8;
+    let ldc_in_b = ldc_in * 8;
+    let mut cout = c_out as *mut u8;
+    let ldc_out_b = ldc_out * 8;
+
+    core::arch::asm!(
+        "vxorpd ymm0, ymm0, ymm0",
+        "vxorpd ymm1, ymm1, ymm1",
+        "vxorpd ymm2, ymm2, ymm2",
+        "vxorpd ymm3, ymm3, ymm3",
+        "vxorpd ymm4, ymm4, ymm4",
+        "vxorpd ymm5, ymm5, ymm5",
+        "vxorpd ymm6, ymm6, ymm6",
+        "vxorpd ymm7, ymm7, ymm7",
+        "vxorpd ymm8, ymm8, ymm8",
+        "vxorpd ymm9, ymm9, ymm9",
+        "vxorpd ymm10, ymm10, ymm10",
+        "vxorpd ymm11, ymm11, ymm11",
+
+        "cmp {k}, 4",
+        "jb 3f",
+        ".p2align 4",
+        "2:",
+        "prefetcht0 [{ap} + 256]",
+        "prefetcht0 [{bp} + 384]",
+
+        // Step 0 (ap[-128..-88], bp[-128, -96]) -> pipelines Step 1
+        "vmovapd ymm12, ymmword ptr [{bp} - 128]",
+        "vmovapd ymm13, ymmword ptr [{bp} - 96]",
+        "vbroadcastsd ymm14, qword ptr [{ap} - 128]",
+        "vbroadcastsd ymm15, qword ptr [{ap} - 120]",
+        "vfmadd231pd ymm0, ymm14, ymm12",
+        "vfmadd231pd ymm1, ymm14, ymm13",
+        "vbroadcastsd ymm14, qword ptr [{ap} - 112]",
+        "vfmadd231pd ymm2, ymm15, ymm12",
+        "vfmadd231pd ymm3, ymm15, ymm13",
+        "vbroadcastsd ymm15, qword ptr [{ap} - 104]",
+        "vfmadd231pd ymm4, ymm14, ymm12",
+        "vfmadd231pd ymm5, ymm14, ymm13",
+        "vbroadcastsd ymm14, qword ptr [{ap} - 96]",
+        "vfmadd231pd ymm6, ymm15, ymm12",
+        "vfmadd231pd ymm7, ymm15, ymm13",
+        "vbroadcastsd ymm15, qword ptr [{ap} - 88]",
+        "vfmadd231pd ymm8, ymm14, ymm12",
+        "vfmadd231pd ymm9, ymm14, ymm13",
+        "vbroadcastsd ymm14, qword ptr [{ap} - 80]",
+        "vfmadd231pd ymm10, ymm15, ymm12",
+        "vmovapd ymm12, ymmword ptr [{bp} - 64]",
+        "vfmadd231pd ymm11, ymm15, ymm13",
+        "vmovapd ymm13, ymmword ptr [{bp} - 32]",
+        "vbroadcastsd ymm15, qword ptr [{ap} - 72]",
+
+        // Step 1 (ap[-80..-40], bp[-64, -32]) -> pipelines Step 2
+        "vfmadd231pd ymm0, ymm14, ymm12",
+        "vfmadd231pd ymm1, ymm14, ymm13",
+        "vbroadcastsd ymm14, qword ptr [{ap} - 64]",
+        "vfmadd231pd ymm2, ymm15, ymm12",
+        "vfmadd231pd ymm3, ymm15, ymm13",
+        "vbroadcastsd ymm15, qword ptr [{ap} - 56]",
+        "vfmadd231pd ymm4, ymm14, ymm12",
+        "vfmadd231pd ymm5, ymm14, ymm13",
+        "vbroadcastsd ymm14, qword ptr [{ap} - 48]",
+        "vfmadd231pd ymm6, ymm15, ymm12",
+        "vfmadd231pd ymm7, ymm15, ymm13",
+        "vbroadcastsd ymm15, qword ptr [{ap} - 40]",
+        "vfmadd231pd ymm8, ymm14, ymm12",
+        "vfmadd231pd ymm9, ymm14, ymm13",
+        "vbroadcastsd ymm14, qword ptr [{ap} - 32]",
+        "vfmadd231pd ymm10, ymm15, ymm12",
+        "vmovapd ymm12, ymmword ptr [{bp}]",
+        "vfmadd231pd ymm11, ymm15, ymm13",
+        "vmovapd ymm13, ymmword ptr [{bp} + 32]",
+        "vbroadcastsd ymm15, qword ptr [{ap} - 24]",
+
+        // Step 2 (ap[-32..+8], bp[0, +32]) -> pipelines Step 3
+        "vfmadd231pd ymm0, ymm14, ymm12",
+        "vfmadd231pd ymm1, ymm14, ymm13",
+        "vbroadcastsd ymm14, qword ptr [{ap} - 16]",
+        "vfmadd231pd ymm2, ymm15, ymm12",
+        "vfmadd231pd ymm3, ymm15, ymm13",
+        "vbroadcastsd ymm15, qword ptr [{ap} - 8]",
+        "vfmadd231pd ymm4, ymm14, ymm12",
+        "vfmadd231pd ymm5, ymm14, ymm13",
+        "vbroadcastsd ymm14, qword ptr [{ap}]",
+        "vfmadd231pd ymm6, ymm15, ymm12",
+        "vfmadd231pd ymm7, ymm15, ymm13",
+        "vbroadcastsd ymm15, qword ptr [{ap} + 8]",
+        "vfmadd231pd ymm8, ymm14, ymm12",
+        "vfmadd231pd ymm9, ymm14, ymm13",
+        "vbroadcastsd ymm14, qword ptr [{ap} + 16]",
+        "vfmadd231pd ymm10, ymm15, ymm12",
+        "vmovapd ymm12, ymmword ptr [{bp} + 64]",
+        "vfmadd231pd ymm11, ymm15, ymm13",
+        "vmovapd ymm13, ymmword ptr [{bp} + 96]",
+        "vbroadcastsd ymm15, qword ptr [{ap} + 24]",
+
+        // Step 3 (ap[+16..+56], bp[+64, +96])
+        "vfmadd231pd ymm0, ymm14, ymm12",
+        "vfmadd231pd ymm1, ymm14, ymm13",
+        "vbroadcastsd ymm14, qword ptr [{ap} + 32]",
+        "vfmadd231pd ymm2, ymm15, ymm12",
+        "vfmadd231pd ymm3, ymm15, ymm13",
+        "vbroadcastsd ymm15, qword ptr [{ap} + 40]",
+        "vfmadd231pd ymm4, ymm14, ymm12",
+        "vfmadd231pd ymm5, ymm14, ymm13",
+        "vbroadcastsd ymm14, qword ptr [{ap} + 48]",
+        "vfmadd231pd ymm6, ymm15, ymm12",
+        "vfmadd231pd ymm7, ymm15, ymm13",
+        "vbroadcastsd ymm15, qword ptr [{ap} + 56]",
+        "vfmadd231pd ymm8, ymm14, ymm12",
+        "vfmadd231pd ymm9, ymm14, ymm13",
+        "vfmadd231pd ymm10, ymm15, ymm12",
+        "vfmadd231pd ymm11, ymm15, ymm13",
+
+        "add {ap}, 192",
+        "add {bp}, 256",
+        "sub {k}, 4",
+        "cmp {k}, 4",
+        "jae 2b",
+
+        "3:",
+        "test {k}, {k}",
+        "jz 5f",
+        "4:",
+        "vmovapd ymm12, ymmword ptr [{bp} - 128]",
+        "vmovapd ymm13, ymmword ptr [{bp} - 96]",
+        "vbroadcastsd ymm14, qword ptr [{ap} - 128]",
+        "vbroadcastsd ymm15, qword ptr [{ap} - 120]",
+        "vfmadd231pd ymm0, ymm14, ymm12",
+        "vfmadd231pd ymm1, ymm14, ymm13",
+        "vbroadcastsd ymm14, qword ptr [{ap} - 112]",
+        "vfmadd231pd ymm2, ymm15, ymm12",
+        "vfmadd231pd ymm3, ymm15, ymm13",
+        "vbroadcastsd ymm15, qword ptr [{ap} - 104]",
+        "vfmadd231pd ymm4, ymm14, ymm12",
+        "vfmadd231pd ymm5, ymm14, ymm13",
+        "vbroadcastsd ymm14, qword ptr [{ap} - 96]",
+        "vfmadd231pd ymm6, ymm15, ymm12",
+        "vfmadd231pd ymm7, ymm15, ymm13",
+        "vbroadcastsd ymm15, qword ptr [{ap} - 88]",
+        "vfmadd231pd ymm8, ymm14, ymm12",
+        "vfmadd231pd ymm9, ymm14, ymm13",
+        "vfmadd231pd ymm10, ymm15, ymm12",
+        "vfmadd231pd ymm11, ymm15, ymm13",
+        "add {ap}, 48",
+        "add {bp}, 64",
+        "dec {k}",
+        "jnz 4b",
+
+        "5:",
+        "test {cin}, {cin}",
+        "jz 6f",
+        "vaddpd ymm0, ymm0, ymmword ptr [{cin}]",
+        "vaddpd ymm1, ymm1, ymmword ptr [{cin} + 32]",
+        "vaddpd ymm2, ymm2, ymmword ptr [{cin} + {ldci}]",
+        "vaddpd ymm3, ymm3, ymmword ptr [{cin} + {ldci} + 32]",
+        "vaddpd ymm4, ymm4, ymmword ptr [{cin} + 2*{ldci}]",
+        "vaddpd ymm5, ymm5, ymmword ptr [{cin} + 2*{ldci} + 32]",
+        "lea {cin}, [{cin} + 2*{ldci}]",
+        "add {cin}, {ldci}",
+        "vaddpd ymm6, ymm6, ymmword ptr [{cin}]",
+        "vaddpd ymm7, ymm7, ymmword ptr [{cin} + 32]",
+        "vaddpd ymm8, ymm8, ymmword ptr [{cin} + {ldci}]",
+        "vaddpd ymm9, ymm9, ymmword ptr [{cin} + {ldci} + 32]",
+        "vaddpd ymm10, ymm10, ymmword ptr [{cin} + 2*{ldci}]",
+        "vaddpd ymm11, ymm11, ymmword ptr [{cin} + 2*{ldci} + 32]",
+
+        "6:",
+        "vmovupd ymmword ptr [{cout}], ymm0",
+        "vmovupd ymmword ptr [{cout} + 32], ymm1",
+        "vmovupd ymmword ptr [{cout} + {ldco}], ymm2",
+        "vmovupd ymmword ptr [{cout} + {ldco} + 32], ymm3",
+        "vmovupd ymmword ptr [{cout} + 2*{ldco}], ymm4",
+        "vmovupd ymmword ptr [{cout} + 2*{ldco} + 32], ymm5",
+        "lea {cout}, [{cout} + 2*{ldco}]",
+        "add {cout}, {ldco}",
+        "vmovupd ymmword ptr [{cout}], ymm6",
+        "vmovupd ymmword ptr [{cout} + 32], ymm7",
+        "vmovupd ymmword ptr [{cout} + {ldco}], ymm8",
+        "vmovupd ymmword ptr [{cout} + {ldco} + 32], ymm9",
+        "vmovupd ymmword ptr [{cout} + 2*{ldco}], ymm10",
+        "vmovupd ymmword ptr [{cout} + 2*{ldco} + 32], ymm11",
+
+        ap = inout(reg) ap_b,
+        bp = inout(reg) bp_b,
+        k = inout(reg) k_rem,
+        cin = inout(reg) cin,
+        ldci = in(reg) ldc_in_b,
+        cout = inout(reg) cout,
+        ldco = in(reg) ldc_out_b,
+        out("ymm0") _,
+        out("ymm1") _,
+        out("ymm2") _,
+        out("ymm3") _,
+        out("ymm4") _,
+        out("ymm5") _,
+        out("ymm6") _,
+        out("ymm7") _,
+        out("ymm8") _,
+        out("ymm9") _,
+        out("ymm10") _,
+        out("ymm11") _,
+        out("ymm12") _,
+        out("ymm13") _,
+        out("ymm14") _,
+        out("ymm15") _,
+        options(nostack),
+    );
+    let _ = (ap_b, bp_b, k_rem, cin, cout);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2195,13 +2389,11 @@ unsafe fn pack_b_f32(b: *const f32, ldb: usize, kb: usize, nb: usize, dst: *mut 
     pack_b_f32_panels(b, ldb, kb, nb, dst, 0, n_panels);
 }
 
-/// 6×16 AVX2+FMA `f32` micro-kernel: 12 `ymm` accumulators (96 f32s), 4× K-unroll, software prefetch.
-/// Reads initial tile from `(c_in, ldc_in)` (or treats initial tile as zero if `c_in.is_null()`)
-/// and writes accumulated tile to `(c_out, ldc_out)`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
-#[inline]
-unsafe fn microkernel_6x16_f32(
+#[cold]
+#[inline(never)]
+unsafe fn microkernel_6x16_f32_edge(
     kb: usize,
     mut ap: *const f32,
     mut bp: *const f32,
@@ -2213,25 +2405,6 @@ unsafe fn microkernel_6x16_f32(
     nr_rem: usize,
 ) {
     use std::arch::x86_64::*;
-
-    if mr_rem == 6 && nr_rem == 16 {
-        if !c_in.is_null() {
-            _mm_prefetch(c_in as *const i8, _MM_HINT_T0);
-            _mm_prefetch(c_in.add(ldc_in) as *const i8, _MM_HINT_T0);
-            _mm_prefetch(c_in.add(2 * ldc_in) as *const i8, _MM_HINT_T0);
-            _mm_prefetch(c_in.add(3 * ldc_in) as *const i8, _MM_HINT_T0);
-            _mm_prefetch(c_in.add(4 * ldc_in) as *const i8, _MM_HINT_T0);
-            _mm_prefetch(c_in.add(5 * ldc_in) as *const i8, _MM_HINT_T0);
-        }
-        if (c_out as *const f32) != c_in {
-            _mm_prefetch(c_out as *const i8, _MM_HINT_T0);
-            _mm_prefetch(c_out.add(ldc_out) as *const i8, _MM_HINT_T0);
-            _mm_prefetch(c_out.add(2 * ldc_out) as *const i8, _MM_HINT_T0);
-            _mm_prefetch(c_out.add(3 * ldc_out) as *const i8, _MM_HINT_T0);
-            _mm_prefetch(c_out.add(4 * ldc_out) as *const i8, _MM_HINT_T0);
-            _mm_prefetch(c_out.add(5 * ldc_out) as *const i8, _MM_HINT_T0);
-        }
-    }
 
     let mut c00 = _mm256_setzero_ps();
     let mut c01 = _mm256_setzero_ps();
@@ -2293,76 +2466,291 @@ unsafe fn microkernel_6x16_f32(
         kk += 1;
     }
 
-    if mr_rem == 6 && nr_rem == 16 {
-        let o0 = c_out;
-        let o1 = c_out.add(ldc_out);
-        let o2 = c_out.add(2 * ldc_out);
-        let o3 = c_out.add(3 * ldc_out);
-        let o4 = c_out.add(4 * ldc_out);
-        let o5 = c_out.add(5 * ldc_out);
+    let mut tmp = [Align64F32([0.0; 16]); 6];
+    let tp = tmp.as_mut_ptr() as *mut f32;
+    _mm256_store_ps(tp, c00);
+    _mm256_store_ps(tp.add(8), c01);
+    _mm256_store_ps(tp.add(16), c10);
+    _mm256_store_ps(tp.add(24), c11);
+    _mm256_store_ps(tp.add(32), c20);
+    _mm256_store_ps(tp.add(40), c21);
+    _mm256_store_ps(tp.add(48), c30);
+    _mm256_store_ps(tp.add(56), c31);
+    _mm256_store_ps(tp.add(64), c40);
+    _mm256_store_ps(tp.add(72), c41);
+    _mm256_store_ps(tp.add(80), c50);
+    _mm256_store_ps(tp.add(88), c51);
+    for r in 0..mr_rem {
+        let out_row = c_out.add(r * ldc_out);
+        let trow = tp.add(r * 16);
         if c_in.is_null() {
-            _mm256_storeu_ps(o0, c00);
-            _mm256_storeu_ps(o0.add(8), c01);
-            _mm256_storeu_ps(o1, c10);
-            _mm256_storeu_ps(o1.add(8), c11);
-            _mm256_storeu_ps(o2, c20);
-            _mm256_storeu_ps(o2.add(8), c21);
-            _mm256_storeu_ps(o3, c30);
-            _mm256_storeu_ps(o3.add(8), c31);
-            _mm256_storeu_ps(o4, c40);
-            _mm256_storeu_ps(o4.add(8), c41);
-            _mm256_storeu_ps(o5, c50);
-            _mm256_storeu_ps(o5.add(8), c51);
+            for col in 0..nr_rem {
+                *out_row.add(col) = *trow.add(col);
+            }
         } else {
-            let i0 = c_in;
-            let i1 = c_in.add(ldc_in);
-            let i2 = c_in.add(2 * ldc_in);
-            let i3 = c_in.add(3 * ldc_in);
-            let i4 = c_in.add(4 * ldc_in);
-            let i5 = c_in.add(5 * ldc_in);
-            _mm256_storeu_ps(o0, _mm256_add_ps(_mm256_loadu_ps(i0), c00));
-            _mm256_storeu_ps(o0.add(8), _mm256_add_ps(_mm256_loadu_ps(i0.add(8)), c01));
-            _mm256_storeu_ps(o1, _mm256_add_ps(_mm256_loadu_ps(i1), c10));
-            _mm256_storeu_ps(o1.add(8), _mm256_add_ps(_mm256_loadu_ps(i1.add(8)), c11));
-            _mm256_storeu_ps(o2, _mm256_add_ps(_mm256_loadu_ps(i2), c20));
-            _mm256_storeu_ps(o2.add(8), _mm256_add_ps(_mm256_loadu_ps(i2.add(8)), c21));
-            _mm256_storeu_ps(o3, _mm256_add_ps(_mm256_loadu_ps(i3), c30));
-            _mm256_storeu_ps(o3.add(8), _mm256_add_ps(_mm256_loadu_ps(i3.add(8)), c31));
-            _mm256_storeu_ps(o4, _mm256_add_ps(_mm256_loadu_ps(i4), c40));
-            _mm256_storeu_ps(o4.add(8), _mm256_add_ps(_mm256_loadu_ps(i4.add(8)), c41));
-            _mm256_storeu_ps(o5, _mm256_add_ps(_mm256_loadu_ps(i5), c50));
-            _mm256_storeu_ps(o5.add(8), _mm256_add_ps(_mm256_loadu_ps(i5.add(8)), c51));
-        }
-    } else {
-        let mut tmp = [Align64F32([0.0; 16]); 6];
-        let tp = tmp.as_mut_ptr() as *mut f32;
-        _mm256_store_ps(tp, c00);
-        _mm256_store_ps(tp.add(8), c01);
-        _mm256_store_ps(tp.add(16), c10);
-        _mm256_store_ps(tp.add(24), c11);
-        _mm256_store_ps(tp.add(32), c20);
-        _mm256_store_ps(tp.add(40), c21);
-        _mm256_store_ps(tp.add(48), c30);
-        _mm256_store_ps(tp.add(56), c31);
-        _mm256_store_ps(tp.add(64), c40);
-        _mm256_store_ps(tp.add(72), c41);
-        _mm256_store_ps(tp.add(80), c50);
-        _mm256_store_ps(tp.add(88), c51);
-        for r in 0..mr_rem {
-            let out_row = c_out.add(r * ldc_out);
-            let trow = tp.add(r * 16);
-            if c_in.is_null() {
-                for col in 0..nr_rem {
-                    *out_row.add(col) = *trow.add(col);
-                }
-            } else {
-                let in_row = c_in.add(r * ldc_in);
-                for col in 0..nr_rem {
-                    *out_row.add(col) = *in_row.add(col) + *trow.add(col);
-                }
+            let in_row = c_in.add(r * ldc_in);
+            for col in 0..nr_rem {
+                *out_row.add(col) = *in_row.add(col) + *trow.add(col);
             }
         }
     }
+}
+
+/// 6×16 AVX2+FMA `f32` micro-kernel: hand-scheduled `asm!` with all 16 `ymm0..ymm15` registers
+/// explicitly pinned (zero spills), `disp8` VEX encodings, cross-step pipelined `vmovaps` +
+/// alternating `vbroadcastss`, and folded memory-source `vaddps` epilogue.
+/// Reads initial tile from `(c_in, ldc_in)` (or treats initial tile as zero if `c_in.is_null()`)
+/// and writes accumulated tile to `(c_out, ldc_out)`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[inline]
+unsafe fn microkernel_6x16_f32(
+    kb: usize,
+    ap: *const f32,
+    bp: *const f32,
+    c_in: *const f32,
+    ldc_in: usize,
+    c_out: *mut f32,
+    ldc_out: usize,
+    mr_rem: usize,
+    nr_rem: usize,
+) {
+    use std::arch::x86_64::*;
+
+    if mr_rem != 6 || nr_rem != 16 {
+        microkernel_6x16_f32_edge(kb, ap, bp, c_in, ldc_in, c_out, ldc_out, mr_rem, nr_rem);
+        return;
+    }
+
+    if !c_in.is_null() {
+        _mm_prefetch(c_in as *const i8, _MM_HINT_T0);
+        _mm_prefetch(c_in.add(ldc_in) as *const i8, _MM_HINT_T0);
+        _mm_prefetch(c_in.add(2 * ldc_in) as *const i8, _MM_HINT_T0);
+        _mm_prefetch(c_in.add(3 * ldc_in) as *const i8, _MM_HINT_T0);
+        _mm_prefetch(c_in.add(4 * ldc_in) as *const i8, _MM_HINT_T0);
+        _mm_prefetch(c_in.add(5 * ldc_in) as *const i8, _MM_HINT_T0);
+    }
+    if (c_out as *const f32) != c_in {
+        _mm_prefetch(c_out as *const i8, _MM_HINT_T0);
+        _mm_prefetch(c_out.add(ldc_out) as *const i8, _MM_HINT_T0);
+        _mm_prefetch(c_out.add(2 * ldc_out) as *const i8, _MM_HINT_T0);
+        _mm_prefetch(c_out.add(3 * ldc_out) as *const i8, _MM_HINT_T0);
+        _mm_prefetch(c_out.add(4 * ldc_out) as *const i8, _MM_HINT_T0);
+        _mm_prefetch(c_out.add(5 * ldc_out) as *const i8, _MM_HINT_T0);
+    }
+
+    let mut ap_b = ap as *const u8;
+    let mut bp_b = (bp as *const u8).wrapping_add(128);
+    let mut k_rem = kb;
+    let mut cin = c_in as *const u8;
+    let ldc_in_b = ldc_in * 4;
+    let mut cout = c_out as *mut u8;
+    let ldc_out_b = ldc_out * 4;
+
+    core::arch::asm!(
+        "vxorps ymm0, ymm0, ymm0",
+        "vxorps ymm1, ymm1, ymm1",
+        "vxorps ymm2, ymm2, ymm2",
+        "vxorps ymm3, ymm3, ymm3",
+        "vxorps ymm4, ymm4, ymm4",
+        "vxorps ymm5, ymm5, ymm5",
+        "vxorps ymm6, ymm6, ymm6",
+        "vxorps ymm7, ymm7, ymm7",
+        "vxorps ymm8, ymm8, ymm8",
+        "vxorps ymm9, ymm9, ymm9",
+        "vxorps ymm10, ymm10, ymm10",
+        "vxorps ymm11, ymm11, ymm11",
+
+        "cmp {k}, 4",
+        "jb 3f",
+        ".p2align 4",
+        "2:",
+        "prefetcht0 [{ap} + 192]",
+        "prefetcht0 [{bp} + 384]",
+
+        // Step 0 (ap[0..20], bp[-128, -96]) -> pipelines Step 1
+        "vmovaps ymm12, ymmword ptr [{bp} - 128]",
+        "vmovaps ymm13, ymmword ptr [{bp} - 96]",
+        "vbroadcastss ymm14, dword ptr [{ap}]",
+        "vbroadcastss ymm15, dword ptr [{ap} + 4]",
+        "vfmadd231ps ymm0, ymm14, ymm12",
+        "vfmadd231ps ymm1, ymm14, ymm13",
+        "vbroadcastss ymm14, dword ptr [{ap} + 8]",
+        "vfmadd231ps ymm2, ymm15, ymm12",
+        "vfmadd231ps ymm3, ymm15, ymm13",
+        "vbroadcastss ymm15, dword ptr [{ap} + 12]",
+        "vfmadd231ps ymm4, ymm14, ymm12",
+        "vfmadd231ps ymm5, ymm14, ymm13",
+        "vbroadcastss ymm14, dword ptr [{ap} + 16]",
+        "vfmadd231ps ymm6, ymm15, ymm12",
+        "vfmadd231ps ymm7, ymm15, ymm13",
+        "vbroadcastss ymm15, dword ptr [{ap} + 20]",
+        "vfmadd231ps ymm8, ymm14, ymm12",
+        "vfmadd231ps ymm9, ymm14, ymm13",
+        "vbroadcastss ymm14, dword ptr [{ap} + 24]",
+        "vfmadd231ps ymm10, ymm15, ymm12",
+        "vmovaps ymm12, ymmword ptr [{bp} - 64]",
+        "vfmadd231ps ymm11, ymm15, ymm13",
+        "vmovaps ymm13, ymmword ptr [{bp} - 32]",
+        "vbroadcastss ymm15, dword ptr [{ap} + 28]",
+
+        // Step 1 (ap[24..44], bp[-64, -32]) -> pipelines Step 2
+        "vfmadd231ps ymm0, ymm14, ymm12",
+        "vfmadd231ps ymm1, ymm14, ymm13",
+        "vbroadcastss ymm14, dword ptr [{ap} + 32]",
+        "vfmadd231ps ymm2, ymm15, ymm12",
+        "vfmadd231ps ymm3, ymm15, ymm13",
+        "vbroadcastss ymm15, dword ptr [{ap} + 36]",
+        "vfmadd231ps ymm4, ymm14, ymm12",
+        "vfmadd231ps ymm5, ymm14, ymm13",
+        "vbroadcastss ymm14, dword ptr [{ap} + 40]",
+        "vfmadd231ps ymm6, ymm15, ymm12",
+        "vfmadd231ps ymm7, ymm15, ymm13",
+        "vbroadcastss ymm15, dword ptr [{ap} + 44]",
+        "vfmadd231ps ymm8, ymm14, ymm12",
+        "vfmadd231ps ymm9, ymm14, ymm13",
+        "vbroadcastss ymm14, dword ptr [{ap} + 48]",
+        "vfmadd231ps ymm10, ymm15, ymm12",
+        "vmovaps ymm12, ymmword ptr [{bp}]",
+        "vfmadd231ps ymm11, ymm15, ymm13",
+        "vmovaps ymm13, ymmword ptr [{bp} + 32]",
+        "vbroadcastss ymm15, dword ptr [{ap} + 52]",
+
+        // Step 2 (ap[48..68], bp[0, +32]) -> pipelines Step 3
+        "vfmadd231ps ymm0, ymm14, ymm12",
+        "vfmadd231ps ymm1, ymm14, ymm13",
+        "vbroadcastss ymm14, dword ptr [{ap} + 56]",
+        "vfmadd231ps ymm2, ymm15, ymm12",
+        "vfmadd231ps ymm3, ymm15, ymm13",
+        "vbroadcastss ymm15, dword ptr [{ap} + 60]",
+        "vfmadd231ps ymm4, ymm14, ymm12",
+        "vfmadd231ps ymm5, ymm14, ymm13",
+        "vbroadcastss ymm14, dword ptr [{ap} + 64]",
+        "vfmadd231ps ymm6, ymm15, ymm12",
+        "vfmadd231ps ymm7, ymm15, ymm13",
+        "vbroadcastss ymm15, dword ptr [{ap} + 68]",
+        "vfmadd231ps ymm8, ymm14, ymm12",
+        "vfmadd231ps ymm9, ymm14, ymm13",
+        "vbroadcastss ymm14, dword ptr [{ap} + 72]",
+        "vfmadd231ps ymm10, ymm15, ymm12",
+        "vmovaps ymm12, ymmword ptr [{bp} + 64]",
+        "vfmadd231ps ymm11, ymm15, ymm13",
+        "vmovaps ymm13, ymmword ptr [{bp} + 96]",
+        "vbroadcastss ymm15, dword ptr [{ap} + 76]",
+
+        // Step 3 (ap[72..92], bp[+64, +96])
+        "vfmadd231ps ymm0, ymm14, ymm12",
+        "vfmadd231ps ymm1, ymm14, ymm13",
+        "vbroadcastss ymm14, dword ptr [{ap} + 80]",
+        "vfmadd231ps ymm2, ymm15, ymm12",
+        "vfmadd231ps ymm3, ymm15, ymm13",
+        "vbroadcastss ymm15, dword ptr [{ap} + 84]",
+        "vfmadd231ps ymm4, ymm14, ymm12",
+        "vfmadd231ps ymm5, ymm14, ymm13",
+        "vbroadcastss ymm14, dword ptr [{ap} + 88]",
+        "vfmadd231ps ymm6, ymm15, ymm12",
+        "vfmadd231ps ymm7, ymm15, ymm13",
+        "vbroadcastss ymm15, dword ptr [{ap} + 92]",
+        "vfmadd231ps ymm8, ymm14, ymm12",
+        "vfmadd231ps ymm9, ymm14, ymm13",
+        "vfmadd231ps ymm10, ymm15, ymm12",
+        "vfmadd231ps ymm11, ymm15, ymm13",
+
+        "add {ap}, 96",
+        "add {bp}, 256",
+        "sub {k}, 4",
+        "cmp {k}, 4",
+        "jae 2b",
+
+        "3:",
+        "test {k}, {k}",
+        "jz 5f",
+        "4:",
+        "vmovaps ymm12, ymmword ptr [{bp} - 128]",
+        "vmovaps ymm13, ymmword ptr [{bp} - 96]",
+        "vbroadcastss ymm14, dword ptr [{ap}]",
+        "vbroadcastss ymm15, dword ptr [{ap} + 4]",
+        "vfmadd231ps ymm0, ymm14, ymm12",
+        "vfmadd231ps ymm1, ymm14, ymm13",
+        "vbroadcastss ymm14, dword ptr [{ap} + 8]",
+        "vfmadd231ps ymm2, ymm15, ymm12",
+        "vfmadd231ps ymm3, ymm15, ymm13",
+        "vbroadcastss ymm15, dword ptr [{ap} + 12]",
+        "vfmadd231ps ymm4, ymm14, ymm12",
+        "vfmadd231ps ymm5, ymm14, ymm13",
+        "vbroadcastss ymm14, dword ptr [{ap} + 16]",
+        "vfmadd231ps ymm6, ymm15, ymm12",
+        "vfmadd231ps ymm7, ymm15, ymm13",
+        "vbroadcastss ymm15, dword ptr [{ap} + 20]",
+        "vfmadd231ps ymm8, ymm14, ymm12",
+        "vfmadd231ps ymm9, ymm14, ymm13",
+        "vfmadd231ps ymm10, ymm15, ymm12",
+        "vfmadd231ps ymm11, ymm15, ymm13",
+        "add {ap}, 24",
+        "add {bp}, 64",
+        "dec {k}",
+        "jnz 4b",
+
+        "5:",
+        "test {cin}, {cin}",
+        "jz 6f",
+        "vaddps ymm0, ymm0, ymmword ptr [{cin}]",
+        "vaddps ymm1, ymm1, ymmword ptr [{cin} + 32]",
+        "vaddps ymm2, ymm2, ymmword ptr [{cin} + {ldci}]",
+        "vaddps ymm3, ymm3, ymmword ptr [{cin} + {ldci} + 32]",
+        "vaddps ymm4, ymm4, ymmword ptr [{cin} + 2*{ldci}]",
+        "vaddps ymm5, ymm5, ymmword ptr [{cin} + 2*{ldci} + 32]",
+        "lea {cin}, [{cin} + 2*{ldci}]",
+        "add {cin}, {ldci}",
+        "vaddps ymm6, ymm6, ymmword ptr [{cin}]",
+        "vaddps ymm7, ymm7, ymmword ptr [{cin} + 32]",
+        "vaddps ymm8, ymm8, ymmword ptr [{cin} + {ldci}]",
+        "vaddps ymm9, ymm9, ymmword ptr [{cin} + {ldci} + 32]",
+        "vaddps ymm10, ymm10, ymmword ptr [{cin} + 2*{ldci}]",
+        "vaddps ymm11, ymm11, ymmword ptr [{cin} + 2*{ldci} + 32]",
+
+        "6:",
+        "vmovups ymmword ptr [{cout}], ymm0",
+        "vmovups ymmword ptr [{cout} + 32], ymm1",
+        "vmovups ymmword ptr [{cout} + {ldco}], ymm2",
+        "vmovups ymmword ptr [{cout} + {ldco} + 32], ymm3",
+        "vmovups ymmword ptr [{cout} + 2*{ldco}], ymm4",
+        "vmovups ymmword ptr [{cout} + 2*{ldco} + 32], ymm5",
+        "lea {cout}, [{cout} + 2*{ldco}]",
+        "add {cout}, {ldco}",
+        "vmovups ymmword ptr [{cout}], ymm6",
+        "vmovups ymmword ptr [{cout} + 32], ymm7",
+        "vmovups ymmword ptr [{cout} + {ldco}], ymm8",
+        "vmovups ymmword ptr [{cout} + {ldco} + 32], ymm9",
+        "vmovups ymmword ptr [{cout} + 2*{ldco}], ymm10",
+        "vmovups ymmword ptr [{cout} + 2*{ldco} + 32], ymm11",
+
+        ap = inout(reg) ap_b,
+        bp = inout(reg) bp_b,
+        k = inout(reg) k_rem,
+        cin = inout(reg) cin,
+        ldci = in(reg) ldc_in_b,
+        cout = inout(reg) cout,
+        ldco = in(reg) ldc_out_b,
+        out("ymm0") _,
+        out("ymm1") _,
+        out("ymm2") _,
+        out("ymm3") _,
+        out("ymm4") _,
+        out("ymm5") _,
+        out("ymm6") _,
+        out("ymm7") _,
+        out("ymm8") _,
+        out("ymm9") _,
+        out("ymm10") _,
+        out("ymm11") _,
+        out("ymm12") _,
+        out("ymm13") _,
+        out("ymm14") _,
+        out("ymm15") _,
+        options(nostack),
+    );
+    let _ = (ap_b, bp_b, k_rem, cin, cout);
 }
 
 #[cfg(target_arch = "x86_64")]
