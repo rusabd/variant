@@ -45,15 +45,13 @@ cargo build --release
 Inside the REPL:
 
 ```text
-var> \f64mat A 2 3 ( 1.0 2.0 3.0  4.0 5.0 6.0 )
-var> \f64vec x 3 ( 0.5 1.0 -0.5 )
-var> \f64vec y 2 ( 0.0 0.0 )
-var> A x y # 2 # 3 dgemv_set
-var> /show y
-y (f64vec[2] @ 0x...): [1, 4]
-var> x x # 3 vdot_val
+var> \f64mat A ( 1.0 2.0 3.0 ; 4.0 5.0 6.0 )
+var> \f64vec vx ( 0.5 1.0 -0.5 )
+var> \f64zeros vy ( 2 )
+var> A vx vy A_rows A_cols dgemv_set
+var> /show vy
+var> vx vx vx_len vdot_val
 var> /f64
-[0] 1.5  (0x3ff8000000000000)
 ```
 
 ---
@@ -75,6 +73,7 @@ cd variant-core/proofs/lean && lake build
 
 ## Documentation & Repository Map
 
+- **[designs/cheatsheet.md](file:///home/ubuntu/dev/variant/designs/cheatsheet.md)** — One-page quick reference for Variant's 28 core primitives, traps, `V` SIMD/BLAS modes, assembler directives, Forth control flow, and REPL commands.
 - **[designs/language-spec.md](file:///home/ubuntu/dev/variant/designs/language-spec.md)** — Complete ISA specification, `VmCtx` layout, viral idioms, paired `.var` assembler & Forth metaprogramming, x86-64 JIT architecture, 4-level BLIS/AVX2 engine, and Lean 4 proof summary.
 - **[bench/README.md](file:///home/ubuntu/dev/variant/bench/README.md)** — Hardware specs, Cold vs. Warm benchmark methodology, and full comparison tables against OpenBLAS, GCC, Clang, Rust, and Go.
 - **[course/](file:///home/ubuntu/dev/variant/course/verify.py)** — 8 progressive hands-on lessons (`01`–`08`) with exercises, reference solutions, and automated verification.
