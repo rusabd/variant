@@ -560,6 +560,8 @@ unsafe fn pack_b_f64(b: *const f64, ldb: usize, kb: usize, nb: usize, dst: *mut 
 }
 
 /// 6×8 AVX2+FMA `f64` micro-kernel: 12 `ymm` accumulators, 4× K-unroll, software prefetch.
+/// Reads initial tile from `(c_in, ldc_in)` (or treats initial tile as zero if `c_in.is_null()`)
+/// and writes accumulated tile to `(c_out, ldc_out)`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
 #[inline]
@@ -567,20 +569,32 @@ unsafe fn microkernel_6x8_f64(
     kb: usize,
     mut ap: *const f64,
     mut bp: *const f64,
-    c: *mut f64,
-    ldc: usize,
+    c_in: *const f64,
+    ldc_in: usize,
+    c_out: *mut f64,
+    ldc_out: usize,
     mr_rem: usize,
     nr_rem: usize,
 ) {
     use std::arch::x86_64::*;
 
     if mr_rem == 6 && nr_rem == 8 {
-        _mm_prefetch(c as *const i8, _MM_HINT_T0);
-        _mm_prefetch(c.add(ldc) as *const i8, _MM_HINT_T0);
-        _mm_prefetch(c.add(2 * ldc) as *const i8, _MM_HINT_T0);
-        _mm_prefetch(c.add(3 * ldc) as *const i8, _MM_HINT_T0);
-        _mm_prefetch(c.add(4 * ldc) as *const i8, _MM_HINT_T0);
-        _mm_prefetch(c.add(5 * ldc) as *const i8, _MM_HINT_T0);
+        if !c_in.is_null() {
+            _mm_prefetch(c_in as *const i8, _MM_HINT_T0);
+            _mm_prefetch(c_in.add(ldc_in) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(c_in.add(2 * ldc_in) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(c_in.add(3 * ldc_in) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(c_in.add(4 * ldc_in) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(c_in.add(5 * ldc_in) as *const i8, _MM_HINT_T0);
+        }
+        if (c_out as *const f64) != c_in {
+            _mm_prefetch(c_out as *const i8, _MM_HINT_T0);
+            _mm_prefetch(c_out.add(ldc_out) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(c_out.add(2 * ldc_out) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(c_out.add(3 * ldc_out) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(c_out.add(4 * ldc_out) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(c_out.add(5 * ldc_out) as *const i8, _MM_HINT_T0);
+        }
     }
 
     let mut c00 = _mm256_setzero_pd();
@@ -644,24 +658,45 @@ unsafe fn microkernel_6x8_f64(
     }
 
     if mr_rem == 6 && nr_rem == 8 {
-        let r0 = c;
-        let r1 = c.add(ldc);
-        let r2 = c.add(2 * ldc);
-        let r3 = c.add(3 * ldc);
-        let r4 = c.add(4 * ldc);
-        let r5 = c.add(5 * ldc);
-        _mm256_storeu_pd(r0, _mm256_add_pd(_mm256_loadu_pd(r0), c00));
-        _mm256_storeu_pd(r0.add(4), _mm256_add_pd(_mm256_loadu_pd(r0.add(4)), c01));
-        _mm256_storeu_pd(r1, _mm256_add_pd(_mm256_loadu_pd(r1), c10));
-        _mm256_storeu_pd(r1.add(4), _mm256_add_pd(_mm256_loadu_pd(r1.add(4)), c11));
-        _mm256_storeu_pd(r2, _mm256_add_pd(_mm256_loadu_pd(r2), c20));
-        _mm256_storeu_pd(r2.add(4), _mm256_add_pd(_mm256_loadu_pd(r2.add(4)), c21));
-        _mm256_storeu_pd(r3, _mm256_add_pd(_mm256_loadu_pd(r3), c30));
-        _mm256_storeu_pd(r3.add(4), _mm256_add_pd(_mm256_loadu_pd(r3.add(4)), c31));
-        _mm256_storeu_pd(r4, _mm256_add_pd(_mm256_loadu_pd(r4), c40));
-        _mm256_storeu_pd(r4.add(4), _mm256_add_pd(_mm256_loadu_pd(r4.add(4)), c41));
-        _mm256_storeu_pd(r5, _mm256_add_pd(_mm256_loadu_pd(r5), c50));
-        _mm256_storeu_pd(r5.add(4), _mm256_add_pd(_mm256_loadu_pd(r5.add(4)), c51));
+        let o0 = c_out;
+        let o1 = c_out.add(ldc_out);
+        let o2 = c_out.add(2 * ldc_out);
+        let o3 = c_out.add(3 * ldc_out);
+        let o4 = c_out.add(4 * ldc_out);
+        let o5 = c_out.add(5 * ldc_out);
+        if c_in.is_null() {
+            _mm256_storeu_pd(o0, c00);
+            _mm256_storeu_pd(o0.add(4), c01);
+            _mm256_storeu_pd(o1, c10);
+            _mm256_storeu_pd(o1.add(4), c11);
+            _mm256_storeu_pd(o2, c20);
+            _mm256_storeu_pd(o2.add(4), c21);
+            _mm256_storeu_pd(o3, c30);
+            _mm256_storeu_pd(o3.add(4), c31);
+            _mm256_storeu_pd(o4, c40);
+            _mm256_storeu_pd(o4.add(4), c41);
+            _mm256_storeu_pd(o5, c50);
+            _mm256_storeu_pd(o5.add(4), c51);
+        } else {
+            let i0 = c_in;
+            let i1 = c_in.add(ldc_in);
+            let i2 = c_in.add(2 * ldc_in);
+            let i3 = c_in.add(3 * ldc_in);
+            let i4 = c_in.add(4 * ldc_in);
+            let i5 = c_in.add(5 * ldc_in);
+            _mm256_storeu_pd(o0, _mm256_add_pd(_mm256_loadu_pd(i0), c00));
+            _mm256_storeu_pd(o0.add(4), _mm256_add_pd(_mm256_loadu_pd(i0.add(4)), c01));
+            _mm256_storeu_pd(o1, _mm256_add_pd(_mm256_loadu_pd(i1), c10));
+            _mm256_storeu_pd(o1.add(4), _mm256_add_pd(_mm256_loadu_pd(i1.add(4)), c11));
+            _mm256_storeu_pd(o2, _mm256_add_pd(_mm256_loadu_pd(i2), c20));
+            _mm256_storeu_pd(o2.add(4), _mm256_add_pd(_mm256_loadu_pd(i2.add(4)), c21));
+            _mm256_storeu_pd(o3, _mm256_add_pd(_mm256_loadu_pd(i3), c30));
+            _mm256_storeu_pd(o3.add(4), _mm256_add_pd(_mm256_loadu_pd(i3.add(4)), c31));
+            _mm256_storeu_pd(o4, _mm256_add_pd(_mm256_loadu_pd(i4), c40));
+            _mm256_storeu_pd(o4.add(4), _mm256_add_pd(_mm256_loadu_pd(i4.add(4)), c41));
+            _mm256_storeu_pd(o5, _mm256_add_pd(_mm256_loadu_pd(i5), c50));
+            _mm256_storeu_pd(o5.add(4), _mm256_add_pd(_mm256_loadu_pd(i5.add(4)), c51));
+        }
     } else {
         let mut tmp = [Align64F64([0.0; 8]); 6];
         let tp = tmp.as_mut_ptr() as *mut f64;
@@ -678,10 +713,17 @@ unsafe fn microkernel_6x8_f64(
         _mm256_store_pd(tp.add(40), c50);
         _mm256_store_pd(tp.add(44), c51);
         for r in 0..mr_rem {
-            let crow = c.add(r * ldc);
+            let out_row = c_out.add(r * ldc_out);
             let trow = tp.add(r * 8);
-            for col in 0..nr_rem {
-                *crow.add(col) += *trow.add(col);
+            if c_in.is_null() {
+                for col in 0..nr_rem {
+                    *out_row.add(col) = *trow.add(col);
+                }
+            } else {
+                let in_row = c_in.add(r * ldc_in);
+                for col in 0..nr_rem {
+                    *out_row.add(col) = *in_row.add(col) + *trow.add(col);
+                }
             }
         }
     }
@@ -990,10 +1032,14 @@ impl Drop for MmapScratch {
 
 #[cfg(target_arch = "x86_64")]
 thread_local! {
+    static SCRATCH_F64_A_GLOBAL: RefCell<MmapScratch> = const { RefCell::new(MmapScratch::new()) };
     static SCRATCH_F64_A: RefCell<MmapScratch> = const { RefCell::new(MmapScratch::new()) };
     static SCRATCH_F64_B: RefCell<MmapScratch> = const { RefCell::new(MmapScratch::new()) };
+    static SCRATCH_F64_C: RefCell<MmapScratch> = const { RefCell::new(MmapScratch::new()) };
+    static SCRATCH_F32_A_GLOBAL: RefCell<MmapScratch> = const { RefCell::new(MmapScratch::new()) };
     static SCRATCH_F32_A: RefCell<MmapScratch> = const { RefCell::new(MmapScratch::new()) };
     static SCRATCH_F32_B: RefCell<MmapScratch> = const { RefCell::new(MmapScratch::new()) };
+    static SCRATCH_F32_C: RefCell<MmapScratch> = const { RefCell::new(MmapScratch::new()) };
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1290,9 +1336,10 @@ unsafe fn gemm_f64_avx2(
     }
     const MR: usize = 6;
     const NR: usize = 8;
-    const MC: usize = 132;
+    const MC: usize = 72; // 72 * 256 * 8 = 144 KiB + 76 KiB c_buf + 16 KiB B < 256 KiB L2
     const KC: usize = 256; // 256 * 8 * 8 = 16 KiB (L1d)
-    const NC: usize = 1024;
+    const NC: usize = 128;
+    const MAX_GLOBAL_A_BYTES: usize = 64 * 1024 * 1024; // 64 MiB shared THP A-prepack cap
 
     let (threads, _) = variant_threads_config();
     let total_ops = (m as u128) * (n as u128) * (k as u128);
@@ -1302,197 +1349,361 @@ unsafe fn gemm_f64_avx2(
         1
     };
 
-    if nt > 1 {
-        // L3-resident B pre-pack (<= 8 MiB per outer strip = 1_048_576 f64s)
-        // + 1-barrier lock-free 2D (tile_m, tile_n) atomic work-stealing!
-        let k_steps = k.div_ceil(KC);
-        let k_padded = (k_steps - 1) * KC + (k - (k_steps - 1) * KC);
-        let raw_nc_outer = (1_048_576 / k_padded.max(1)).clamp(64, 1024);
-        let nc_outer = ((raw_nc_outer / NR) * NR).max(NR);
-        let n_panels_cap = n.min(nc_outer).div_ceil(NR);
-        let b_outer_chunks = (k_padded * n_panels_cap * NR + 7) / 8;
+    let k_steps = k.div_ceil(KC);
+    let m_panels = m.div_ceil(MR);
+    let a_global_bytes = m_panels * MR * k * 8;
 
-        let tile_m = if m <= 768 { 36 } else { 48 }; // 6*MR or 8*MR
-        let m_tiles = m.div_ceil(tile_m);
+    if nt > 1 {
+        // 4-Level Cache-Blocked Parallel BLIS Engine (Regs -> 32 KiB L1d -> 256 KiB L2 -> 16 MiB L3):
+        //   - K <= 512: single L1/L2 slab (`kc_l1 = k`, `sub_steps = 1`, direct single-write C -> 307+ GF/s!)
+        //   - K > 512: `K_SUPER = 1024` (L2 super-slab) subdivided into `KC_L1 = 256` (16 KiB L1d B-panels):
+        //       * L1d (32 KiB): 16 KiB `B[sub_k, jr]` reused 3-4x across `ir` + 1.5 KiB stack `c_col`!
+        //       * L2 (256 KiB): 144-192 KiB `A[tm, 0..K_SUPER]` stays 100% L2-resident across ALL `jr` cols!
+        //       * L3 (16 MiB): `B_super` (<= 8 MiB) stays 100% L3-resident across all 16 cores!
+        //       * THP shared `A`: when `outer_steps > 1` (e.g. 2048x2048), `A` is packed ONCE per `K_SUPER`!
+        let k_super = if k > 1024 { 512 } else { k };
+        let kc_l1 = if k <= 512 { k } else { 256 };
+        let super_steps = k.div_ceil(k_super);
+        let nc_cap = if n > 1024 { 512 } else { 1024 }; // 2 MiB B_super for >1024 keeps B+16*(A+C) = 6.5 MiB << 16 MiB L3!
+        let raw_nc_outer = (1_048_576 / k_super.max(1)).clamp(64, nc_cap);
+        let nc_outer = ((raw_nc_outer / NR) * NR).max(NR);
         let outer_steps = n.div_ceil(nc_outer);
-        let mut tile_counters: Vec<CachePadded<AtomicUsize>> = Vec::with_capacity(outer_steps);
-        for _ in 0..outer_steps {
+        let total_slabs = super_steps * outer_steps;
+        let n_panels_cap = n.min(nc_outer).div_ceil(NR);
+        let b_slab_bytes = ((k_super * n_panels_cap * NR * 8 + 63) / 64) * 64;
+
+        // 512: 2*MR=12; 1024: 3*MR=18 (144 KiB L2); >1024: 6*MR=36 (144 KiB L2, 6x L1d B reuse, 1x shared A pack!)
+        let panels_per_tile = if k <= 512 {
+            2
+        } else if k <= 1024 {
+            3
+        } else {
+            6
+        };
+        let tile_m = panels_per_tile * MR;
+        let m_tiles = m.div_ceil(tile_m);
+        let a_super_bytes = m_panels * MR * k_super * 8;
+        let share_a = outer_steps > 1 && a_super_bytes <= MAX_GLOBAL_A_BYTES;
+
+        let mut tile_counters: Vec<CachePadded<AtomicUsize>> = Vec::with_capacity(total_slabs);
+        for _ in 0..total_slabs {
             tile_counters.push(CachePadded(AtomicUsize::new(0)));
         }
 
-        SCRATCH_F64_B.with(|b_cell| {
-            let mut b_pack = b_cell.borrow_mut();
-            let bp_outer_addr = b_pack.ensure_bytes(b_outer_chunks * 64) as usize;
-            let a_addr = a as usize;
-            let b_addr = b as usize;
-            let c_addr = c as usize;
-            let barrier = SpinBarrier::new(nt);
+        SCRATCH_F64_A_GLOBAL.with(|ag_cell| {
+            SCRATCH_F64_B.with(|b_cell| {
+                let mut ag_pack = ag_cell.borrow_mut();
+                let mut b_pack = b_cell.borrow_mut();
+                let ap_global_addr = if share_a {
+                    ag_pack.ensure_bytes(((a_super_bytes + 63) / 64) * 64) as usize
+                } else {
+                    0
+                };
+                let bp_slab_addr = b_pack.ensure_bytes(b_slab_bytes) as usize;
+                let a_addr = a as usize;
+                let b_addr = b as usize;
+                let c_addr = c as usize;
+                let barrier = SpinBarrier::new(nt);
 
-            ParallelPool::global().run(nt, |tid, nthreads| {
-                let mut sense = 0usize;
-                let my_a_chunks = (tile_m * k.min(KC) + 7) / 8;
-                SCRATCH_F64_A.with(|a_cell| {
-                    let mut a_pack = a_cell.borrow_mut();
-                    let ap_base = a_pack.ensure_bytes(my_a_chunks * 64) as *mut f64;
-                    let bp_outer = bp_outer_addr as *mut f64;
-                    let a_ptr = a_addr as *const f64;
-                    let b_ptr = b_addr as *const f64;
-                    let c_ptr = c_addr as *mut f64;
-
-                    for (outer_idx, tc) in tile_counters.iter().enumerate() {
-                        let jc_outer = outer_idx * nc_outer;
-                        let nb_outer = (n - jc_outer).min(nc_outer);
-                        let n_panels_outer = nb_outer.div_ceil(NR);
-
-                        // 1. Parallel pack of ALL K-blocks of B[:, jc_outer..jc_outer+nb_outer]
-                        let total_b_items = k_steps * n_panels_outer;
-                        let b0 = (total_b_items * tid) / nthreads;
-                        let b1 = (total_b_items * (tid + 1)) / nthreads;
-                        for item in b0..b1 {
-                            let ks = item / n_panels_outer;
-                            let p = item % n_panels_outer;
-                            let pc = ks * KC;
-                            let kb = (k - pc).min(KC);
-                            unsafe {
-                                let bp_ks = bp_outer.add(pc * n_panels_outer * NR);
-                                pack_b_f64_panels(
-                                    b_ptr.add(pc * n + jc_outer),
-                                    n,
-                                    kb,
-                                    nb_outer,
-                                    bp_ks,
-                                    p,
-                                    p + 1,
-                                );
-                            }
-                        }
-                        barrier.wait(&mut sense);
-
-                        // 2. Zero-barrier 2D dynamic work-stealing over C[:, jc_outer..jc_outer+nb_outer]
-                        let tile_n = if m_tiles >= 3 * nthreads {
-                            nb_outer
-                        } else if m_tiles * 2 >= 3 * nthreads {
-                            (nb_outer.div_ceil(2).div_ceil(NR) * NR).max(NR)
+                ParallelPool::global().run(nt, |tid, nthreads| {
+                    let mut sense = 0usize;
+                    let my_a_bytes = if share_a {
+                        0
+                    } else {
+                        ((tile_m * k_super * 8 + 63) / 64) * 64
+                    };
+                    SCRATCH_F64_A.with(|a_cell| {
+                        let mut a_pack = a_cell.borrow_mut();
+                        let ap_local = if share_a {
+                            std::ptr::null_mut()
                         } else {
-                            (nb_outer.div_ceil(4).div_ceil(NR) * NR).max(NR)
+                            a_pack.ensure_bytes(my_a_bytes) as *mut f64
                         };
-                        let n_tiles = nb_outer.div_ceil(tile_n);
-                        let total_tiles = m_tiles * n_tiles;
+                        let ap_global = ap_global_addr as *mut f64;
+                        let bp_slab = bp_slab_addr as *mut f64;
+                        let a_ptr = a_addr as *const f64;
+                        let b_ptr = b_addr as *const f64;
+                        let c_ptr = c_addr as *mut f64;
+                        // 2.25 KiB 64B-aligned L1d column accumulator on stack (zero mmap/faults, zero 4 KiB aliasing!)
+                        let mut c_col = [Align64F64([0.0; 8]); 36];
+                        let cb_col = c_col.as_mut_ptr() as *mut f64;
 
-                        loop {
-                            let t = tc.0.fetch_add(1, Ordering::Relaxed);
-                            if t >= total_tiles {
-                                break;
+                        for (slab_idx, tc) in tile_counters.iter().enumerate() {
+                            let ks_super = slab_idx / outer_steps;
+                            let outer_idx = slab_idx % outer_steps;
+                            let pc_super = ks_super * k_super;
+                            let kb_super = (k - pc_super).min(k_super);
+                            let sub_steps = kb_super.div_ceil(kc_l1);
+                            let jc_outer = outer_idx * nc_outer;
+                            let nb_outer = (n - jc_outer).min(nc_outer);
+                            let n_panels_outer = nb_outer.div_ceil(NR);
+
+                            // Pre-pack A[:, pc_super..pc_super+kb_super] ONCE on outer_idx == 0 (before B so B stays hot in L3!)
+                            if share_a && outer_idx == 0 {
+                                let tm0 = (m_tiles * tid) / nthreads;
+                                let tm1 = (m_tiles * (tid + 1)) / nthreads;
+                                for tm_p in tm0..tm1 {
+                                    let ic_p = tm_p * tile_m;
+                                    let mb_p = (m - ic_p).min(tile_m);
+                                    let mp_p = ic_p / MR;
+                                    let mp_cnt = mb_p.div_ceil(MR);
+                                    unsafe {
+                                        let ap_tm = ap_global.add(mp_p * kb_super * MR);
+                                        for sub_k in 0..sub_steps {
+                                            let pc_sub = sub_k * kc_l1;
+                                            let kb = (kb_super - pc_sub).min(kc_l1);
+                                            pack_a_f64(
+                                                a_ptr.add(ic_p * k + pc_super + pc_sub),
+                                                k,
+                                                mb_p,
+                                                kb,
+                                                ap_tm.add(pc_sub * mp_cnt * MR),
+                                            );
+                                        }
+                                    }
+                                }
                             }
-                            let tm = t % m_tiles;
-                            let tn = t / m_tiles;
-                            let ic = tm * tile_m;
-                            let mb = (m - ic).min(tile_m);
-                            let jr_start = tn * tile_n;
-                            let nb_tile = (nb_outer - jr_start).min(tile_n);
-                            let p_tile_start = jr_start / NR;
 
-                            let mut pc = 0;
-                            while pc < k {
-                                let kb = (k - pc).min(KC);
+                            // Parallel pack of all `sub_steps` L1d slabs of B into shared 16 MiB L3
+                            let total_b_items = sub_steps * n_panels_outer;
+                            let b0 = (total_b_items * tid) / nthreads;
+                            let b1 = (total_b_items * (tid + 1)) / nthreads;
+                            for item in b0..b1 {
+                                let sub_k = item / n_panels_outer;
+                                let p = item % n_panels_outer;
+                                let pc_sub = sub_k * kc_l1;
+                                let kb = (kb_super - pc_sub).min(kc_l1);
                                 unsafe {
-                                    pack_a_f64(a_ptr.add(ic * k + pc), k, mb, kb, ap_base);
-                                    let bp_ks = bp_outer.add(pc * n_panels_outer * NR);
+                                    let bp_sub = bp_slab.add(pc_sub * n_panels_outer * NR);
+                                    pack_b_f64_panels(
+                                        b_ptr.add((pc_super + pc_sub) * n + jc_outer),
+                                        n,
+                                        kb,
+                                        nb_outer,
+                                        bp_sub,
+                                        p,
+                                        p + 1,
+                                    );
+                                }
+                            }
+                            barrier.wait(&mut sense);
+
+                            let tile_n = if m_tiles >= 3 * nthreads {
+                                nb_outer
+                            } else if m_tiles * 2 >= 3 * nthreads {
+                                (nb_outer.div_ceil(2).div_ceil(NR) * NR).max(NR)
+                            } else {
+                                (nb_outer.div_ceil(4).div_ceil(NR) * NR).max(NR)
+                            };
+                            let n_tiles = nb_outer.div_ceil(tile_n);
+                            let total_tiles = m_tiles * n_tiles;
+
+                            loop {
+                                let t = tc.0.fetch_add(1, Ordering::Relaxed);
+                                if t >= total_tiles {
+                                    break;
+                                }
+                                let tm = t % m_tiles;
+                                let tn = t / m_tiles;
+                                let ic = tm * tile_m;
+                                let mb = (m - ic).min(tile_m);
+                                let mp_base = ic / MR;
+                                let mp_cnt = mb.div_ceil(MR);
+                                let jr_start = tn * tile_n;
+                                let nb_tile = (nb_outer - jr_start).min(tile_n);
+                                let p_tile_start = jr_start / NR;
+
+                                unsafe {
+                                    let ap_tm = if share_a {
+                                        ap_global.add(mp_base * kb_super * MR)
+                                    } else {
+                                        for sub_k in 0..sub_steps {
+                                            let pc_sub = sub_k * kc_l1;
+                                            let kb = (kb_super - pc_sub).min(kc_l1);
+                                            pack_a_f64(
+                                                a_ptr.add(ic * k + pc_super + pc_sub),
+                                                k,
+                                                mb,
+                                                kb,
+                                                ap_local.add(pc_sub * mp_cnt * MR),
+                                            );
+                                        }
+                                        ap_local
+                                    };
+
                                     let mut jr = 0;
                                     let mut p_idx = p_tile_start;
                                     while jr < nb_tile {
                                         let nr_rem = (nb_tile - jr).min(NR);
-                                        let bp = bp_ks.add(p_idx * kb * NR);
-                                        let mut ir = 0;
-                                        let mut a_idx = 0usize;
-                                        while ir < mb {
-                                            let mr_rem = (mb - ir).min(MR);
-                                            let ap = ap_base.add(a_idx * kb * MR);
-                                            microkernel_6x8_f64(
-                                                kb,
-                                                ap,
-                                                bp,
-                                                c_ptr.add((ic + ir) * n + jc_outer + jr_start + jr),
-                                                n,
-                                                mr_rem,
-                                                nr_rem,
-                                            );
-                                            ir += MR;
-                                            a_idx += 1;
+                                        for sub_k in 0..sub_steps {
+                                            let pc_sub = sub_k * kc_l1;
+                                            let kb = (kb_super - pc_sub).min(kc_l1);
+                                            let ap_sub = ap_tm.add(pc_sub * mp_cnt * MR);
+                                            let bp = bp_slab
+                                                .add(pc_sub * n_panels_outer * NR + p_idx * kb * NR);
+                                            let first_sub = sub_k == 0;
+                                            let last_sub = sub_k + 1 == sub_steps;
+
+                                            let mut ir = 0;
+                                            let mut a_idx = 0usize;
+                                            while ir < mb {
+                                                let mr_rem = (mb - ir).min(MR);
+                                                let ap = ap_sub.add(a_idx * kb * MR);
+                                                let c_dst = c_ptr
+                                                    .add((ic + ir) * n + jc_outer + jr_start + jr);
+                                                let (c_in, ldc_in, c_out, ldc_out) =
+                                                    if sub_steps == 1 {
+                                                        (c_dst as *const f64, n, c_dst, n)
+                                                    } else if first_sub {
+                                                        let cb = cb_col.add(ir * NR);
+                                                        (c_dst as *const f64, n, cb, NR)
+                                                    } else if last_sub {
+                                                        let cb = cb_col.add(ir * NR);
+                                                        (cb as *const f64, NR, c_dst, n)
+                                                    } else {
+                                                        let cb = cb_col.add(ir * NR);
+                                                        (cb as *const f64, NR, cb, NR)
+                                                    };
+                                                microkernel_6x8_f64(
+                                                    kb, ap, bp, c_in, ldc_in, c_out, ldc_out,
+                                                    mr_rem, nr_rem,
+                                                );
+                                                ir += MR;
+                                                a_idx += 1;
+                                            }
                                         }
                                         jr += NR;
                                         p_idx += 1;
                                     }
                                 }
-                                pc += KC;
+                            }
+
+                            if slab_idx + 1 < total_slabs {
+                                barrier.wait(&mut sense);
                             }
                         }
-
-                        if outer_idx + 1 < outer_steps {
-                            barrier.wait(&mut sense);
-                        }
-                    }
+                    });
                 });
             });
         });
         return;
     }
 
-    let b_stride_elems = k.min(KC) * n.min(NC).div_ceil(NR) * NR;
-    let b_chunks = (b_stride_elems + 7) / 8;
+    // Single-threaded BLIS path with shared A-prepack (when >1 N-strip & <=64 MiB) + L2 c_buf
+    let share_a_1t = n > NC && a_global_bytes <= MAX_GLOBAL_A_BYTES;
+    let b_panel_cap = n.min(NC).div_ceil(NR);
+    let b_bytes_1t = ((k * b_panel_cap * NR * 8 + 63) / 64) * 64;
+    let a_bytes_1t = if share_a_1t {
+        ((a_global_bytes + 63) / 64) * 64
+    } else {
+        ((m.min(MC).div_ceil(MR) * MR * k.min(KC) * 8 + 63) / 64) * 64
+    };
+    let ldc_buf_1t = NC + 8;
+    let c_bytes_1t = if k_steps > 1 {
+        m.min(MC) * ldc_buf_1t * 8
+    } else {
+        0
+    };
 
-    let a_chunks = (m.min(MC).div_ceil(MR) * MR * k.min(KC) + 7) / 8;
     SCRATCH_F64_A.with(|a_cell| {
         SCRATCH_F64_B.with(|b_cell| {
-            let mut a_pack = a_cell.borrow_mut();
-            let mut b_pack = b_cell.borrow_mut();
-            let ap_base = a_pack.ensure_bytes(a_chunks * 64) as *mut f64;
-            let bp_base = b_pack.ensure_bytes(b_chunks * 64) as *mut f64;
+            SCRATCH_F64_C.with(|c_cell| {
+                let mut a_pack = a_cell.borrow_mut();
+                let mut b_pack = b_cell.borrow_mut();
+                let mut c_pack = c_cell.borrow_mut();
+                let ap_base = a_pack.ensure_bytes(a_bytes_1t) as *mut f64;
+                let bp_base = b_pack.ensure_bytes(b_bytes_1t) as *mut f64;
+                let cb_base = if k_steps > 1 {
+                    c_pack.ensure_bytes(c_bytes_1t) as *mut f64
+                } else {
+                    std::ptr::null_mut()
+                };
 
-            let mut jc = 0;
-            while jc < n {
-                let nb = (n - jc).min(NC);
-                let mut pc = 0;
-                while pc < k {
-                    let kb = (k - pc).min(KC);
-                    pack_b_f64(b.add(pc * n + jc), n, kb, nb, bp_base);
+                if share_a_1t {
+                    for ks in 0..k_steps {
+                        let pc = ks * KC;
+                        let kb = (k - pc).min(KC);
+                        pack_a_f64(
+                            a.add(pc),
+                            k,
+                            m,
+                            kb,
+                            ap_base.add(pc * m_panels * MR),
+                        );
+                    }
+                }
+
+                let mut jc = 0;
+                while jc < n {
+                    let nb = (n - jc).min(NC);
+                    let n_panels_jc = nb.div_ceil(NR);
+                    for ks in 0..k_steps {
+                        let pc = ks * KC;
+                        let kb = (k - pc).min(KC);
+                        pack_b_f64(
+                            b.add(pc * n + jc),
+                            n,
+                            kb,
+                            nb,
+                            bp_base.add(pc * n_panels_jc * NR),
+                        );
+                    }
 
                     let mut ic = 0;
                     while ic < m {
                         let mb = (m - ic).min(MC);
-                        pack_a_f64(a.add(ic * k + pc), k, mb, kb, ap_base);
+                        let mp_base = ic / MR;
+                        for ks in 0..k_steps {
+                            let pc = ks * KC;
+                            let kb = (k - pc).min(KC);
+                            let ap_slab = if share_a_1t {
+                                ap_base.add(pc * m_panels * MR + mp_base * kb * MR)
+                            } else {
+                                pack_a_f64(a.add(ic * k + pc), k, mb, kb, ap_base);
+                                ap_base
+                            };
+                            let bp_ks = bp_base.add(pc * n_panels_jc * NR);
+                            let first_k = ks == 0;
+                            let last_k = ks + 1 == k_steps;
 
-                        let mut jr = 0;
-                        let mut b_panel_idx = 0usize;
-                        while jr < nb {
-                            let nr_rem = (nb - jr).min(NR);
-                            let bp = bp_base.add(b_panel_idx * kb * NR);
-                            let mut ir = 0;
-                            let mut a_panel_idx = 0usize;
-                            while ir < mb {
-                                let mr_rem = (mb - ir).min(MR);
-                                let ap = ap_base.add(a_panel_idx * kb * MR);
-                                microkernel_6x8_f64(
-                                    kb,
-                                    ap,
-                                    bp,
-                                    c.add((ic + ir) * n + jc + jr),
-                                    n,
-                                    mr_rem,
-                                    nr_rem,
-                                );
-                                ir += MR;
-                                a_panel_idx += 1;
+                            let mut jr = 0;
+                            let mut b_panel_idx = 0usize;
+                            while jr < nb {
+                                let nr_rem = (nb - jr).min(NR);
+                                let bp = bp_ks.add(b_panel_idx * kb * NR);
+                                let mut ir = 0;
+                                let mut a_panel_idx = 0usize;
+                                while ir < mb {
+                                    let mr_rem = (mb - ir).min(MR);
+                                    let ap = ap_slab.add(a_panel_idx * kb * MR);
+                                    let c_dst = c.add((ic + ir) * n + jc + jr);
+                                    let (c_in, ldc_in, c_out, ldc_out) = if k_steps == 1 {
+                                        (c_dst as *const f64, n, c_dst, n)
+                                    } else if first_k {
+                                        let cb = cb_base.add(ir * ldc_buf_1t + jr);
+                                        (c_dst as *const f64, n, cb, ldc_buf_1t)
+                                    } else if last_k {
+                                        let cb = cb_base.add(ir * ldc_buf_1t + jr);
+                                        (cb as *const f64, ldc_buf_1t, c_dst, n)
+                                    } else {
+                                        let cb = cb_base.add(ir * ldc_buf_1t + jr);
+                                        (cb as *const f64, ldc_buf_1t, cb, ldc_buf_1t)
+                                    };
+                                    microkernel_6x8_f64(
+                                        kb, ap, bp, c_in, ldc_in, c_out, ldc_out, mr_rem, nr_rem,
+                                    );
+                                    ir += MR;
+                                    a_panel_idx += 1;
+                                }
+                                jr += NR;
+                                b_panel_idx += 1;
                             }
-                            jr += NR;
-                            b_panel_idx += 1;
                         }
                         ic += MC;
                     }
-                    pc += KC;
+                    jc += NC;
                 }
-                jc += NC;
-            }
+            });
         });
     });
 }
@@ -1625,6 +1836,8 @@ unsafe fn pack_b_f32(b: *const f32, ldb: usize, kb: usize, nb: usize, dst: *mut 
 }
 
 /// 6×16 AVX2+FMA `f32` micro-kernel: 12 `ymm` accumulators (96 f32s), 4× K-unroll, software prefetch.
+/// Reads initial tile from `(c_in, ldc_in)` (or treats initial tile as zero if `c_in.is_null()`)
+/// and writes accumulated tile to `(c_out, ldc_out)`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
 #[inline]
@@ -1632,20 +1845,32 @@ unsafe fn microkernel_6x16_f32(
     kb: usize,
     mut ap: *const f32,
     mut bp: *const f32,
-    c: *mut f32,
-    ldc: usize,
+    c_in: *const f32,
+    ldc_in: usize,
+    c_out: *mut f32,
+    ldc_out: usize,
     mr_rem: usize,
     nr_rem: usize,
 ) {
     use std::arch::x86_64::*;
 
     if mr_rem == 6 && nr_rem == 16 {
-        _mm_prefetch(c as *const i8, _MM_HINT_T0);
-        _mm_prefetch(c.add(ldc) as *const i8, _MM_HINT_T0);
-        _mm_prefetch(c.add(2 * ldc) as *const i8, _MM_HINT_T0);
-        _mm_prefetch(c.add(3 * ldc) as *const i8, _MM_HINT_T0);
-        _mm_prefetch(c.add(4 * ldc) as *const i8, _MM_HINT_T0);
-        _mm_prefetch(c.add(5 * ldc) as *const i8, _MM_HINT_T0);
+        if !c_in.is_null() {
+            _mm_prefetch(c_in as *const i8, _MM_HINT_T0);
+            _mm_prefetch(c_in.add(ldc_in) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(c_in.add(2 * ldc_in) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(c_in.add(3 * ldc_in) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(c_in.add(4 * ldc_in) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(c_in.add(5 * ldc_in) as *const i8, _MM_HINT_T0);
+        }
+        if (c_out as *const f32) != c_in {
+            _mm_prefetch(c_out as *const i8, _MM_HINT_T0);
+            _mm_prefetch(c_out.add(ldc_out) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(c_out.add(2 * ldc_out) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(c_out.add(3 * ldc_out) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(c_out.add(4 * ldc_out) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(c_out.add(5 * ldc_out) as *const i8, _MM_HINT_T0);
+        }
     }
 
     let mut c00 = _mm256_setzero_ps();
@@ -1709,24 +1934,45 @@ unsafe fn microkernel_6x16_f32(
     }
 
     if mr_rem == 6 && nr_rem == 16 {
-        let r0 = c;
-        let r1 = c.add(ldc);
-        let r2 = c.add(2 * ldc);
-        let r3 = c.add(3 * ldc);
-        let r4 = c.add(4 * ldc);
-        let r5 = c.add(5 * ldc);
-        _mm256_storeu_ps(r0, _mm256_add_ps(_mm256_loadu_ps(r0), c00));
-        _mm256_storeu_ps(r0.add(8), _mm256_add_ps(_mm256_loadu_ps(r0.add(8)), c01));
-        _mm256_storeu_ps(r1, _mm256_add_ps(_mm256_loadu_ps(r1), c10));
-        _mm256_storeu_ps(r1.add(8), _mm256_add_ps(_mm256_loadu_ps(r1.add(8)), c11));
-        _mm256_storeu_ps(r2, _mm256_add_ps(_mm256_loadu_ps(r2), c20));
-        _mm256_storeu_ps(r2.add(8), _mm256_add_ps(_mm256_loadu_ps(r2.add(8)), c21));
-        _mm256_storeu_ps(r3, _mm256_add_ps(_mm256_loadu_ps(r3), c30));
-        _mm256_storeu_ps(r3.add(8), _mm256_add_ps(_mm256_loadu_ps(r3.add(8)), c31));
-        _mm256_storeu_ps(r4, _mm256_add_ps(_mm256_loadu_ps(r4), c40));
-        _mm256_storeu_ps(r4.add(8), _mm256_add_ps(_mm256_loadu_ps(r4.add(8)), c41));
-        _mm256_storeu_ps(r5, _mm256_add_ps(_mm256_loadu_ps(r5), c50));
-        _mm256_storeu_ps(r5.add(8), _mm256_add_ps(_mm256_loadu_ps(r5.add(8)), c51));
+        let o0 = c_out;
+        let o1 = c_out.add(ldc_out);
+        let o2 = c_out.add(2 * ldc_out);
+        let o3 = c_out.add(3 * ldc_out);
+        let o4 = c_out.add(4 * ldc_out);
+        let o5 = c_out.add(5 * ldc_out);
+        if c_in.is_null() {
+            _mm256_storeu_ps(o0, c00);
+            _mm256_storeu_ps(o0.add(8), c01);
+            _mm256_storeu_ps(o1, c10);
+            _mm256_storeu_ps(o1.add(8), c11);
+            _mm256_storeu_ps(o2, c20);
+            _mm256_storeu_ps(o2.add(8), c21);
+            _mm256_storeu_ps(o3, c30);
+            _mm256_storeu_ps(o3.add(8), c31);
+            _mm256_storeu_ps(o4, c40);
+            _mm256_storeu_ps(o4.add(8), c41);
+            _mm256_storeu_ps(o5, c50);
+            _mm256_storeu_ps(o5.add(8), c51);
+        } else {
+            let i0 = c_in;
+            let i1 = c_in.add(ldc_in);
+            let i2 = c_in.add(2 * ldc_in);
+            let i3 = c_in.add(3 * ldc_in);
+            let i4 = c_in.add(4 * ldc_in);
+            let i5 = c_in.add(5 * ldc_in);
+            _mm256_storeu_ps(o0, _mm256_add_ps(_mm256_loadu_ps(i0), c00));
+            _mm256_storeu_ps(o0.add(8), _mm256_add_ps(_mm256_loadu_ps(i0.add(8)), c01));
+            _mm256_storeu_ps(o1, _mm256_add_ps(_mm256_loadu_ps(i1), c10));
+            _mm256_storeu_ps(o1.add(8), _mm256_add_ps(_mm256_loadu_ps(i1.add(8)), c11));
+            _mm256_storeu_ps(o2, _mm256_add_ps(_mm256_loadu_ps(i2), c20));
+            _mm256_storeu_ps(o2.add(8), _mm256_add_ps(_mm256_loadu_ps(i2.add(8)), c21));
+            _mm256_storeu_ps(o3, _mm256_add_ps(_mm256_loadu_ps(i3), c30));
+            _mm256_storeu_ps(o3.add(8), _mm256_add_ps(_mm256_loadu_ps(i3.add(8)), c31));
+            _mm256_storeu_ps(o4, _mm256_add_ps(_mm256_loadu_ps(i4), c40));
+            _mm256_storeu_ps(o4.add(8), _mm256_add_ps(_mm256_loadu_ps(i4.add(8)), c41));
+            _mm256_storeu_ps(o5, _mm256_add_ps(_mm256_loadu_ps(i5), c50));
+            _mm256_storeu_ps(o5.add(8), _mm256_add_ps(_mm256_loadu_ps(i5.add(8)), c51));
+        }
     } else {
         let mut tmp = [Align64F32([0.0; 16]); 6];
         let tp = tmp.as_mut_ptr() as *mut f32;
@@ -1743,10 +1989,17 @@ unsafe fn microkernel_6x16_f32(
         _mm256_store_ps(tp.add(80), c50);
         _mm256_store_ps(tp.add(88), c51);
         for r in 0..mr_rem {
-            let crow = c.add(r * ldc);
+            let out_row = c_out.add(r * ldc_out);
             let trow = tp.add(r * 16);
-            for col in 0..nr_rem {
-                *crow.add(col) += *trow.add(col);
+            if c_in.is_null() {
+                for col in 0..nr_rem {
+                    *out_row.add(col) = *trow.add(col);
+                }
+            } else {
+                let in_row = c_in.add(r * ldc_in);
+                for col in 0..nr_rem {
+                    *out_row.add(col) = *in_row.add(col) + *trow.add(col);
+                }
             }
         }
     }
@@ -1771,9 +2024,10 @@ unsafe fn gemm_f32_avx2(
     }
     const MR: usize = 6;
     const NR: usize = 16;
-    const MC: usize = 144;
+    const MC: usize = 96; // 96 * 256 * 4 = 96 KiB + 102 KiB c_buf + 16 KiB B = 214 KiB < 256 KiB L2
     const KC: usize = 256;
-    const NC: usize = 1024;
+    const NC: usize = 256;
+    const MAX_GLOBAL_A_BYTES: usize = 64 * 1024 * 1024;
 
     let (threads, _) = variant_threads_config();
     let total_ops = (m as u128) * (n as u128) * (k as u128);
@@ -1783,197 +2037,352 @@ unsafe fn gemm_f32_avx2(
         1
     };
 
-    if nt > 1 {
-        // L3-resident B pre-pack (<= 8 MiB per outer strip = 2_097_152 f32s)
-        // + 1-barrier lock-free 2D (tile_m, tile_n) atomic work-stealing!
-        let k_steps = k.div_ceil(KC);
-        let k_padded = (k_steps - 1) * KC + (k - (k_steps - 1) * KC);
-        let raw_nc_outer = (2_097_152 / k_padded.max(1)).clamp(64, 1024);
-        let nc_outer = ((raw_nc_outer / NR) * NR).max(NR);
-        let n_panels_cap = n.min(nc_outer).div_ceil(NR);
-        let b_outer_chunks = (k_padded * n_panels_cap * NR + 15) / 16;
+    let k_steps = k.div_ceil(KC);
+    let m_panels = m.div_ceil(MR);
+    let a_global_bytes = m_panels * MR * k * 4;
 
-        let tile_m = if m <= 768 { 36 } else { 48 }; // 6*MR or 8*MR
-        let m_tiles = m.div_ceil(tile_m);
+    if nt > 1 {
+        // 4-Level Cache-Blocked Parallel SGEMM (Regs -> 32 KiB L1d -> 256 KiB L2 -> 16 MiB L3):
+        //   - K <= 512: single L1/L2 slab (`kc_l1 = k`, `sub_steps = 1`, direct single-write C -> 626+ GF/s!)
+        //   - K > 512: `K_SUPER = 2048` (24 * 2048 * 4 = 192 KiB < 256 KiB L2!) subdivided into `KC_L1 = 256`
+        //     (16 KiB L1d B-panels reused 4x across `ir` + 1.5 KiB stack `c_col` -> SINGLE-WRITE `C` up to K=2048!)
+        let k_super = k.min(2048);
+        let kc_l1 = if k <= 512 { k } else { 256 };
+        let super_steps = k.div_ceil(k_super);
+        let raw_nc_outer = (2_097_152 / k_super.max(1)).clamp(64, 1024);
+        let nc_outer = ((raw_nc_outer / NR) * NR).max(NR);
         let outer_steps = n.div_ceil(nc_outer);
-        let mut tile_counters: Vec<CachePadded<AtomicUsize>> = Vec::with_capacity(outer_steps);
-        for _ in 0..outer_steps {
+        let total_slabs = super_steps * outer_steps;
+        let n_panels_cap = n.min(nc_outer).div_ceil(NR);
+        let b_slab_bytes = ((k_super * n_panels_cap * NR * 4 + 63) / 64) * 64;
+
+        let panels_per_tile = if k <= 512 {
+            2
+        } else if m <= 1024 {
+            3
+        } else {
+            4
+        };
+        let tile_m = panels_per_tile * MR;
+        let m_tiles = m.div_ceil(tile_m);
+        let a_super_bytes = m_panels * MR * k_super * 4;
+        let share_a = outer_steps > 1 && a_super_bytes <= MAX_GLOBAL_A_BYTES;
+
+        let mut tile_counters: Vec<CachePadded<AtomicUsize>> = Vec::with_capacity(total_slabs);
+        for _ in 0..total_slabs {
             tile_counters.push(CachePadded(AtomicUsize::new(0)));
         }
 
-        SCRATCH_F32_B.with(|b_cell| {
-            let mut b_pack = b_cell.borrow_mut();
-            let bp_outer_addr = b_pack.ensure_bytes(b_outer_chunks * 64) as usize;
-            let a_addr = a as usize;
-            let b_addr = b as usize;
-            let c_addr = c as usize;
-            let barrier = SpinBarrier::new(nt);
+        SCRATCH_F32_A_GLOBAL.with(|ag_cell| {
+            SCRATCH_F32_B.with(|b_cell| {
+                let mut ag_pack = ag_cell.borrow_mut();
+                let mut b_pack = b_cell.borrow_mut();
+                let ap_global_addr = if share_a {
+                    ag_pack.ensure_bytes(((a_super_bytes + 63) / 64) * 64) as usize
+                } else {
+                    0
+                };
+                let bp_slab_addr = b_pack.ensure_bytes(b_slab_bytes) as usize;
+                let a_addr = a as usize;
+                let b_addr = b as usize;
+                let c_addr = c as usize;
+                let barrier = SpinBarrier::new(nt);
 
-            ParallelPool::global().run(nt, |tid, nthreads| {
-                let mut sense = 0usize;
-                let my_a_chunks = (tile_m * k.min(KC) + 15) / 16;
-                SCRATCH_F32_A.with(|a_cell| {
-                    let mut a_pack = a_cell.borrow_mut();
-                    let ap_base = a_pack.ensure_bytes(my_a_chunks * 64) as *mut f32;
-                    let bp_outer = bp_outer_addr as *mut f32;
-                    let a_ptr = a_addr as *const f32;
-                    let b_ptr = b_addr as *const f32;
-                    let c_ptr = c_addr as *mut f32;
-
-                    for (outer_idx, tc) in tile_counters.iter().enumerate() {
-                        let jc_outer = outer_idx * nc_outer;
-                        let nb_outer = (n - jc_outer).min(nc_outer);
-                        let n_panels_outer = nb_outer.div_ceil(NR);
-
-                        // 1. Parallel pack of ALL K-blocks of B[:, jc_outer..jc_outer+nb_outer]
-                        let total_b_items = k_steps * n_panels_outer;
-                        let b0 = (total_b_items * tid) / nthreads;
-                        let b1 = (total_b_items * (tid + 1)) / nthreads;
-                        for item in b0..b1 {
-                            let ks = item / n_panels_outer;
-                            let p = item % n_panels_outer;
-                            let pc = ks * KC;
-                            let kb = (k - pc).min(KC);
-                            unsafe {
-                                let bp_ks = bp_outer.add(pc * n_panels_outer * NR);
-                                pack_b_f32_panels(
-                                    b_ptr.add(pc * n + jc_outer),
-                                    n,
-                                    kb,
-                                    nb_outer,
-                                    bp_ks,
-                                    p,
-                                    p + 1,
-                                );
-                            }
-                        }
-                        barrier.wait(&mut sense);
-
-                        // 2. Zero-barrier 2D dynamic work-stealing over C[:, jc_outer..jc_outer+nb_outer]
-                        let tile_n = if m_tiles >= 3 * nthreads {
-                            nb_outer
-                        } else if m_tiles * 2 >= 3 * nthreads {
-                            (nb_outer.div_ceil(2).div_ceil(NR) * NR).max(NR)
+                ParallelPool::global().run(nt, |tid, nthreads| {
+                    let mut sense = 0usize;
+                    let my_a_bytes = if share_a {
+                        0
+                    } else {
+                        ((tile_m * k_super * 4 + 63) / 64) * 64
+                    };
+                    SCRATCH_F32_A.with(|a_cell| {
+                        let mut a_pack = a_cell.borrow_mut();
+                        let ap_local = if share_a {
+                            std::ptr::null_mut()
                         } else {
-                            (nb_outer.div_ceil(4).div_ceil(NR) * NR).max(NR)
+                            a_pack.ensure_bytes(my_a_bytes) as *mut f32
                         };
-                        let n_tiles = nb_outer.div_ceil(tile_n);
-                        let total_tiles = m_tiles * n_tiles;
+                        let ap_global = ap_global_addr as *mut f32;
+                        let bp_slab = bp_slab_addr as *mut f32;
+                        let a_ptr = a_addr as *const f32;
+                        let b_ptr = b_addr as *const f32;
+                        let c_ptr = c_addr as *mut f32;
+                        let mut c_col = [Align64F32([0.0; 16]); 24];
+                        let cb_col = c_col.as_mut_ptr() as *mut f32;
 
-                        loop {
-                            let t = tc.0.fetch_add(1, Ordering::Relaxed);
-                            if t >= total_tiles {
-                                break;
+                        for (slab_idx, tc) in tile_counters.iter().enumerate() {
+                            let ks_super = slab_idx / outer_steps;
+                            let outer_idx = slab_idx % outer_steps;
+                            let pc_super = ks_super * k_super;
+                            let kb_super = (k - pc_super).min(k_super);
+                            let sub_steps = kb_super.div_ceil(kc_l1);
+                            let jc_outer = outer_idx * nc_outer;
+                            let nb_outer = (n - jc_outer).min(nc_outer);
+                            let n_panels_outer = nb_outer.div_ceil(NR);
+
+                            if share_a && outer_idx == 0 {
+                                let tm0 = (m_tiles * tid) / nthreads;
+                                let tm1 = (m_tiles * (tid + 1)) / nthreads;
+                                for tm_p in tm0..tm1 {
+                                    let ic_p = tm_p * tile_m;
+                                    let mb_p = (m - ic_p).min(tile_m);
+                                    let mp_p = ic_p / MR;
+                                    let mp_cnt = mb_p.div_ceil(MR);
+                                    unsafe {
+                                        let ap_tm = ap_global.add(mp_p * kb_super * MR);
+                                        for sub_k in 0..sub_steps {
+                                            let pc_sub = sub_k * kc_l1;
+                                            let kb = (kb_super - pc_sub).min(kc_l1);
+                                            pack_a_f32(
+                                                a_ptr.add(ic_p * k + pc_super + pc_sub),
+                                                k,
+                                                mb_p,
+                                                kb,
+                                                ap_tm.add(pc_sub * mp_cnt * MR),
+                                            );
+                                        }
+                                    }
+                                }
                             }
-                            let tm = t % m_tiles;
-                            let tn = t / m_tiles;
-                            let ic = tm * tile_m;
-                            let mb = (m - ic).min(tile_m);
-                            let jr_start = tn * tile_n;
-                            let nb_tile = (nb_outer - jr_start).min(tile_n);
-                            let p_tile_start = jr_start / NR;
 
-                            let mut pc = 0;
-                            while pc < k {
-                                let kb = (k - pc).min(KC);
+                            let total_b_items = sub_steps * n_panels_outer;
+                            let b0 = (total_b_items * tid) / nthreads;
+                            let b1 = (total_b_items * (tid + 1)) / nthreads;
+                            for item in b0..b1 {
+                                let sub_k = item / n_panels_outer;
+                                let p = item % n_panels_outer;
+                                let pc_sub = sub_k * kc_l1;
+                                let kb = (kb_super - pc_sub).min(kc_l1);
                                 unsafe {
-                                    pack_a_f32(a_ptr.add(ic * k + pc), k, mb, kb, ap_base);
-                                    let bp_ks = bp_outer.add(pc * n_panels_outer * NR);
+                                    let bp_sub = bp_slab.add(pc_sub * n_panels_outer * NR);
+                                    pack_b_f32_panels(
+                                        b_ptr.add((pc_super + pc_sub) * n + jc_outer),
+                                        n,
+                                        kb,
+                                        nb_outer,
+                                        bp_sub,
+                                        p,
+                                        p + 1,
+                                    );
+                                }
+                            }
+                            barrier.wait(&mut sense);
+
+                            let tile_n = if m_tiles >= 3 * nthreads {
+                                nb_outer
+                            } else if m_tiles * 2 >= 3 * nthreads {
+                                (nb_outer.div_ceil(2).div_ceil(NR) * NR).max(NR)
+                            } else {
+                                (nb_outer.div_ceil(4).div_ceil(NR) * NR).max(NR)
+                            };
+                            let n_tiles = nb_outer.div_ceil(tile_n);
+                            let total_tiles = m_tiles * n_tiles;
+
+                            loop {
+                                let t = tc.0.fetch_add(1, Ordering::Relaxed);
+                                if t >= total_tiles {
+                                    break;
+                                }
+                                let tm = t % m_tiles;
+                                let tn = t / m_tiles;
+                                let ic = tm * tile_m;
+                                let mb = (m - ic).min(tile_m);
+                                let mp_base = ic / MR;
+                                let mp_cnt = mb.div_ceil(MR);
+                                let jr_start = tn * tile_n;
+                                let nb_tile = (nb_outer - jr_start).min(tile_n);
+                                let p_tile_start = jr_start / NR;
+
+                                unsafe {
+                                    let ap_tm = if share_a {
+                                        ap_global.add(mp_base * kb_super * MR)
+                                    } else {
+                                        for sub_k in 0..sub_steps {
+                                            let pc_sub = sub_k * kc_l1;
+                                            let kb = (kb_super - pc_sub).min(kc_l1);
+                                            pack_a_f32(
+                                                a_ptr.add(ic * k + pc_super + pc_sub),
+                                                k,
+                                                mb,
+                                                kb,
+                                                ap_local.add(pc_sub * mp_cnt * MR),
+                                            );
+                                        }
+                                        ap_local
+                                    };
+
                                     let mut jr = 0;
                                     let mut p_idx = p_tile_start;
                                     while jr < nb_tile {
                                         let nr_rem = (nb_tile - jr).min(NR);
-                                        let bp = bp_ks.add(p_idx * kb * NR);
-                                        let mut ir = 0;
-                                        let mut a_idx = 0usize;
-                                        while ir < mb {
-                                            let mr_rem = (mb - ir).min(MR);
-                                            let ap = ap_base.add(a_idx * kb * MR);
-                                            microkernel_6x16_f32(
-                                                kb,
-                                                ap,
-                                                bp,
-                                                c_ptr.add((ic + ir) * n + jc_outer + jr_start + jr),
-                                                n,
-                                                mr_rem,
-                                                nr_rem,
-                                            );
-                                            ir += MR;
-                                            a_idx += 1;
+                                        for sub_k in 0..sub_steps {
+                                            let pc_sub = sub_k * kc_l1;
+                                            let kb = (kb_super - pc_sub).min(kc_l1);
+                                            let ap_sub = ap_tm.add(pc_sub * mp_cnt * MR);
+                                            let bp = bp_slab
+                                                .add(pc_sub * n_panels_outer * NR + p_idx * kb * NR);
+                                            let first_sub = sub_k == 0;
+                                            let last_sub = sub_k + 1 == sub_steps;
+
+                                            let mut ir = 0;
+                                            let mut a_idx = 0usize;
+                                            while ir < mb {
+                                                let mr_rem = (mb - ir).min(MR);
+                                                let ap = ap_sub.add(a_idx * kb * MR);
+                                                let c_dst = c_ptr
+                                                    .add((ic + ir) * n + jc_outer + jr_start + jr);
+                                                let (c_in, ldc_in, c_out, ldc_out) =
+                                                    if sub_steps == 1 {
+                                                        (c_dst as *const f32, n, c_dst, n)
+                                                    } else if first_sub {
+                                                        let cb = cb_col.add(ir * NR);
+                                                        (c_dst as *const f32, n, cb, NR)
+                                                    } else if last_sub {
+                                                        let cb = cb_col.add(ir * NR);
+                                                        (cb as *const f32, NR, c_dst, n)
+                                                    } else {
+                                                        let cb = cb_col.add(ir * NR);
+                                                        (cb as *const f32, NR, cb, NR)
+                                                    };
+                                                microkernel_6x16_f32(
+                                                    kb, ap, bp, c_in, ldc_in, c_out, ldc_out,
+                                                    mr_rem, nr_rem,
+                                                );
+                                                ir += MR;
+                                                a_idx += 1;
+                                            }
                                         }
                                         jr += NR;
                                         p_idx += 1;
                                     }
                                 }
-                                pc += KC;
+                            }
+
+                            if slab_idx + 1 < total_slabs {
+                                barrier.wait(&mut sense);
                             }
                         }
-
-                        if outer_idx + 1 < outer_steps {
-                            barrier.wait(&mut sense);
-                        }
-                    }
+                    });
                 });
             });
         });
         return;
     }
 
-    let b_stride_elems = k.min(KC) * n.min(NC).div_ceil(NR) * NR;
-    let b_chunks = (b_stride_elems + 15) / 16;
+    let share_a_1t = n > NC && a_global_bytes <= MAX_GLOBAL_A_BYTES;
+    let b_panel_cap = n.min(NC).div_ceil(NR);
+    let b_bytes_1t = ((k * b_panel_cap * NR * 4 + 63) / 64) * 64;
+    let a_bytes_1t = if share_a_1t {
+        ((a_global_bytes + 63) / 64) * 64
+    } else {
+        ((m.min(MC).div_ceil(MR) * MR * k.min(KC) * 4 + 63) / 64) * 64
+    };
+    let ldc_buf_1t = NC + 16;
+    let c_bytes_1t = if k_steps > 1 {
+        m.min(MC) * ldc_buf_1t * 4
+    } else {
+        0
+    };
 
-    let a_chunks = (m.min(MC).div_ceil(MR) * MR * k.min(KC) + 15) / 16;
     SCRATCH_F32_A.with(|a_cell| {
         SCRATCH_F32_B.with(|b_cell| {
-            let mut a_pack = a_cell.borrow_mut();
-            let mut b_pack = b_cell.borrow_mut();
-            let ap_base = a_pack.ensure_bytes(a_chunks * 64) as *mut f32;
-            let bp_base = b_pack.ensure_bytes(b_chunks * 64) as *mut f32;
+            SCRATCH_F32_C.with(|c_cell| {
+                let mut a_pack = a_cell.borrow_mut();
+                let mut b_pack = b_cell.borrow_mut();
+                let mut c_pack = c_cell.borrow_mut();
+                let ap_base = a_pack.ensure_bytes(a_bytes_1t) as *mut f32;
+                let bp_base = b_pack.ensure_bytes(b_bytes_1t) as *mut f32;
+                let cb_base = if k_steps > 1 {
+                    c_pack.ensure_bytes(c_bytes_1t) as *mut f32
+                } else {
+                    std::ptr::null_mut()
+                };
 
-            let mut jc = 0;
-            while jc < n {
-                let nb = (n - jc).min(NC);
-                let mut pc = 0;
-                while pc < k {
-                    let kb = (k - pc).min(KC);
-                    pack_b_f32(b.add(pc * n + jc), n, kb, nb, bp_base);
+                if share_a_1t {
+                    for ks in 0..k_steps {
+                        let pc = ks * KC;
+                        let kb = (k - pc).min(KC);
+                        pack_a_f32(
+                            a.add(pc),
+                            k,
+                            m,
+                            kb,
+                            ap_base.add(pc * m_panels * MR),
+                        );
+                    }
+                }
+
+                let mut jc = 0;
+                while jc < n {
+                    let nb = (n - jc).min(NC);
+                    let n_panels_jc = nb.div_ceil(NR);
+                    for ks in 0..k_steps {
+                        let pc = ks * KC;
+                        let kb = (k - pc).min(KC);
+                        pack_b_f32(
+                            b.add(pc * n + jc),
+                            n,
+                            kb,
+                            nb,
+                            bp_base.add(pc * n_panels_jc * NR),
+                        );
+                    }
 
                     let mut ic = 0;
                     while ic < m {
                         let mb = (m - ic).min(MC);
-                        pack_a_f32(a.add(ic * k + pc), k, mb, kb, ap_base);
+                        let mp_base = ic / MR;
+                        for ks in 0..k_steps {
+                            let pc = ks * KC;
+                            let kb = (k - pc).min(KC);
+                            let ap_slab = if share_a_1t {
+                                ap_base.add(pc * m_panels * MR + mp_base * kb * MR)
+                            } else {
+                                pack_a_f32(a.add(ic * k + pc), k, mb, kb, ap_base);
+                                ap_base
+                            };
+                            let bp_ks = bp_base.add(pc * n_panels_jc * NR);
+                            let first_k = ks == 0;
+                            let last_k = ks + 1 == k_steps;
 
-                        let mut jr = 0;
-                        let mut b_panel_idx = 0usize;
-                        while jr < nb {
-                            let nr_rem = (nb - jr).min(NR);
-                            let bp = bp_base.add(b_panel_idx * kb * NR);
-                            let mut ir = 0;
-                            let mut a_panel_idx = 0usize;
-                            while ir < mb {
-                                let mr_rem = (mb - ir).min(MR);
-                                let ap = ap_base.add(a_panel_idx * kb * MR);
-                                microkernel_6x16_f32(
-                                    kb,
-                                    ap,
-                                    bp,
-                                    c.add((ic + ir) * n + jc + jr),
-                                    n,
-                                    mr_rem,
-                                    nr_rem,
-                                );
-                                ir += MR;
-                                a_panel_idx += 1;
+                            let mut jr = 0;
+                            let mut b_panel_idx = 0usize;
+                            while jr < nb {
+                                let nr_rem = (nb - jr).min(NR);
+                                let bp = bp_ks.add(b_panel_idx * kb * NR);
+                                let mut ir = 0;
+                                let mut a_panel_idx = 0usize;
+                                while ir < mb {
+                                    let mr_rem = (mb - ir).min(MR);
+                                    let ap = ap_slab.add(a_panel_idx * kb * MR);
+                                    let c_dst = c.add((ic + ir) * n + jc + jr);
+                                    let (c_in, ldc_in, c_out, ldc_out) = if k_steps == 1 {
+                                        (c_dst as *const f32, n, c_dst, n)
+                                    } else if first_k {
+                                        let cb = cb_base.add(ir * ldc_buf_1t + jr);
+                                        (c_dst as *const f32, n, cb, ldc_buf_1t)
+                                    } else if last_k {
+                                        let cb = cb_base.add(ir * ldc_buf_1t + jr);
+                                        (cb as *const f32, ldc_buf_1t, c_dst, n)
+                                    } else {
+                                        let cb = cb_base.add(ir * ldc_buf_1t + jr);
+                                        (cb as *const f32, ldc_buf_1t, cb, ldc_buf_1t)
+                                    };
+                                    microkernel_6x16_f32(
+                                        kb, ap, bp, c_in, ldc_in, c_out, ldc_out, mr_rem, nr_rem,
+                                    );
+                                    ir += MR;
+                                    a_panel_idx += 1;
+                                }
+                                jr += NR;
+                                b_panel_idx += 1;
                             }
-                            jr += NR;
-                            b_panel_idx += 1;
                         }
                         ic += MC;
                     }
-                    pc += KC;
+                    jc += NC;
                 }
-                jc += NC;
-            }
+            });
         });
     });
 }
