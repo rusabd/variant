@@ -895,8 +895,11 @@ fn test_vec_gemv_n1_f64_f32_parity() {
     }
 }
 
+static VARIANT_THREADS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn test_vec_gemm_and_gemv_multithreaded_parity() {
+    let _env_guard = VARIANT_THREADS_TEST_LOCK.lock().unwrap();
     // Exercise the multi-threaded BLIS GEMM (> 200^3 ops) and GEMV (> 262k ops) paths
     // with non-power-of-two odd dimensions (M=211, N=209, K=205) and verify exact parity
     // between VARIANT_THREADS=1 and VARIANT_THREADS=4.
@@ -1098,6 +1101,7 @@ x y # 2 vdot_val
 
 #[test]
 fn test_gemm_set_overwrite_and_fused_vadd_vrelu_jit_parity() {
+    let _env_guard = VARIANT_THREADS_TEST_LOCK.lock().unwrap();
     // 1. Test `VEC_F64_GEMM_SET` (22) and `VEC_F32_GEMM_SET` (25) overwrite dirty C/y buffers
     //    across odd multi-K-slab dimensions (M=67, N=53, K=301 -> >1 KC=256 slab) and 1T vs MT!
     let (m, n, k) = (211usize, 209usize, 301usize);
@@ -1229,4 +1233,97 @@ fn test_gemm_set_overwrite_and_fused_vadd_vrelu_jit_parity() {
     // Row 3 has 37*(1.0*0.5) - 2.0 = 18.5 - 2.0 = 16.5 (1 row)
     // dot with x=0.5: 0.5 * (36 * 2.625 + 16.5) = 0.5 * (94.5 + 16.5) = 55.5
     assert_eq!(f64::from_bits(v_jit), 55.5);
+}
+
+#[test]
+fn test_multithreaded_level1_vec_ops_parity() {
+    let _env_guard = VARIANT_THREADS_TEST_LOCK.lock().unwrap();
+    // Exercise ALL Level-1 vector operations (`vadd`, `vmul`, `vaxpy`, `vdot`, `vscale`, `vrelu`,
+    // fused `vadd+vrelu`, `saxpy`, `sdot`) at `len = 100_003 >= 65_536` across 1-thread vs 4-thread
+    // AND Interpreter vs JIT!
+    let n = 100_003usize;
+    let src = r#"
+        \include("linalg.var")
+        // Allocate 4 x 100_003 f64 buffers (~3.2 MiB) + f32 buffers (~1.6 MiB) via mmap trap 3
+        L {{5242880}} # 3 ~ w 10
+        r 10 w 4                                  // a64 (800_024 B)
+        r 10 L {{819200}} add w 5                 // b64
+        r 10 L {{1638400}} add w 6                // d64
+        r 10 L {{2457600}} add w 7                // scalar box (alpha64, out_dot64, alpha32, out_dot32)
+        r 10 L {{2465792}} add w 8                // a32
+        r 10 L {{2875392}} add w 9                // b32
+        L {{100003}} w 11
+
+        // Fill deterministic dyadic values
+        # 0 w 0
+        begin r 0 r 11 lt while
+          r 0 # 3 and # 1 lt
+          if \f64(0.5) else \f64(-0.25) then
+          r 4 r 0 f64_set
+          \f64(0.75) r 5 r 0 f64_set
+          r 0 # 1 add w 0
+        repeat
+
+        // 1. vadd + vrelu (fused in JIT -> dispatches to VEC_F64_ADD_RELU_FUSED at len >= 65536!)
+        r 4 r 5 r 6 r 11 vadd
+        r 6 # 0 r 6 r 11 vrelu
+        // 2. vmul + vaxpy + vscale
+        r 6 r 4 r 6 r 11 vmul
+        \f64(2.0) r 7 st64
+        r 7 r 5 r 6 r 11 vaxpy
+        \f64(0.5) r 7 st64
+        r 7 r 6 r 6 r 11 vscale
+        // 3. vrelu standalone (via stack-popped `# 5 V` too!)
+        r 6 # 0 r 6 r 11 # 5 V
+        // 4. vdot
+        r 6 r 5 r 7 # 8 add r 11 vdot
+
+        // 5. f32 saxpy + sdot at len = 100_003
+        # 0 w 0
+        begin r 0 r 11 lt while
+          \f32(0.5)  r 8 r 0 # 2 shl add st64
+          \f32(0.25) r 9 r 0 # 2 shl add st64
+          r 0 # 1 add w 0
+        repeat
+        \f32(2.0) r 7 # 16 add st64
+        r 7 # 16 add r 8 r 9 r 11 saxpy
+        r 8 r 9 r 7 # 24 add r 11 sdot
+
+        r 7 # 8 add ld64
+        r 7 # 24 add ld64 L {{0xffffffff}} and
+        r 10 L {{5242880}} # 4 ~ drop
+        ;
+    "#;
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let code = assemble_str(src, Some(&base)).expect("assemble large level1 vec test");
+
+    let run = |use_jit: bool, threads: &str| -> Vec<u64> {
+        unsafe {
+            std::env::set_var("VARIANT_THREADS", threads);
+        }
+        let mut vm = Vm::new();
+        let entry = vm.load_chunk(&code).expect("load");
+        let res = if use_jit {
+            let mut jit = variant::jit::JitEngine::new(&mut vm);
+            jit.run(&mut vm, entry)
+        } else {
+            vm.run_from(entry)
+        };
+        assert!(matches!(res, HaltReason::Returned(_)));
+        vm.stack_slice().to_vec()
+    };
+
+    let s_interp_1t = run(false, "1");
+    let s_jit_1t = run(true, "1");
+    let s_jit_4t = run(true, "4");
+    let s_jit_16t = run(true, "16");
+    unsafe {
+        std::env::remove_var("VARIANT_THREADS");
+    }
+
+    assert_eq!(s_interp_1t, s_jit_1t, "interp vs jit 1T mismatch for len={n}");
+    assert_eq!(s_jit_1t, s_jit_4t, "jit 1T vs 4T mismatch for len={n}");
+    assert_eq!(s_jit_1t, s_jit_16t, "jit 1T vs 16T mismatch for len={n}");
+    // Verify f32 saxpy+sdot exact value: b32 = 0.25 + 2.0*0.5 = 1.25; dot(0.5, 1.25) * 100003 = 62501.875
+    assert_eq!(f32::from_bits(s_jit_16t[1] as u32), 62501.875f32);
 }

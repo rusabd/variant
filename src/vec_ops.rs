@@ -81,6 +81,15 @@ unsafe fn exec_vec_op_scalar(a: u64, b: u64, dst: u64, len: u64, op: u64) {
                 *pd.add(i) = if v > 0.0 { v } else { 0.0 };
             }
         }
+        VEC_F64_ADD_RELU_FUSED => {
+            let pa = a as *const f64;
+            let pb = b as *const f64;
+            let pd = dst as *mut f64;
+            for i in 0..n {
+                let v = *pa.add(i) + *pb.add(i);
+                *pd.add(i) = if v > 0.0 { v } else { 0.0 };
+            }
+        }
         VEC_F64_GEMM | VEC_F64_GEMM_SET => {
             let zero_c = (op & VEC_FLAG_ZERO_C) != 0;
             let (m, nn, k) = decode_gemm_dims(len);
@@ -150,183 +159,452 @@ unsafe fn exec_vec_op_scalar(a: u64, b: u64, dst: u64, len: u64, op: u64) {
     }
 }
 
+/// Internal JIT-fused multi-threaded `dst[i] = max(0.0, a[i] + b[i])` mode for `len >= 65_536`.
+pub const VEC_F64_ADD_RELU_FUSED: u64 = 32;
+
+/// Minimum vector length (`>= 512 KiB` for `f64`, exceeding private 256 KiB L2) to parallelize Level-1 ops.
+#[cfg(target_arch = "x86_64")]
+const VEC_MT_MIN_LEN: usize = 65_536;
+/// Cache-line- and YMM-aligned chunk size (`16,384` elements = `128 KiB` `f64` / `64 KiB` `f32`).
+#[cfg(target_arch = "x86_64")]
+const VEC_MT_CHUNK: usize = 16_384;
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn safe_parallel_alias(src: u64, src_bytes: usize, dst: u64, dst_bytes: usize) -> bool {
+    src == dst
+        || dst >= src.saturating_add(src_bytes as u64)
+        || src >= dst.saturating_add(dst_bytes as u64)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn vec_add_f64_slice(pa: *const f64, pb: *const f64, pd: *mut f64, n: usize) {
+    use std::arch::x86_64::*;
+    let mut i = 0;
+    while i + 16 <= n {
+        for u in 0..4 {
+            let off = i + u * 4;
+            let va = _mm256_loadu_pd(pa.add(off));
+            let vb = _mm256_loadu_pd(pb.add(off));
+            _mm256_storeu_pd(pd.add(off), _mm256_add_pd(va, vb));
+        }
+        i += 16;
+    }
+    while i + 4 <= n {
+        let va = _mm256_loadu_pd(pa.add(i));
+        let vb = _mm256_loadu_pd(pb.add(i));
+        _mm256_storeu_pd(pd.add(i), _mm256_add_pd(va, vb));
+        i += 4;
+    }
+    while i < n {
+        *pd.add(i) = *pa.add(i) + *pb.add(i);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn vec_add_relu_f64_slice(pa: *const f64, pb: *const f64, pd: *mut f64, n: usize) {
+    use std::arch::x86_64::*;
+    let zero = _mm256_setzero_pd();
+    let mut i = 0;
+    while i + 16 <= n {
+        for u in 0..4 {
+            let off = i + u * 4;
+            let s = _mm256_add_pd(_mm256_loadu_pd(pa.add(off)), _mm256_loadu_pd(pb.add(off)));
+            _mm256_storeu_pd(pd.add(off), _mm256_max_pd(zero, s));
+        }
+        i += 16;
+    }
+    while i + 4 <= n {
+        let s = _mm256_add_pd(_mm256_loadu_pd(pa.add(i)), _mm256_loadu_pd(pb.add(i)));
+        _mm256_storeu_pd(pd.add(i), _mm256_max_pd(zero, s));
+        i += 4;
+    }
+    while i < n {
+        let v = *pa.add(i) + *pb.add(i);
+        *pd.add(i) = if v > 0.0 { v } else { 0.0 };
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn vec_mul_f64_slice(pa: *const f64, pb: *const f64, pd: *mut f64, n: usize) {
+    use std::arch::x86_64::*;
+    let mut i = 0;
+    while i + 16 <= n {
+        for u in 0..4 {
+            let off = i + u * 4;
+            let va = _mm256_loadu_pd(pa.add(off));
+            let vb = _mm256_loadu_pd(pb.add(off));
+            _mm256_storeu_pd(pd.add(off), _mm256_mul_pd(va, vb));
+        }
+        i += 16;
+    }
+    while i + 4 <= n {
+        let va = _mm256_loadu_pd(pa.add(i));
+        let vb = _mm256_loadu_pd(pb.add(i));
+        _mm256_storeu_pd(pd.add(i), _mm256_mul_pd(va, vb));
+        i += 4;
+    }
+    while i < n {
+        *pd.add(i) = *pa.add(i) * *pb.add(i);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn vec_axpy_f64_slice(alpha: f64, pb: *const f64, pd: *mut f64, n: usize) {
+    use std::arch::x86_64::*;
+    let va = _mm256_set1_pd(alpha);
+    let mut i = 0;
+    while i + 16 <= n {
+        let d0 = _mm256_loadu_pd(pd.add(i));
+        let d1 = _mm256_loadu_pd(pd.add(i + 4));
+        let d2 = _mm256_loadu_pd(pd.add(i + 8));
+        let d3 = _mm256_loadu_pd(pd.add(i + 12));
+        let b0 = _mm256_loadu_pd(pb.add(i));
+        let b1 = _mm256_loadu_pd(pb.add(i + 4));
+        let b2 = _mm256_loadu_pd(pb.add(i + 8));
+        let b3 = _mm256_loadu_pd(pb.add(i + 12));
+        _mm256_storeu_pd(pd.add(i), _mm256_fmadd_pd(va, b0, d0));
+        _mm256_storeu_pd(pd.add(i + 4), _mm256_fmadd_pd(va, b1, d1));
+        _mm256_storeu_pd(pd.add(i + 8), _mm256_fmadd_pd(va, b2, d2));
+        _mm256_storeu_pd(pd.add(i + 12), _mm256_fmadd_pd(va, b3, d3));
+        i += 16;
+    }
+    while i + 4 <= n {
+        let d0 = _mm256_loadu_pd(pd.add(i));
+        let b0 = _mm256_loadu_pd(pb.add(i));
+        _mm256_storeu_pd(pd.add(i), _mm256_fmadd_pd(va, b0, d0));
+        i += 4;
+    }
+    while i < n {
+        *pd.add(i) = alpha.mul_add(*pb.add(i), *pd.add(i));
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn vec_dot_f64_slice(pa: *const f64, pb: *const f64, n: usize) -> f64 {
+    use std::arch::x86_64::*;
+    let mut s0 = _mm256_setzero_pd();
+    let mut s1 = _mm256_setzero_pd();
+    let mut s2 = _mm256_setzero_pd();
+    let mut s3 = _mm256_setzero_pd();
+    let mut i = 0;
+    while i + 16 <= n {
+        s0 = _mm256_fmadd_pd(_mm256_loadu_pd(pa.add(i)), _mm256_loadu_pd(pb.add(i)), s0);
+        s1 = _mm256_fmadd_pd(_mm256_loadu_pd(pa.add(i + 4)), _mm256_loadu_pd(pb.add(i + 4)), s1);
+        s2 = _mm256_fmadd_pd(_mm256_loadu_pd(pa.add(i + 8)), _mm256_loadu_pd(pb.add(i + 8)), s2);
+        s3 = _mm256_fmadd_pd(
+            _mm256_loadu_pd(pa.add(i + 12)),
+            _mm256_loadu_pd(pb.add(i + 12)),
+            s3,
+        );
+        i += 16;
+    }
+    s0 = _mm256_add_pd(_mm256_add_pd(s0, s1), _mm256_add_pd(s2, s3));
+    while i + 4 <= n {
+        s0 = _mm256_fmadd_pd(_mm256_loadu_pd(pa.add(i)), _mm256_loadu_pd(pb.add(i)), s0);
+        i += 4;
+    }
+    let hi = _mm256_extractf128_pd(s0, 1);
+    let lo = _mm256_castpd256_pd128(s0);
+    let sum2 = _mm_add_pd(lo, hi);
+    let sum1 = _mm_hadd_pd(sum2, sum2);
+    let mut total = _mm_cvtsd_f64(sum1);
+    while i < n {
+        total = (*pa.add(i)).mul_add(*pb.add(i), total);
+        i += 1;
+    }
+    total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn vec_scale_f64_slice(alpha: f64, pb: *const f64, pd: *mut f64, n: usize) {
+    use std::arch::x86_64::*;
+    let va = _mm256_set1_pd(alpha);
+    let mut i = 0;
+    while i + 16 <= n {
+        for u in 0..4 {
+            let off = i + u * 4;
+            _mm256_storeu_pd(pd.add(off), _mm256_mul_pd(va, _mm256_loadu_pd(pb.add(off))));
+        }
+        i += 16;
+    }
+    while i + 4 <= n {
+        _mm256_storeu_pd(pd.add(i), _mm256_mul_pd(va, _mm256_loadu_pd(pb.add(i))));
+        i += 4;
+    }
+    while i < n {
+        *pd.add(i) = alpha * *pb.add(i);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn vec_relu_f64_slice(pa: *const f64, pd: *mut f64, n: usize) {
+    use std::arch::x86_64::*;
+    let zero = _mm256_setzero_pd();
+    let mut i = 0;
+    while i + 16 <= n {
+        for u in 0..4 {
+            let off = i + u * 4;
+            _mm256_storeu_pd(pd.add(off), _mm256_max_pd(zero, _mm256_loadu_pd(pa.add(off))));
+        }
+        i += 16;
+    }
+    while i + 4 <= n {
+        _mm256_storeu_pd(pd.add(i), _mm256_max_pd(zero, _mm256_loadu_pd(pa.add(i))));
+        i += 4;
+    }
+    while i < n {
+        let v = *pa.add(i);
+        *pd.add(i) = if v > 0.0 { v } else { 0.0 };
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn vec_axpy_f32_slice(alpha: f32, pb: *const f32, pd: *mut f32, n: usize) {
+    use std::arch::x86_64::*;
+    let va = _mm256_set1_ps(alpha);
+    let mut i = 0;
+    while i + 32 <= n {
+        for u in 0..4 {
+            let off = i + u * 8;
+            let d0 = _mm256_loadu_ps(pd.add(off));
+            let b0 = _mm256_loadu_ps(pb.add(off));
+            _mm256_storeu_ps(pd.add(off), _mm256_fmadd_ps(va, b0, d0));
+        }
+        i += 32;
+    }
+    while i + 8 <= n {
+        let d0 = _mm256_loadu_ps(pd.add(i));
+        let b0 = _mm256_loadu_ps(pb.add(i));
+        _mm256_storeu_ps(pd.add(i), _mm256_fmadd_ps(va, b0, d0));
+        i += 8;
+    }
+    while i < n {
+        *pd.add(i) = alpha.mul_add(*pb.add(i), *pd.add(i));
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn vec_dot_f32_slice(pa: *const f32, pb: *const f32, n: usize) -> f32 {
+    use std::arch::x86_64::*;
+    let mut s0 = _mm256_setzero_ps();
+    let mut s1 = _mm256_setzero_ps();
+    let mut s2 = _mm256_setzero_ps();
+    let mut s3 = _mm256_setzero_ps();
+    let mut i = 0;
+    while i + 32 <= n {
+        s0 = _mm256_fmadd_ps(_mm256_loadu_ps(pa.add(i)), _mm256_loadu_ps(pb.add(i)), s0);
+        s1 = _mm256_fmadd_ps(_mm256_loadu_ps(pa.add(i + 8)), _mm256_loadu_ps(pb.add(i + 8)), s1);
+        s2 = _mm256_fmadd_ps(
+            _mm256_loadu_ps(pa.add(i + 16)),
+            _mm256_loadu_ps(pb.add(i + 16)),
+            s2,
+        );
+        s3 = _mm256_fmadd_ps(
+            _mm256_loadu_ps(pa.add(i + 24)),
+            _mm256_loadu_ps(pb.add(i + 24)),
+            s3,
+        );
+        i += 32;
+    }
+    s0 = _mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3));
+    while i + 8 <= n {
+        s0 = _mm256_fmadd_ps(_mm256_loadu_ps(pa.add(i)), _mm256_loadu_ps(pb.add(i)), s0);
+        i += 8;
+    }
+    let hi = _mm256_extractf128_ps(s0, 1);
+    let lo = _mm256_castps256_ps128(s0);
+    let sum4 = _mm_add_ps(lo, hi);
+    let sum2 = _mm_hadd_ps(sum4, sum4);
+    let sum1 = _mm_hadd_ps(sum2, sum2);
+    let mut total = _mm_cvtss_f32(sum1);
+    while i < n {
+        total = (*pa.add(i)).mul_add(*pb.add(i), total);
+        i += 1;
+    }
+    total
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn exec_vec_op_avx2(a: u64, b: u64, dst: u64, len: u64, op: u64) {
-    use std::arch::x86_64::*;
-
     let n = len as usize;
     match op {
-        VEC_F64_ADD => {
-            let pa = a as *const f64;
-            let pb = b as *const f64;
-            let pd = dst as *mut f64;
-            let mut i = 0;
-            while i + 16 <= n {
-                for u in 0..4 {
-                    let off = i + u * 4;
-                    let va = _mm256_loadu_pd(pa.add(off));
-                    let vb = _mm256_loadu_pd(pb.add(off));
-                    _mm256_storeu_pd(pd.add(off), _mm256_add_pd(va, vb));
-                }
-                i += 16;
-            }
-            while i + 4 <= n {
-                let va = _mm256_loadu_pd(pa.add(i));
-                let vb = _mm256_loadu_pd(pb.add(i));
-                _mm256_storeu_pd(pd.add(i), _mm256_add_pd(va, vb));
-                i += 4;
-            }
-            while i < n {
-                *pd.add(i) = *pa.add(i) + *pb.add(i);
-                i += 1;
-            }
-        }
-        VEC_F64_MUL => {
-            let pa = a as *const f64;
-            let pb = b as *const f64;
-            let pd = dst as *mut f64;
-            let mut i = 0;
-            while i + 16 <= n {
-                for u in 0..4 {
-                    let off = i + u * 4;
-                    let va = _mm256_loadu_pd(pa.add(off));
-                    let vb = _mm256_loadu_pd(pb.add(off));
-                    _mm256_storeu_pd(pd.add(off), _mm256_mul_pd(va, vb));
-                }
-                i += 16;
-            }
-            while i + 4 <= n {
-                let va = _mm256_loadu_pd(pa.add(i));
-                let vb = _mm256_loadu_pd(pb.add(i));
-                _mm256_storeu_pd(pd.add(i), _mm256_mul_pd(va, vb));
-                i += 4;
-            }
-            while i < n {
-                *pd.add(i) = *pa.add(i) * *pb.add(i);
-                i += 1;
+        VEC_F64_ADD | VEC_F64_MUL | VEC_F64_ADD_RELU_FUSED => {
+            let bytes = n.saturating_mul(8);
+            let (threads, _) = variant_threads_config();
+            if n >= VEC_MT_MIN_LEN
+                && threads > 1
+                && safe_parallel_alias(a, bytes, dst, bytes)
+                && safe_parallel_alias(b, bytes, dst, bytes)
+            {
+                let chunks = n.div_ceil(VEC_MT_CHUNK);
+                let nt = threads.min(chunks).max(1);
+                let next = CachePadded(AtomicUsize::new(0));
+                ParallelPool::global().run(nt, |_tid, _n| loop {
+                    let c = next.0.fetch_add(1, Ordering::Relaxed);
+                    if c >= chunks {
+                        break;
+                    }
+                    let i0 = c * VEC_MT_CHUNK;
+                    let cnt = (n - i0).min(VEC_MT_CHUNK);
+                    unsafe {
+                        let pa = (a as *const f64).add(i0);
+                        let pb = (b as *const f64).add(i0);
+                        let pd = (dst as *mut f64).add(i0);
+                        if op == VEC_F64_ADD {
+                            vec_add_f64_slice(pa, pb, pd, cnt);
+                        } else if op == VEC_F64_MUL {
+                            vec_mul_f64_slice(pa, pb, pd, cnt);
+                        } else {
+                            vec_add_relu_f64_slice(pa, pb, pd, cnt);
+                        }
+                    }
+                });
+            } else if op == VEC_F64_ADD {
+                vec_add_f64_slice(a as *const f64, b as *const f64, dst as *mut f64, n);
+            } else if op == VEC_F64_MUL {
+                vec_mul_f64_slice(a as *const f64, b as *const f64, dst as *mut f64, n);
+            } else {
+                vec_add_relu_f64_slice(a as *const f64, b as *const f64, dst as *mut f64, n);
             }
         }
         VEC_F64_AXPY => {
             let alpha = *(a as *const f64);
-            let va = _mm256_set1_pd(alpha);
-            let pb = b as *const f64;
-            let pd = dst as *mut f64;
-            let mut i = 0;
-            while i + 16 <= n {
-                let d0 = _mm256_loadu_pd(pd.add(i));
-                let d1 = _mm256_loadu_pd(pd.add(i + 4));
-                let d2 = _mm256_loadu_pd(pd.add(i + 8));
-                let d3 = _mm256_loadu_pd(pd.add(i + 12));
-                let b0 = _mm256_loadu_pd(pb.add(i));
-                let b1 = _mm256_loadu_pd(pb.add(i + 4));
-                let b2 = _mm256_loadu_pd(pb.add(i + 8));
-                let b3 = _mm256_loadu_pd(pb.add(i + 12));
-                _mm256_storeu_pd(pd.add(i), _mm256_fmadd_pd(va, b0, d0));
-                _mm256_storeu_pd(pd.add(i + 4), _mm256_fmadd_pd(va, b1, d1));
-                _mm256_storeu_pd(pd.add(i + 8), _mm256_fmadd_pd(va, b2, d2));
-                _mm256_storeu_pd(pd.add(i + 12), _mm256_fmadd_pd(va, b3, d3));
-                i += 16;
-            }
-            while i + 4 <= n {
-                let d0 = _mm256_loadu_pd(pd.add(i));
-                let b0 = _mm256_loadu_pd(pb.add(i));
-                _mm256_storeu_pd(pd.add(i), _mm256_fmadd_pd(va, b0, d0));
-                i += 4;
-            }
-            while i < n {
-                *pd.add(i) = alpha.mul_add(*pb.add(i), *pd.add(i));
-                i += 1;
+            let bytes = n.saturating_mul(8);
+            let (threads, _) = variant_threads_config();
+            if n >= VEC_MT_MIN_LEN
+                && threads > 1
+                && safe_parallel_alias(b, bytes, dst, bytes)
+                && (a.saturating_add(8) <= dst || dst.saturating_add(bytes as u64) <= a)
+            {
+                let chunks = n.div_ceil(VEC_MT_CHUNK);
+                let nt = threads.min(chunks).max(1);
+                let next = CachePadded(AtomicUsize::new(0));
+                ParallelPool::global().run(nt, |_tid, _n| loop {
+                    let c = next.0.fetch_add(1, Ordering::Relaxed);
+                    if c >= chunks {
+                        break;
+                    }
+                    let i0 = c * VEC_MT_CHUNK;
+                    let cnt = (n - i0).min(VEC_MT_CHUNK);
+                    unsafe {
+                        vec_axpy_f64_slice(
+                            alpha,
+                            (b as *const f64).add(i0),
+                            (dst as *mut f64).add(i0),
+                            cnt,
+                        );
+                    }
+                });
+            } else {
+                vec_axpy_f64_slice(alpha, b as *const f64, dst as *mut f64, n);
             }
         }
         VEC_F64_DOT => {
-            let pa = a as *const f64;
-            let pb = b as *const f64;
-            let mut s0 = _mm256_setzero_pd();
-            let mut s1 = _mm256_setzero_pd();
-            let mut s2 = _mm256_setzero_pd();
-            let mut s3 = _mm256_setzero_pd();
-            let mut i = 0;
-            while i + 16 <= n {
-                s0 = _mm256_fmadd_pd(_mm256_loadu_pd(pa.add(i)), _mm256_loadu_pd(pb.add(i)), s0);
-                s1 = _mm256_fmadd_pd(
-                    _mm256_loadu_pd(pa.add(i + 4)),
-                    _mm256_loadu_pd(pb.add(i + 4)),
-                    s1,
-                );
-                s2 = _mm256_fmadd_pd(
-                    _mm256_loadu_pd(pa.add(i + 8)),
-                    _mm256_loadu_pd(pb.add(i + 8)),
-                    s2,
-                );
-                s3 = _mm256_fmadd_pd(
-                    _mm256_loadu_pd(pa.add(i + 12)),
-                    _mm256_loadu_pd(pb.add(i + 12)),
-                    s3,
-                );
-                i += 16;
+            let (threads, _) = variant_threads_config();
+            if n >= VEC_MT_MIN_LEN && threads > 1 {
+                let chunks = n.div_ceil(VEC_MT_CHUNK);
+                let nt = threads.min(chunks).max(1);
+                let next = CachePadded(AtomicUsize::new(0));
+                let mut partials: Vec<CachePadded<std::sync::atomic::AtomicU64>> =
+                    Vec::with_capacity(chunks);
+                for _ in 0..chunks {
+                    partials.push(CachePadded(std::sync::atomic::AtomicU64::new(0)));
+                }
+                ParallelPool::global().run(nt, |_tid, _n| loop {
+                    let c = next.0.fetch_add(1, Ordering::Relaxed);
+                    if c >= chunks {
+                        break;
+                    }
+                    let i0 = c * VEC_MT_CHUNK;
+                    let cnt = (n - i0).min(VEC_MT_CHUNK);
+                    let s = unsafe {
+                        vec_dot_f64_slice((a as *const f64).add(i0), (b as *const f64).add(i0), cnt)
+                    };
+                    partials[c].0.store(s.to_bits(), Ordering::Relaxed);
+                });
+                let mut total = 0.0f64;
+                for p in &partials {
+                    total += f64::from_bits(p.0.load(Ordering::Relaxed));
+                }
+                *(dst as *mut f64) = total;
+            } else {
+                *(dst as *mut f64) = vec_dot_f64_slice(a as *const f64, b as *const f64, n);
             }
-            s0 = _mm256_add_pd(_mm256_add_pd(s0, s1), _mm256_add_pd(s2, s3));
-            while i + 4 <= n {
-                s0 = _mm256_fmadd_pd(_mm256_loadu_pd(pa.add(i)), _mm256_loadu_pd(pb.add(i)), s0);
-                i += 4;
-            }
-            let hi = _mm256_extractf128_pd(s0, 1);
-            let lo = _mm256_castpd256_pd128(s0);
-            let sum2 = _mm_add_pd(lo, hi);
-            let sum1 = _mm_hadd_pd(sum2, sum2);
-            let mut total = _mm_cvtsd_f64(sum1);
-            while i < n {
-                total = (*pa.add(i)).mul_add(*pb.add(i), total);
-                i += 1;
-            }
-            *(dst as *mut f64) = total;
         }
         VEC_F64_SCALE => {
             let alpha = *(a as *const f64);
-            let va = _mm256_set1_pd(alpha);
-            let pb = b as *const f64;
-            let pd = dst as *mut f64;
-            let mut i = 0;
-            while i + 16 <= n {
-                for u in 0..4 {
-                    let off = i + u * 4;
-                    _mm256_storeu_pd(pd.add(off), _mm256_mul_pd(va, _mm256_loadu_pd(pb.add(off))));
-                }
-                i += 16;
-            }
-            while i + 4 <= n {
-                _mm256_storeu_pd(pd.add(i), _mm256_mul_pd(va, _mm256_loadu_pd(pb.add(i))));
-                i += 4;
-            }
-            while i < n {
-                *pd.add(i) = alpha * *pb.add(i);
-                i += 1;
+            let bytes = n.saturating_mul(8);
+            let (threads, _) = variant_threads_config();
+            if n >= VEC_MT_MIN_LEN
+                && threads > 1
+                && safe_parallel_alias(b, bytes, dst, bytes)
+                && (a.saturating_add(8) <= dst || dst.saturating_add(bytes as u64) <= a)
+            {
+                let chunks = n.div_ceil(VEC_MT_CHUNK);
+                let nt = threads.min(chunks).max(1);
+                let next = CachePadded(AtomicUsize::new(0));
+                ParallelPool::global().run(nt, |_tid, _n| loop {
+                    let c = next.0.fetch_add(1, Ordering::Relaxed);
+                    if c >= chunks {
+                        break;
+                    }
+                    let i0 = c * VEC_MT_CHUNK;
+                    let cnt = (n - i0).min(VEC_MT_CHUNK);
+                    unsafe {
+                        vec_scale_f64_slice(
+                            alpha,
+                            (b as *const f64).add(i0),
+                            (dst as *mut f64).add(i0),
+                            cnt,
+                        );
+                    }
+                });
+            } else {
+                vec_scale_f64_slice(alpha, b as *const f64, dst as *mut f64, n);
             }
         }
         VEC_F64_RELU => {
-            let pa = a as *const f64;
-            let pd = dst as *mut f64;
-            let zero = _mm256_setzero_pd();
-            let mut i = 0;
-            while i + 16 <= n {
-                for u in 0..4 {
-                    let off = i + u * 4;
-                    _mm256_storeu_pd(
-                        pd.add(off),
-                        _mm256_max_pd(zero, _mm256_loadu_pd(pa.add(off))),
-                    );
-                }
-                i += 16;
-            }
-            while i + 4 <= n {
-                _mm256_storeu_pd(pd.add(i), _mm256_max_pd(zero, _mm256_loadu_pd(pa.add(i))));
-                i += 4;
-            }
-            while i < n {
-                let v = *pa.add(i);
-                *pd.add(i) = if v > 0.0 { v } else { 0.0 };
-                i += 1;
+            let bytes = n.saturating_mul(8);
+            let (threads, _) = variant_threads_config();
+            if n >= VEC_MT_MIN_LEN && threads > 1 && safe_parallel_alias(a, bytes, dst, bytes) {
+                let chunks = n.div_ceil(VEC_MT_CHUNK);
+                let nt = threads.min(chunks).max(1);
+                let next = CachePadded(AtomicUsize::new(0));
+                ParallelPool::global().run(nt, |_tid, _n| loop {
+                    let c = next.0.fetch_add(1, Ordering::Relaxed);
+                    if c >= chunks {
+                        break;
+                    }
+                    let i0 = c * VEC_MT_CHUNK;
+                    let cnt = (n - i0).min(VEC_MT_CHUNK);
+                    unsafe {
+                        vec_relu_f64_slice(
+                            (a as *const f64).add(i0),
+                            (dst as *mut f64).add(i0),
+                            cnt,
+                        );
+                    }
+                });
+            } else {
+                vec_relu_f64_slice(a as *const f64, dst as *mut f64, n);
             }
         }
         VEC_F64_GEMM | VEC_F64_GEMM_SET => {
@@ -343,73 +621,67 @@ unsafe fn exec_vec_op_avx2(a: u64, b: u64, dst: u64, len: u64, op: u64) {
         }
         VEC_F32_AXPY => {
             let alpha = *(a as *const f32);
-            let va = _mm256_set1_ps(alpha);
-            let pb = b as *const f32;
-            let pd = dst as *mut f32;
-            let mut i = 0;
-            while i + 32 <= n {
-                for u in 0..4 {
-                    let off = i + u * 8;
-                    let d0 = _mm256_loadu_ps(pd.add(off));
-                    let b0 = _mm256_loadu_ps(pb.add(off));
-                    _mm256_storeu_ps(pd.add(off), _mm256_fmadd_ps(va, b0, d0));
-                }
-                i += 32;
-            }
-            while i + 8 <= n {
-                let d0 = _mm256_loadu_ps(pd.add(i));
-                let b0 = _mm256_loadu_ps(pb.add(i));
-                _mm256_storeu_ps(pd.add(i), _mm256_fmadd_ps(va, b0, d0));
-                i += 8;
-            }
-            while i < n {
-                *pd.add(i) = alpha.mul_add(*pb.add(i), *pd.add(i));
-                i += 1;
+            let bytes = n.saturating_mul(4);
+            let (threads, _) = variant_threads_config();
+            if n >= VEC_MT_MIN_LEN
+                && threads > 1
+                && safe_parallel_alias(b, bytes, dst, bytes)
+                && (a.saturating_add(4) <= dst || dst.saturating_add(bytes as u64) <= a)
+            {
+                let chunks = n.div_ceil(VEC_MT_CHUNK);
+                let nt = threads.min(chunks).max(1);
+                let next = CachePadded(AtomicUsize::new(0));
+                ParallelPool::global().run(nt, |_tid, _n| loop {
+                    let c = next.0.fetch_add(1, Ordering::Relaxed);
+                    if c >= chunks {
+                        break;
+                    }
+                    let i0 = c * VEC_MT_CHUNK;
+                    let cnt = (n - i0).min(VEC_MT_CHUNK);
+                    unsafe {
+                        vec_axpy_f32_slice(
+                            alpha,
+                            (b as *const f32).add(i0),
+                            (dst as *mut f32).add(i0),
+                            cnt,
+                        );
+                    }
+                });
+            } else {
+                vec_axpy_f32_slice(alpha, b as *const f32, dst as *mut f32, n);
             }
         }
         VEC_F32_DOT => {
-            let pa = a as *const f32;
-            let pb = b as *const f32;
-            let mut s0 = _mm256_setzero_ps();
-            let mut s1 = _mm256_setzero_ps();
-            let mut s2 = _mm256_setzero_ps();
-            let mut s3 = _mm256_setzero_ps();
-            let mut i = 0;
-            while i + 32 <= n {
-                s0 = _mm256_fmadd_ps(_mm256_loadu_ps(pa.add(i)), _mm256_loadu_ps(pb.add(i)), s0);
-                s1 = _mm256_fmadd_ps(
-                    _mm256_loadu_ps(pa.add(i + 8)),
-                    _mm256_loadu_ps(pb.add(i + 8)),
-                    s1,
-                );
-                s2 = _mm256_fmadd_ps(
-                    _mm256_loadu_ps(pa.add(i + 16)),
-                    _mm256_loadu_ps(pb.add(i + 16)),
-                    s2,
-                );
-                s3 = _mm256_fmadd_ps(
-                    _mm256_loadu_ps(pa.add(i + 24)),
-                    _mm256_loadu_ps(pb.add(i + 24)),
-                    s3,
-                );
-                i += 32;
+            let (threads, _) = variant_threads_config();
+            if n >= VEC_MT_MIN_LEN && threads > 1 {
+                let chunks = n.div_ceil(VEC_MT_CHUNK);
+                let nt = threads.min(chunks).max(1);
+                let next = CachePadded(AtomicUsize::new(0));
+                let mut partials: Vec<CachePadded<std::sync::atomic::AtomicU32>> =
+                    Vec::with_capacity(chunks);
+                for _ in 0..chunks {
+                    partials.push(CachePadded(std::sync::atomic::AtomicU32::new(0)));
+                }
+                ParallelPool::global().run(nt, |_tid, _n| loop {
+                    let c = next.0.fetch_add(1, Ordering::Relaxed);
+                    if c >= chunks {
+                        break;
+                    }
+                    let i0 = c * VEC_MT_CHUNK;
+                    let cnt = (n - i0).min(VEC_MT_CHUNK);
+                    let s = unsafe {
+                        vec_dot_f32_slice((a as *const f32).add(i0), (b as *const f32).add(i0), cnt)
+                    };
+                    partials[c].0.store(s.to_bits(), Ordering::Relaxed);
+                });
+                let mut total = 0.0f32;
+                for p in &partials {
+                    total += f32::from_bits(p.0.load(Ordering::Relaxed));
+                }
+                *(dst as *mut f32) = total;
+            } else {
+                *(dst as *mut f32) = vec_dot_f32_slice(a as *const f32, b as *const f32, n);
             }
-            s0 = _mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3));
-            while i + 8 <= n {
-                s0 = _mm256_fmadd_ps(_mm256_loadu_ps(pa.add(i)), _mm256_loadu_ps(pb.add(i)), s0);
-                i += 8;
-            }
-            let hi = _mm256_extractf128_ps(s0, 1);
-            let lo = _mm256_castps256_ps128(s0);
-            let sum4 = _mm_add_ps(lo, hi);
-            let sum2 = _mm_hadd_ps(sum4, sum4);
-            let sum1 = _mm_hadd_ps(sum2, sum2);
-            let mut total = _mm_cvtss_f32(sum1);
-            while i < n {
-                total = (*pa.add(i)).mul_add(*pb.add(i), total);
-                i += 1;
-            }
-            *(dst as *mut f32) = total;
         }
         VEC_F32_GEMM | VEC_F32_GEMM_SET => {
             let (m, nn, k) = decode_gemm_dims(len);

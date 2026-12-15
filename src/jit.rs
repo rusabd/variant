@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::sys::{TrapOutcome, alloc_rw, alloc_rwx, dispatch_trap, free_rw};
-use crate::vec_ops::exec_vec_op;
+use crate::vec_ops::{VEC_F64_ADD_RELU_FUSED, exec_vec_op};
 use crate::vm::{
     HaltReason, PRIM_AND, PRIM_CTX, PRIM_DROP, PRIM_DUP, PRIM_FROM_R, PRIM_HERE, PRIM_HOOK,
     PRIM_JUMP, PRIM_LIMIT, PRIM_LIT8, PRIM_LOAD8, PRIM_LOAD64, PRIM_MUTATE, PRIM_NOP, PRIM_OVER,
@@ -3368,18 +3368,17 @@ impl JitEngine {
                                     cur_ip = end_ip;
                                     continue;
                                 }
-                                if self.has_avx2_fma && vec_op <= 5 {
+                                if self.has_avx2_fma && vec_op <= 5 && (len_is_reg || n_imm < 65_536)
+                                {
                                     emit_reg_load_to(&mut e, RAX, idx);
                                     emit_reg_load_to(&mut e, RSI, rb);
                                     emit_reg_load_to(&mut e, RDX, rd);
                                     if len_is_reg {
                                         emit_reg_load_to(&mut e, RCX, rn);
-                                    } else if n_imm <= u32::MAX as u64 {
-                                        e.mov_r32_imm32(RCX, n_imm as u32);
                                     } else {
-                                        e.mov_r64_imm64(RCX, n_imm);
+                                        e.mov_r32_imm32(RCX, n_imm as u32);
                                     }
-                                    emit_inline_vec_f64(&mut e, vec_op);
+                                    emit_inline_vec_f64(&mut e, vec_op, len_is_reg);
                                     cur_ip = end_ip;
                                     continue;
                                 }
@@ -4938,7 +4937,7 @@ impl JitEngine {
                             e.mov_r64_mem(RAX, R13, -24); // a
                             e.sub_r64_imm8(R13, 32);
                             st.known_depth = (st.known_depth - 4).max(0);
-                            emit_inline_vec_f64(&mut e, imm as u64);
+                            emit_inline_vec_f64(&mut e, imm as u64, true);
                             cur_ip += 3;
                             continue;
                         }
@@ -8310,8 +8309,15 @@ extern "C" fn jit_helper_vec(a: u64, b: u64, dst: u64, len: u64, op: u64) {
 
 /// Emit direct inline 4x-unrolled AVX2+FMA x86-64 code for `V` (`op` in `0..=5`):
 /// Inputs: `RAX = a`, `RSI = b`, `RDX = dst`, `RCX = len` (f64 count).
-/// Preserves `RBP`, `RBX`, `R8..R15` (zero C-ABI call, zero hardware-reg spills!).
-fn emit_inline_vec_f64(e: &mut Emitter, op: u64) {
+/// Preserves `RBP`, `RBX`, `R8..R15` (zero C-ABI call for `len < 65_536`; dispatches to
+/// multi-threaded `jit_helper_vec` when `check_mt && len >= 65_536`).
+fn emit_inline_vec_f64(e: &mut Emitter, op: u64, check_mt: bool) {
+    let j_mt = if check_mt {
+        e.cmp_r64_imm32(RCX, 65_536);
+        Some(e.jae_rel32_placeholder())
+    } else {
+        None
+    };
     match op {
         VEC_F64_ADD | VEC_F64_MUL => {
             let is_add = op == VEC_F64_ADD;
@@ -8603,11 +8609,26 @@ fn emit_inline_vec_f64(e: &mut Emitter, op: u64) {
         }
         _ => unreachable!(),
     }
+    if let Some(j_to_mt) = j_mt {
+        let j_skip = e.jmp_rel32_placeholder();
+        let mt_pos = e.pos;
+        e.patch_rel32(j_to_mt, mt_pos);
+        e.mov_r64_r64(RDI, RAX);
+        emit_spill_hw_regs(e);
+        e.mov_r32_imm32(R8, op as u32);
+        e.mov_r64_mem(RAX, RBX, offset_of!(JitRuntime, helper_vec) as i32);
+        e.call_r64(RAX);
+        emit_reload_hw_regs(e);
+        let after_mt = e.pos;
+        e.patch_rel32(j_skip, after_mt);
+    }
 }
 
 /// Fused inline 4x-unrolled AVX2 `vadd` + `vrelu`: `dst[i] = max(0.0, a[i] + b[i])`.
 /// Inputs: `RAX = a`, `RSI = b`, `RDX = dst`, `RCX = len`. Preserves `RBP, RBX, R8..R15`.
 fn emit_inline_vec_add_relu_f64(e: &mut Emitter) {
+    e.cmp_r64_imm32(RCX, 65_536);
+    let j_mt = e.jae_rel32_placeholder();
     e.vxorpd_ymm(4, 4, 4);
     e.cmp_r64_imm8(RCX, 16);
     let j_t4 = e.jb_rel32_placeholder();
@@ -8665,6 +8686,17 @@ fn emit_inline_vec_add_relu_f64(e: &mut Emitter) {
     let done_pos = e.pos;
     e.patch_rel32(j_done, done_pos);
     e.vzeroupper();
+    let j_skip = e.jmp_rel32_placeholder();
+    let mt_pos = e.pos;
+    e.patch_rel32(j_mt, mt_pos);
+    e.mov_r64_r64(RDI, RAX);
+    emit_spill_hw_regs(e);
+    e.mov_r32_imm32(R8, VEC_F64_ADD_RELU_FUSED as u32);
+    e.mov_r64_mem(RAX, RBX, offset_of!(JitRuntime, helper_vec) as i32);
+    e.call_r64(RAX);
+    emit_reload_hw_regs(e);
+    let after_mt = e.pos;
+    e.patch_rel32(j_skip, after_mt);
 }
 
 extern "C" fn jit_helper_viral(
