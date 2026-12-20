@@ -6,8 +6,8 @@
 j {->sb_hooks}
 :fn_sb hp L {{1856}} add ;
 :sb_hooks
-  $ # {$ - 1 - fn_sb} - # 'Z' k
-\macro sb ( Z )
+  $ # {$ - 1 - fn_sb} - # 'i' k
+\macro sb ( i )
 
 // Pick 1 argmax token from `r0[0..V)` (`V` in `r1`), mask it to `-1e30`
 \word topk_pick_one (

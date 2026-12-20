@@ -352,20 +352,8 @@ j {->vec_hooks1b}
 :vec_hooks1b
   $ # {$ - 1 - fn_rph} - # 'u' k
 
-j {->vec_hooks2}
-:fn_vcl  r 1 r 2 r 3 vcopy \f64(32.0) r 4 r 2 r 3 vaxpy_s r 2 # 0 r 2 r 3 vrelu \f64(0.0009765625) r 2 dup r 3 vscale_s \f64(-0.03125) r 4 r 2 r 3 vaxpy_s ;
-:vec_hooks2
-  $ # {$ - 1 - fn_vcl} - # 'l' k
-
-j {->vec_hooks3}
-:fn_vhp  \f64(0.008333333333333333) r 2 r 1 r 3 vscale_s \f64(0.041666666666666664) r 4 r 1 r 3 vaxpy_s r 1 r 2 r 1 r 3 vmul \f64(0.16666666666666666) r 4 r 1 r 3 vaxpy_s r 1 r 2 r 1 r 3 vmul \f64(0.5) r 4 r 1 r 3 vaxpy_s ;
-:vec_hooks3
-  $ # {$ - 1 - fn_vhp} - # 'n' k
-
 \macro swap_adj_pairs ( s )
 \macro rope_head_vec  ( u )
-\macro vexp_clamp_u   ( l )
-\macro vexp_horner_p5 ( n )
 
 \word rope_bhtd_inplace (
   wp # 8 add st64  dup wp st64
@@ -386,44 +374,36 @@ j {->vec_hooks3}
   repeat
 )
 
-\word vexp_neg_f64 (
-  w 3 w 2 w 1
-  wp # 224 add ld64 w 4
-  vexp_clamp_u
-  vexp_horner_p5
-  r 1 r 2 r 1 r 3 vmul  r 1 r 4 r 1 r 3 vadd
-  r 1 r 2 r 1 r 3 vmul  r 1 r 4 r 1 r 3 vadd
-  # 0 w 0
-  begin
-    r 0 # 10 lt
-  while
-    r 1 dup r 1 r 3 vmul
-    r 0 # 1 add w 0
-  repeat
+// `( buf scratch len -- )` : single-pass 16-core AVX2+FMA `buf[i] = exp(buf[i])`
+\macro vexp_neg_f64 (
+  tor over fromr vexp
 )
 
 // --- Kernel 3: Vectorized Causal Softmax Forward & Backward on `[T, T]` ---
+// Pin hot inner max-scan loop variables to hardware registers `r0..r3` (`R8..R11` in JIT)!
 
-\macro f64_ukey63 (
-  dup # 63 shr r 10 and r 10 add # 1 add xor # 1 shr r 10 and
+\macro f64_ukey63_r3 (
+  dup # 63 shr r 3 and r 3 add # 1 add xor # 1 shr r 3 and
 )
 
 \word causal_sm_max_loop (
   begin
-    r 4 r 7 lt
+    r 0 r 1 lt
   while
-    r 4 ld64 dup f64_ukey63
-    dup r 9 gt if w 9 w 6 else drop drop then
-    r 4 # 8 add w 4
+    r 0 ld64 dup f64_ukey63_r3
+    dup r 2 gt if w 2 w 6 else drop drop then
+    r 0 # 8 add w 0
   repeat
 )
 
 \macro causal_sm_max (
-  L {{0x7fffffffffffffff}} w 10
-  r 1 ld64 dup w 6 f64_ukey63 w 9
-  r 1 # 8 add w 4
-  r 1 r 3 # 3 shl add w 7
+  r 0 s0_set  r 1 s1_set  r 2 s2_set  r 3 s3_set
+  L {{0x7fffffffffffffff}} w 3
+  r 1 ld64 dup w 6 f64_ukey63_r3 w 2
+  s1_get # 8 add w 0
+  s1_get s3_get # 3 shl add w 1
   causal_sm_max_loop
+  s0_get w 0  s1_get w 1  s2_get w 2  s3_get w 3
 )
 
 \word causal_sm_sub_row (
@@ -467,8 +447,7 @@ j {->vec_hooks3}
 
 \word att_fwd_qk (
   att_head_offsets
-  wp # 112 add ld64 r 14 add  mp # 240 add ld64  r 12 r 13 mat_transpose_f64
-  wp # 104 add ld64 r 14 add  mp # 240 add ld64  mp # 232 add ld64  r 12 r 12 r 13 mm_set
+  wp # 104 add ld64 r 14 add  wp # 112 add ld64 r 14 add  mp # 232 add ld64  r 12 r 12 r 13 dgemm_set_nt_mnk
   mp # 144 add ld64  mp # 232 add ld64  dup  r 15 vscale_s
 )
 
@@ -592,9 +571,8 @@ j {->vec_hooks3}
 \word fwd_final_head (
   mp # 104 add ld64  mp # 88 add ld64 mp # 16 add ld64 sub # 3 shl add
   mp # 216 add ld64 swap  ap # 96 add ld64  ap # 104 add ld64  ap # 112 add ld64  rmsnorm_fwd
-  mp # 104 add ld64  mp # 184 add ld64  mp ld64  mp # 16 add ld64  mat_transpose_f64
-  ap # 112 add ld64  mp # 184 add ld64  mp # 224 add ld64
-  mp # 64 add ld64   mp        ld64     mp # 16 add ld64  mm_set
+  ap # 112 add ld64  mp # 104 add ld64  mp # 224 add ld64
+  mp # 64 add ld64   mp        ld64     mp # 16 add ld64  dgemm_set_nt_mnk
 )
 
 // `( inputs_u16 targets_u16_or_0 -- loss_or_0 )`

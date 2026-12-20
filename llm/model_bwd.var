@@ -58,40 +58,34 @@
 
 \word att_bwd_head_p1 (
   att_head_offsets
-  wp # 120 add ld64 r 14 add  mp # 240 add ld64  r 12 r 13 mat_transpose_f64
-  mp # 192 add ld64 r 14 add  mp # 240 add ld64  mp # 232 add ld64  r 12 r 12 r 13 mm_set
+  mp # 192 add ld64 r 14 add  wp # 120 add ld64 r 14 add  mp # 232 add ld64  r 12 r 12 r 13 dgemm_set_nt_mnk
 )
 
 \word att_bwd_head_p2 (
-  wp # 128 add ld64 wp # 48 add ld64 add  mp # 240 add ld64  r 12 r 12 mat_transpose_f64
-  mp # 240 add ld64  mp # 192 add ld64 r 14 add  ap # 152 add ld64 r 14 add  r 12 r 13 r 12 mm_set
+  wp # 128 add ld64 wp # 48 add ld64 add  mp # 192 add ld64 r 14 add  ap # 152 add ld64 r 14 add  r 12 r 13 r 12 dgemm_set_tn_mnk
   wp # 128 add ld64 wp # 48 add ld64 add  mp # 232 add ld64  mp # 240 add ld64  causal_softmax_bwd
   mp # 144 add ld64  mp # 240 add ld64  mp # 232 add ld64  r 15 vscale_s
 )
 
 \word att_bwd_head_p3 (
   mp # 232 add ld64  wp # 112 add ld64 r 14 add  ap # 136 add ld64 r 14 add  r 12 r 13 r 12 mm_set
-  mp # 232 add ld64  mp # 240 add ld64  r 12 r 12 mat_transpose_f64
-  mp # 240 add ld64  wp # 104 add ld64 r 14 add  ap # 144 add ld64 r 14 add  r 12 r 13 r 12 mm_set
+  mp # 232 add ld64  wp # 104 add ld64 r 14 add  ap # 144 add ld64 r 14 add  r 12 r 13 r 12 dgemm_set_tn_mnk
 )
 
 \macro linear_bwd_dw (
-  wp        ld64    mp # 184 add ld64  wp # 40 add ld64  wp # 56 add ld64  mat_transpose_f64
-  mp # 184 add ld64 wp # 16 add ld64   wp # 32 add ld64
-  wp # 56 add ld64  wp # 48 add ld64   wp # 40 add ld64  mm_acc
+  wp        ld64   wp # 16 add ld64   wp # 32 add ld64
+  wp # 56 add ld64 wp # 48 add ld64   wp # 40 add ld64  dgemm_tn_mnk
 )
 
 \word linear_bwd_set (
-  wp # 8  add ld64  mp # 184 add ld64  wp # 56 add ld64  wp # 48 add ld64  mat_transpose_f64
-  wp # 16 add ld64  mp # 184 add ld64  wp # 24 add ld64
-  wp # 40 add ld64  wp # 56 add ld64  wp # 48 add ld64  mm_set
+  wp # 16 add ld64  wp # 8  add ld64  wp # 24 add ld64
+  wp # 40 add ld64  wp # 56 add ld64  wp # 48 add ld64  dgemm_set_nt_mnk
   linear_bwd_dw
 )
 
 \word linear_bwd_acc (
-  wp # 8  add ld64  mp # 184 add ld64  wp # 56 add ld64  wp # 48 add ld64  mat_transpose_f64
-  wp # 16 add ld64  mp # 184 add ld64  wp # 24 add ld64
-  wp # 40 add ld64  wp # 56 add ld64  wp # 48 add ld64  mm_acc
+  wp # 16 add ld64  wp # 8  add ld64  wp # 24 add ld64
+  wp # 40 add ld64  wp # 56 add ld64  wp # 48 add ld64  dgemm_nt_mnk
   linear_bwd_dw
 )
 
@@ -180,9 +174,8 @@
   mp # 112 add ld64  mp # 88 add ld64  vzero
   mp # 224 add ld64  mp # 104 add ld64  ap # 128 add ld64
   mp # 64 add ld64   mp # 16 add ld64   mp        ld64  mm_set
-  mp # 224 add ld64  mp # 184 add ld64  mp # 64 add ld64  mp ld64  mat_transpose_f64
-  mp # 184 add ld64  ap # 112 add ld64  mp # 112 add ld64
-  mp        ld64     mp # 16 add ld64   mp # 64 add ld64  mm_acc
+  mp # 224 add ld64  ap # 112 add ld64  mp # 112 add ld64
+  mp        ld64     mp # 16 add ld64   mp # 64 add ld64  dgemm_tn_mnk
 )
 
 \word bwd_final_rms (

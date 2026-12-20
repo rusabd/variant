@@ -1,0 +1,98 @@
+// llm/gradcheck_f32.var — Exhaustive Single-Precision (`f32`) Analytic vs Finite-Difference Verifier
+//
+// Verifies ALL 1,160 parameters of a 2-layer, 2-head `f32` Llama Transformer (`model_f32.var` +
+// `model_bwd_f32.var`) against central differences `(L(theta + 2e-3) - L(theta - 2e-3)) / 4e-3`.
+
+\include_once("model_f32.var")
+\include_once("model_bwd_f32.var")
+
+\proc gp ( hp L {{1600}} add )
+
+\proc check_one_param_grad_f32 (
+  gp # 112 add ld64 # 2 shl w 14
+  gp ld64 r 14 add ld32f f32_to_f64 gp # 24 add st64
+  mp # 104 add ld64 r 14 add dup gp # 32 add st64
+  ld32f dup gp # 40 add st64 f32_to_f64 gp # 120 add st64
+
+  gp # 120 add ld64 \f64(2e-3) fadd f64_to_f32 gp # 32 add ld64 st32_le
+  gp # 8 add ld64  gp # 16 add ld64  model_forward_f32 gp # 48 add st64
+
+  gp # 120 add ld64 \f64(2e-3) fsub f64_to_f32 gp # 32 add ld64 st32_le
+  gp # 8 add ld64  gp # 16 add ld64  model_forward_f32 gp # 56 add st64
+
+  gp # 40 add ld64 gp # 32 add ld64 st32_le
+
+  gp # 48 add ld64 gp # 56 add ld64 fsub \f64(250.0) fmul
+  dup gp # 64 add st64
+  gp # 24 add ld64 fsub f64_abs
+  dup gp # 72 add ld64 f64_gt if
+    gp # 72 add st64
+    gp # 112 add ld64 gp # 80 add st64
+    gp # 24 add ld64 gp # 88 add st64
+    gp # 64 add ld64 gp # 96 add st64 ;
+  then
+  drop
+)
+
+# 12 mp        st64
+# 2  mp # 8  add st64
+# 8  mp # 16 add st64
+# 2  mp # 24 add st64
+# 4  mp # 32 add st64
+# 16 mp # 40 add st64
+# 2  mp # 48 add st64
+# 5  mp # 56 add st64
+
+L {{424242}} rng_seed
+model_alloc_f32
+mp # 104 add ld64  mp # 88 add ld64  \f64(0.35) fill_randn_scaled_f32
+
+# 64 # 3 ~ gp # 8  add st64
+# 64 # 3 ~ gp # 16 add st64
+# 0 w 0
+begin
+  r 0 # 10 lt
+while
+  r 0 # 3 mul # 1 add # 12 umod  gp # 8  add ld64 r 0 # 1 shl add st16
+  r 0 # 5 mul # 2 add # 12 umod  gp # 16 add ld64 r 0 # 1 shl add st16
+  r 0 # 1 add w 0
+repeat
+
+mp # 88 add ld64 # 2 shl # 64 add # 3 ~ gp st64
+gp # 8 add ld64  gp # 16 add ld64  model_forward_f32 gp # 104 add st64
+model_backward_f32
+mp # 112 add ld64  gp ld64  mp # 88 add ld64  scopy
+
+S {g1e - g1s} :g1s "[gradcheck-f32] N_PARAMS=" :g1e print_str
+mp # 88 add ld64 print_i64
+S {g2e - g2s} :g2s " loss=" :g2e print_str
+gp # 104 add ld64 print_f64 print_nl
+
+# 0 gp # 72 add st64
+# 0 gp # 80 add st64
+# 0 gp # 112 add st64
+begin
+  gp # 112 add ld64 mp # 88 add ld64 lt
+while
+  check_one_param_grad_f32
+  gp # 112 add ld64 # 1 add gp # 112 add st64
+repeat
+
+S {g3e - g3s} :g3s "[gradcheck-f32] checked all " :g3e print_str
+mp # 88 add ld64 print_i64
+S {g4e - g4s} :g4s " params! worst_idx=" :g4e print_str
+gp # 80 add ld64 print_i64
+S {g5e - g5s} :g5s " analytic=" :g5e print_str
+gp # 88 add ld64 print_f64
+S {g6e - g6s} :g6s " num_fd=" :g6e print_str
+gp # 96 add ld64 print_f64
+S {g7e - g7s} :g7s " max_err=" :g7e print_str
+gp # 72 add ld64 print_f64 print_nl
+
+gp # 72 add ld64 \f64(2e-3) f64_lt if
+  S {ok_e - ok_s} :ok_s "[gradcheck-f32] PASS (max absolute f32 gradient error < 2e-3 across all tensors!)\n" :ok_e print_str
+else
+  S {er_e - er_s} :er_s "[gradcheck-f32] FAIL: gradient error >= 2e-3!\n" :er_e print_str
+  # 1 # 0 ~
+then
+;

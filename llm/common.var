@@ -15,22 +15,6 @@
 
 \include("../examples/linalg.var")
 
-// Override `forth.var`'s `\meta else` to emit `# 0` + `if` instead of static forward `j <rel8>`,
-// keeping `compile_block_body` inline across non-terminal `if ... else ... then` under `--jit`!
-\meta else (
-  # '#' E # 0 E
-  # '#' E # 0 E # '#' E # 1 E # '-' E # '^' E
-  # '#' E
-  % # 40 + [ # 16 + ]          // heap[16] = if_body_start
-  % # 40 + [ # 24 + ]          // heap[24] = if_patch_off
-  C                            // push else_patch_off
-  # 0 E
-  # '&' E # '#' E # 1 E # 'm' E # 'j' E # 0 E
-  C                            // push else_body_start
-  d % # 40 + [ # 16 + [ -      // else_body_start - if_body_start
-  % # 40 + [ # 24 + [ P        // patch outer `if` to jump to `else_body_start`
-)
-
 \macro byte_eq ( xor # 1 lt )
 \macro bitor   ( not swap not and not )
 \macro rot     ( tor swap fromr swap )
@@ -77,42 +61,12 @@ j {->u16_hooks}
 \macro ld32 ( dup ld16 swap # 2 add ld16 # 16 shl add )
 \macro st32 ( over L {{0xffff}} and over st16 swap # 16 shr L {{0xffff}} and swap # 2 add st16 )
 
-// --- 64-bit Integer Multiply & Unsigned Division (preserve r0..r15) ---
+// --- 64-bit Integer Multiply & Unsigned Division (1-byte native core `*` and `/`) ---
 
-\macro imul64_step (
-  s0_get # 1 and neg if
-    s2_get s1_get add s2_set
-  then
-  s1_get # 1 shl s1_set
-  s0_get # 1 shr L {{0x7fffffffffffffff}} and s0_set
-)
-
-j {->imul_hook}
-:fn_imul s0_set s1_set # 0 s2_set begin s0_get nonzero64 while imul64_step repeat s2_get ;
-:imul_hook
-  $ # {$ - 1 - fn_imul} - # 'h' k
-\macro imul64 ( h )
-
-\word udiv_step_h (
-  s4_get # 1 sub s4_set
-  s0_get # 63 shr # 1 and
-  s0_get # 1 shl s0_set
-  s3_get # 1 shl add s3_set
-  s2_get # 1 shl s2_set
-  s3_get s1_get ult64 not if
-    s3_get s1_get sub s3_set
-    s2_get # 1 add s2_set
-  then
-)
-
-j {->udiv_hook}
-:fn_udiv s1_set s0_set # 0 s2_set # 0 s3_set # 64 s4_set begin s4_get # 0 gt while udiv_step_h repeat s2_get s3_get ;
-:udiv_hook
-  $ # {$ - 1 - fn_udiv} - # 'i' k
-\macro udivmod64 ( i )
-
-\macro udiv64 ( udivmod64 drop )
-\macro umod64 ( udivmod64 swap drop )
+\macro imul64    ( mul )
+\macro udivmod64 ( udivmod )
+\macro udiv64    ( udiv )
+\macro umod64    ( umod )
 
 // --- Monotonic Clock & Console Output (1-byte hooks 'a','b','c' -> frees 3 \word slots!) ---
 

@@ -5,8 +5,8 @@
 j {->ck_hooks}
 :fn_op hp L {{1600}} add ;
 :ck_hooks
-  $ # {$ - 1 - fn_op} - # 'G' k
-\macro op ( G )
+  $ # {$ - 1 - fn_op} - # 'h' k
+\macro op ( h )
 
 \word ckpt_check_hdr (
   r 4  op # 192 add  # 64 read_full # 64 byte_eq not if FALSE ; then

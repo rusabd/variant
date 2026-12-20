@@ -1,0 +1,544 @@
+// llm/model_f32.var — Pure-Variant Single-Precision (`f32`) Llama Decoder Transformer (Forward)
+//
+// Identical architecture & layout to `llm/model.var`, with all weights, gradients, activations,
+// RoPE tables, attention scores/probabilities, and GEMM/SIMD kernels in IEEE-754 `f32` (4B/elem),
+// cutting memory footprint in half and running 16-wide `6x16` AVX2+FMA3 `sgemm` + `s*` vector ops.
+// Uses `\proc` (zero IVT slots, unlimited subroutine count & body size) throughout.
+
+\include_once("math.var")
+
+\proc mp ( hp L {{768}}  add )
+\proc ap ( hp L {{1024}} add )
+\proc wp ( hp L {{1280}} add )
+
+\macro ld32f ( ld64 L {{0xffffffff}} and )
+\macro f32_one ( \f32(1.0) )
+
+// --- Exact IEEE-754 `f32 <-> f64` Scalar Bit Conversions (preserve `r0..r15`) ---
+
+// `( b32 -- b64 )`
+\proc f32_to_f64 (
+  L {{0xffffffff}} and
+  dup # 23 shr # 255 and
+  dup # 1 lt if
+    drop # 31 shr # 63 shl ;
+  then
+  L {{896}} add # 52 shl
+  swap dup # 31 shr # 63 shl
+  swap L {{0x7fffff}} and # 29 shl
+  add add
+)
+
+// `( b64 -- b32 )`
+\proc f64_to_f32 (
+  dup # 63 shr # 1 and # 31 shl s5_set
+  dup # 52 shr L {{0x7ff}} and L {{896}} sub
+  dup # 1 lt if
+    drop drop s5_get ;
+  then
+  swap L {{0x000fffffffffffff}} and L {{0x10000000}} add # 29 shr
+  dup L {{0x800000}} eq64 if
+    drop # 0 swap # 1 add swap
+  then
+  over # 254 gt if
+    drop drop s5_get L {{0x7f7fffff}} add ;
+  then
+  swap # 23 shl add s5_get add
+)
+
+// --- RoPE Table Precomputation in `f32` (`rope_cos[MAX_T, HD]`, `rope_sin[MAX_T, HD]`) ---
+
+\proc rope_init_cell_f32 (
+  r 1 # 1 shl i64_to_f64  mp # 32 add ld64 i64_to_f64  fdiv
+  \f64(-9.210340371976184) fmul fexp
+  r 0 i64_to_f64 fmul dup
+  fcos f64_to_f32 dup # 32 shl add
+  wp # 232 add ld64 r 3 # 3 shl add st64
+  fsin f64_to_f32 dup # 32 shl swap f32_neg add
+  wp # 240 add ld64 r 3 # 3 shl add st64
+  r 3 # 1 add w 3
+)
+
+\proc rope_init_tables_f32 (
+  mp # 32 add ld64 # 1 shr w 2
+  # 0 w 3  # 0 w 0
+  begin
+    r 0 mp # 80 add ld64 lt
+  while
+    # 0 w 1
+    begin r 1 r 2 lt while rope_init_cell_f32 r 1 # 1 add w 1 repeat
+    r 0 # 1 add w 0
+  repeat
+)
+
+// --- Fill Helpers (`f32`, 4 bytes/elem) ---
+
+\proc fill_ones_f32 (
+  w 1 w 0  # 0 w 2
+  begin
+    r 2 r 1 lt
+  while
+    f32_one r 0 r 2 # 2 shl add st32_le
+    r 2 # 1 add w 2
+  repeat
+)
+
+\proc fill_randn_scaled_f32 (
+  // `( ptr count std_f64 -- )`
+  wp st64  w 1  w 0
+  # 0 w 2
+  begin
+    r 2 r 1 lt
+  while
+    rng_f64_normal wp ld64 fmul f64_to_f32
+    r 0 r 2 # 2 shl add st32_le
+    r 2 # 1 add w 2
+  repeat
+)
+
+// --- Dynamic `f32` Model Allocator (+64B padding before guard page for fast `ld32f`) ---
+
+\macro alloc_f32_bytes ( # 64 add # 3 ~ )
+
+\proc model_alloc_acts_f32 (
+  mp # 8 add ld64 mp # 72 add ld64 mul mp # 16 add ld64 mul # 2 shl wp st64
+  mp # 8 add ld64 mp # 72 add ld64 mul # 2 shl wp # 8 add st64
+  mp # 8 add ld64 mp # 48 add ld64 mul mp # 24 add ld64 mul
+  mp # 80 add ld64 dup mul mul # 2 shl wp # 16 add st64
+  mp # 8 add ld64 mp # 72 add ld64 mul mp # 40 add ld64 mul # 2 shl wp # 24 add st64
+  mp # 72 add ld64 mp # 16 add ld64 mul # 2 shl wp # 32 add st64
+
+  wp        ld64 alloc_f32_bytes ap        st64
+  wp # 8 add ld64 alloc_f32_bytes ap # 8  add st64
+  wp        ld64 alloc_f32_bytes ap # 16 add st64
+  wp        ld64 alloc_f32_bytes ap # 24 add st64
+  wp        ld64 alloc_f32_bytes ap # 32 add st64
+  wp        ld64 alloc_f32_bytes ap # 40 add st64
+  wp # 16 add ld64 alloc_f32_bytes ap # 48 add st64
+  wp        ld64 alloc_f32_bytes ap # 56 add st64
+  wp        ld64 alloc_f32_bytes ap # 64 add st64
+  wp # 8 add ld64 alloc_f32_bytes ap # 72 add st64
+  wp        ld64 alloc_f32_bytes ap # 80 add st64
+  wp # 24 add ld64 alloc_f32_bytes ap # 88 add st64
+)
+
+\proc model_alloc_scratch_f32 (
+  wp # 32 add ld64 alloc_f32_bytes ap # 96  add st64
+  mp # 72 add ld64 # 2 shl alloc_f32_bytes ap # 104 add st64
+  wp # 32 add ld64 alloc_f32_bytes ap # 112 add st64
+  wp # 32 add ld64 alloc_f32_bytes ap # 120 add st64
+  wp # 32 add ld64 alloc_f32_bytes ap # 128 add st64
+  wp # 32 add ld64 alloc_f32_bytes ap # 136 add st64
+  wp # 32 add ld64 alloc_f32_bytes ap # 144 add st64
+  wp # 32 add ld64 alloc_f32_bytes ap # 152 add st64
+
+  mp # 72 add ld64 mp        ld64 mul
+  mp # 72 add ld64 mp # 40 add ld64 mul
+  over over lt if swap then drop
+  mp ld64 mp # 16 add ld64 mul
+  over over lt if swap then drop
+  mp # 80 add ld64 dup mul
+  over over lt if swap then drop
+  mp # 72 add ld64 mp # 16 add ld64 mul # 1 shl
+  over over lt if swap then drop
+  dup wp # 248 add st64
+  # 2 shl dup alloc_f32_bytes mp # 184 add st64
+  dup alloc_f32_bytes mp # 192 add st64
+  dup alloc_f32_bytes mp # 200 add st64
+  dup alloc_f32_bytes mp # 224 add st64
+  alloc_f32_bytes dup wp # 224 add st64  wp # 248 add ld64 fill_ones_f32
+  wp # 32 add ld64 alloc_f32_bytes mp # 208 add st64
+  wp # 32 add ld64 alloc_f32_bytes mp # 216 add st64
+  mp # 80 add ld64 dup mul # 2 shl dup alloc_f32_bytes mp # 232 add st64
+  alloc_f32_bytes mp # 240 add st64
+  mp # 80 add ld64 mp # 32 add ld64 mul # 2 shl
+  dup alloc_f32_bytes wp # 232 add st64
+  alloc_f32_bytes wp # 240 add st64
+)
+
+\proc model_set_batch_seq (
+  dup mp # 56 add st64
+  over mp # 48 add st64
+  mul dup mp # 64 add st64
+  i64_to_f64 frcp dup mp # 152 add st64
+  f64_to_f32 mp # 120 add st64
+)
+
+\proc model_alloc_f32 (
+  mp # 48 add ld64 mp # 56 add ld64 mul dup mp # 64 add st64 mp # 72 add st64
+  mp # 56 add ld64 mp # 80 add st64
+  mp # 16 add ld64 dup # 1 shl
+  over dup mul # 2 shl add
+  swap mp # 40 add ld64 mul # 1 shl add
+  dup mp # 96 add st64
+  mp # 8 add ld64 mul
+  mp ld64 mp # 16 add ld64 mul add
+  mp # 16 add ld64 add
+  dup mp # 88 add st64
+  # 2 shl dup alloc_f32_bytes mp # 104 add st64
+  alloc_f32_bytes mp # 112 add st64
+
+  // Precompute `f64` and `f32` scaling constants:
+  //   mp+136 : 1/D (f64),      mp+128 : 1/sqrt(HD) (f32)
+  //   mp+144 : 1/sqrt(HD)(f64),mp+120 : 1/BT (f32), mp+152 : 1/BT (f64)
+  mp # 16 add ld64 i64_to_f64 frcp mp # 136 add st64
+  mp # 32 add ld64 i64_to_f64 frsqrt dup mp # 144 add st64 f64_to_f32 mp # 128 add st64
+  mp # 64 add ld64 i64_to_f64 frcp dup mp # 152 add st64 f64_to_f32 mp # 120 add st64
+
+  model_alloc_acts_f32
+  model_alloc_scratch_f32
+  rope_init_tables_f32
+)
+
+// --- Set Current Layer Pointers (`4` bytes/elem) ---
+
+\proc set_layer_ptrs_f32 (
+  w 0
+  mp # 16 add ld64 dup # 2 shl w 1
+  dup dup mul # 2 shl w 2
+  mp # 40 add ld64 mul # 2 shl w 3
+  mp ld64 mp # 16 add ld64 mul
+  r 0 mp # 96 add ld64 mul add # 2 shl
+  dup mp # 104 add ld64 add w 4
+  mp # 112 add ld64 add w 5
+  r 4 ap # 160 add st64  r 5 ap # 168 add st64  r 4 r 1 add w 4  r 5 r 1 add w 5
+  r 4 ap # 176 add st64  r 5 ap # 184 add st64  r 4 r 2 add w 4  r 5 r 2 add w 5
+  r 4 ap # 192 add st64  r 5 ap # 200 add st64  r 4 r 2 add w 4  r 5 r 2 add w 5
+  r 4 ap # 208 add st64  r 5 ap # 216 add st64  r 4 r 2 add w 4  r 5 r 2 add w 5
+  r 4 ap # 224 add st64  r 5 ap # 232 add st64  r 4 r 2 add w 4  r 5 r 2 add w 5
+  r 4 wp # 160 add st64  r 5 wp # 168 add st64  r 4 r 1 add w 4  r 5 r 1 add w 5
+  r 4 wp # 176 add st64  r 5 wp # 184 add st64  r 4 r 3 add w 4  r 5 r 3 add w 5
+  r 4 wp # 192 add st64  r 5 wp # 200 add st64
+
+  r 0 mp # 64 add ld64 mul dup # 2 shl w 1
+  mp # 16 add ld64 mul # 2 shl w 2
+  r 0 mp # 48 add ld64 mul mp # 24 add ld64 mul
+  mp # 56 add ld64 dup mul mul # 2 shl w 3
+  r 0 mp # 64 add ld64 mul mp # 40 add ld64 mul # 2 shl w 4
+  ap        ld64 r 2 add wp # 80  add st64
+  ap # 8  add ld64 r 1 add wp # 88  add st64
+  ap # 16 add ld64 r 2 add wp # 96  add st64
+  ap # 24 add ld64 r 2 add wp # 104 add st64
+  ap # 32 add ld64 r 2 add wp # 112 add st64
+  ap # 40 add ld64 r 2 add wp # 120 add st64
+  ap # 48 add ld64 r 3 add wp # 128 add st64
+  ap # 56 add ld64 r 2 add wp # 136 add st64
+  ap # 64 add ld64 r 2 add wp # 144 add st64
+  ap # 72 add ld64 r 1 add wp # 152 add st64
+  ap # 80 add ld64 r 2 add wp # 208 add st64
+  ap # 88 add ld64 r 4 add wp # 216 add st64
+)
+
+\proc init_one_layer_weights_f32 (
+  set_layer_ptrs_f32
+  mp # 16 add ld64 dup w 6 i64_to_f64 frsqrt wp # 8 add st64
+  r 6 r 6 mul w 7
+  mp # 8 add ld64 # 1 shl i64_to_f64 frsqrt wp # 16 add st64
+  wp # 8 add ld64 wp # 16 add ld64 fmul wp # 24 add st64
+  mp # 40 add ld64 i64_to_f64 frsqrt wp # 16 add ld64 fmul wp # 32 add st64
+
+  ap # 160 add ld64 r 6 fill_ones_f32
+  ap # 176 add ld64 r 7 wp # 8  add ld64 fill_randn_scaled_f32
+  ap # 192 add ld64 r 7 wp # 8  add ld64 fill_randn_scaled_f32
+  ap # 208 add ld64 r 7 wp # 8  add ld64 fill_randn_scaled_f32
+  ap # 224 add ld64 r 7 wp # 24 add ld64 fill_randn_scaled_f32
+
+  wp # 160 add ld64 r 6 fill_ones_f32
+  r 6 mp # 40 add ld64 mul w 5
+  wp # 176 add ld64 r 5 wp # 8  add ld64 fill_randn_scaled_f32
+  wp # 192 add ld64 r 5 wp # 32 add ld64 fill_randn_scaled_f32
+)
+
+\proc model_init_weights_f32 (
+  mp # 104 add ld64  mp ld64 mp # 16 add ld64 mul  \f64(0.02) fill_randn_scaled_f32
+  # 0 wp # 40 add st64
+  begin
+    wp # 40 add ld64 mp # 8 add ld64 lt
+  while
+    wp # 40 add ld64 init_one_layer_weights_f32
+    wp # 40 add ld64 # 1 add wp # 40 add st64
+  repeat
+  mp # 104 add ld64  mp # 88 add ld64 mp # 16 add ld64 sub # 2 shl add
+  mp # 16 add ld64 fill_ones_f32
+)
+
+// --- Kernel 1: RMSNorm Forward (`f32`) ---
+
+\proc rmsnorm_fwd_row_f32 (
+  r 0 dup r 6 sdot_val f32_to_f64 mp # 136 add ld64 fmul \f64(1e-5) fadd frsqrt f64_to_f32
+  dup r 3 st32_le
+  r 0 r 2 r 6 sscale_s
+  r 2 r 1 r 4 r 6 smul
+  r 0 r 7 add w 0
+  r 2 r 7 add w 2
+  r 3 # 4 add w 3
+  r 4 r 7 add w 4
+)
+
+\proc rmsnorm_fwd_f32 (
+  w 4 w 3 w 2 w 1 w 0
+  mp # 16 add ld64 dup w 6 # 2 shl w 7
+  # 0 w 5
+  begin
+    r 5 mp # 64 add ld64 lt
+  while
+    rmsnorm_fwd_row_f32
+    r 5 # 1 add w 5
+  repeat
+)
+
+// --- Kernel 2: Head Pack/Unpack & Vectorized AVX2 RoPE (`f32`) ---
+
+\proc permute_heads_f32 (
+  wp # 16 add st64  wp # 8 add st64  wp st64
+  mp # 32 add ld64 # 2 shl w 6
+  # 0 w 0
+  begin
+    r 0 mp # 48 add ld64 lt
+  while
+    # 0 w 1
+    begin
+      r 1 mp # 56 add ld64 lt
+    while
+      # 0 w 2
+      begin
+        r 2 mp # 24 add ld64 lt
+      while
+        r 0 mp # 56 add ld64 mul r 1 add mp # 24 add ld64 mul r 2 add r 6 mul w 4
+        r 0 mp # 24 add ld64 mul r 2 add mp # 56 add ld64 mul r 1 add r 6 mul w 5
+        wp # 16 add ld64 # 1 lt if
+          wp ld64 r 4 add  wp # 8 add ld64 r 5 add  r 6 # 0 v
+        else
+          wp ld64 r 5 add  wp # 8 add ld64 r 4 add  r 6 # 0 v
+        then
+        r 2 # 1 add w 2
+      repeat
+      r 1 # 1 add w 1
+    repeat
+    r 0 # 1 add w 0
+  repeat
+)
+
+// Swap adjacent `f32` pairs `(x_{2k}, x_{2k+1})` in 1 64-bit word at a time!
+\proc swap_adj_pairs_f32 (
+  w 2 w 1 dup w 0 r 2 # 2 shl add w 2
+  begin
+    r 0 r 2 lt
+  while
+    r 0 ld64 dup # 32 shr L {{0xffffffff}} and swap # 32 shl add
+    r 1 st64
+    r 0 # 8 add w 0
+    r 1 # 8 add w 1
+  repeat
+)
+
+\proc rope_bhtd_inplace_f32 (
+  wp # 8 add st64  dup wp st64
+  mp # 184 add ld64
+  mp # 64 add ld64 mp # 16 add ld64 mul swap_adj_pairs_f32
+  wp ld64 w 1
+  mp # 184 add ld64 w 2
+  mp # 48 add ld64 mp # 24 add ld64 mul w 4
+  mp # 56 add ld64 mp # 32 add ld64 mul dup w 5 # 2 shl w 6
+  # 0 w 0
+  begin
+    r 0 r 4 lt
+  while
+    r 1 wp # 232 add ld64 r 1 r 5 smul
+    r 2 wp # 240 add ld64 r 2 r 5 smul
+    wp # 8 add ld64 # 1 lt if
+      r 1 r 2 r 1 r 5 sadd
+    else
+      \f32(-1.0) r 2 r 1 r 5 saxpy_s
+    then
+    r 1 r 6 add w 1
+    r 2 r 6 add w 2
+    r 0 # 1 add w 0
+  repeat
+)
+
+// --- Kernel 3: Vectorized Causal Softmax Forward (`f32`, single-pass AVX2 `sexp`) ---
+// Pin hot inner max-scan loop variables to hardware registers `r0..r3` (`R8..R11` in JIT)!
+
+\macro f32_ukey_r3 (
+  dup # 31 shr r 3 mul L {{0x80000000}} add xor
+)
+
+\proc causal_sm_max_f32 (
+  r 0 s0_set  r 1 s1_set  r 2 s2_set  r 3 s3_set
+  L {{0x7fffffff}} w 3
+  r 1 ld32f dup w 6 f32_ukey_r3 w 2
+  s1_get # 4 add w 0
+  s1_get s3_get # 2 shl add w 1
+  begin
+    r 0 r 1 lt
+  while
+    r 0 ld32f dup f32_ukey_r3
+    dup r 2 gt if w 2 w 6 else drop drop then
+    r 0 # 4 add w 0
+  repeat
+  s0_get w 0  s1_get w 1  s2_get w 2  s3_get w 3
+)
+
+\proc causal_softmax_fwd_f32 (
+  dup wp # 40 add st64 w 2  w 1
+  mp # 56 add ld64 dup w 5 # 2 shl w 8
+  # 0 w 0
+  begin
+    r 0 r 5 lt
+  while
+    r 0 # 1 add w 3
+    causal_sm_max_f32
+    r 1 r 2 r 3 scopy
+    r 6 f32_neg  wp # 224 add ld64  r 2  r 3 saxpy_s
+    r 1 r 8 add w 1
+    r 2 r 8 add w 2
+    r 0 # 1 add w 0
+  repeat
+  // Single-pass AVX2 `sexp` over all `T * T` scores!
+  wp # 40 add ld64 dup  r 5 dup mul  sexp_u
+  wp # 40 add ld64 w 2
+  # 0 w 0
+  begin
+    r 0 r 5 lt
+  while
+    r 0 # 1 add w 3
+    r 5 r 3 sub dup # 0 gt if
+      r 2 r 3 # 2 shl add swap szero
+    else
+      drop
+    then
+    r 2  wp # 224 add ld64  r 3 sdot_val f32_to_f64 frcp f64_to_f32
+    r 2  dup  r 3 sscale_s
+    r 2 r 8 add w 2
+    r 0 # 1 add w 0
+  repeat
+)
+
+// --- Kernel 4: Multi-Head Causal Attention & Full Layer Forward (`f32` `sgemm_set`) ---
+
+\macro att_head_offsets_f32 (
+  mp # 56 add ld64 dup w 12 mp # 32 add ld64 dup w 13 mul # 2 shl r 11 mul w 14
+  r 12 r 12 mul dup w 15 # 2 shl r 11 mul wp # 48 add st64
+)
+
+\proc att_fwd_one_head_f32 (
+  att_head_offsets_f32
+  wp # 104 add ld64 r 14 add  wp # 112 add ld64 r 14 add  mp # 232 add ld64  r 12 r 12 r 13 sgemm_set_nt_mnk
+  mp # 128 add ld64  mp # 232 add ld64  dup  r 15 sscale_s
+  mp # 232 add ld64  wp # 128 add ld64 wp # 48 add ld64 add  causal_softmax_fwd_f32
+  wp # 128 add ld64 wp # 48 add ld64 add
+  wp # 120 add ld64 r 14 add
+  mp # 192 add ld64 r 14 add
+  r 12 r 13 r 12 sgemm_set_mnk
+)
+
+\proc forward_one_layer_f32 (
+  set_layer_ptrs_f32
+  mp # 216 add ld64  ap # 160 add ld64  wp # 80 add ld64  wp # 88 add ld64  wp # 96 add ld64  rmsnorm_fwd_f32
+  mp # 64 add ld64 w 12  mp # 16 add ld64 w 13
+  wp # 96 add ld64  ap # 176 add ld64  mp # 192 add ld64  r 12 r 13 r 13 sgemm_set_mnk
+  wp # 96 add ld64  ap # 192 add ld64  mp # 200 add ld64  r 12 r 13 r 13 sgemm_set_mnk
+  wp # 96 add ld64  ap # 208 add ld64  mp # 208 add ld64  r 12 r 13 r 13 sgemm_set_mnk
+
+  mp # 192 add ld64  wp # 104 add ld64  # 0 permute_heads_f32
+  mp # 200 add ld64  wp # 112 add ld64  # 0 permute_heads_f32
+  mp # 208 add ld64  wp # 120 add ld64  # 0 permute_heads_f32
+  wp # 104 add ld64 # 0 rope_bhtd_inplace_f32
+  wp # 112 add ld64 # 0 rope_bhtd_inplace_f32
+  mp # 48 add ld64 mp # 24 add ld64 mul wp # 56 add st64
+  # 0 w 11
+  begin r 11 wp # 56 add ld64 lt while att_fwd_one_head_f32 r 11 # 1 add w 11 repeat
+
+  mp # 192 add ld64  wp # 136 add ld64  # 1 permute_heads_f32
+  wp # 136 add ld64  ap # 224 add ld64  mp # 192 add ld64
+  mp # 64 add ld64  mp # 16 add ld64  dup  sgemm_set_mnk
+  mp # 216 add ld64  mp # 192 add ld64  mp # 216 add ld64
+  mp # 64 add ld64 mp # 16 add ld64 mul  sadd
+
+  mp # 216 add ld64  wp # 160 add ld64  wp # 144 add ld64  wp # 152 add ld64  wp # 208 add ld64  rmsnorm_fwd_f32
+  mp # 64 add ld64 w 12  mp # 16 add ld64 w 13  mp # 40 add ld64 w 14
+  r 12 r 14 mul w 15
+  wp # 208 add ld64  wp # 176 add ld64  mp # 192 add ld64  r 12 r 14 r 13 sgemm_set_mnk
+  mp # 192 add ld64  wp # 216 add ld64  r 15 srelu_u
+  wp # 216 add ld64  dup  mp # 192 add ld64  r 15 smul
+  mp # 192 add ld64  wp # 192 add ld64  mp # 200 add ld64  r 12 r 13 r 14 sgemm_set_mnk
+  mp # 216 add ld64  mp # 200 add ld64  mp # 216 add ld64  r 12 r 13 mul sadd
+)
+
+// --- Embedding Gather & Cross-Entropy Softmax (`f32` logits, `f64` loss accumulator) ---
+
+\proc embed_fwd_gather_f32 (
+  mp # 16 add ld64 # 2 shl w 2
+  mp # 160 add ld64 w 3
+  mp # 104 add ld64 w 4
+  mp # 216 add ld64 w 5
+  # 0 w 0
+  begin
+    r 0 mp # 64 add ld64 lt
+  while
+    r 3 r 0 # 1 shl add ld16 r 2 mul r 4 add
+    r 5 r 0 r 2 mul add
+    r 2 # 0 v
+    r 0 # 1 add w 0
+  repeat
+)
+
+\proc ce_loss_and_dlogits_f32 (
+  mp ld64 dup w 5 # 2 shl w 8
+  mp # 224 add ld64 w 1
+  # 0 w 0
+  begin
+    r 0 mp # 64 add ld64 lt
+  while
+    r 5 w 3 causal_sm_max_f32
+    r 6 f32_neg  wp # 224 add ld64  r 1  r 5 saxpy_s
+    r 1 r 8 add w 1
+    r 0 # 1 add w 0
+  repeat
+  // Single-pass 16-core AVX2 `sexp` over all `BT * V` (`4.19M`) shifted logits!
+  mp # 224 add ld64 dup  mp # 64 add ld64 r 5 mul  sexp_u
+
+  mp # 224 add ld64 w 1
+  mp # 168 add ld64 w 2
+  # 0 wp # 64 add st64
+  # 0 w 0
+  begin
+    r 0 mp # 64 add ld64 lt
+  while
+    r 1  wp # 224 add ld64  r 5 sdot_val f32_to_f64 w 7
+    r 2 r 0 # 1 shl add ld16 w 3
+    r 1 r 3 # 2 shl add ld32f f32_to_f64 r 7 fdiv
+    dup \f64(1e-30) f64_lt if drop \f64(1e-30) then
+    fln wp # 64 add ld64 swap fsub wp # 64 add st64
+
+    mp # 152 add ld64 r 7 fdiv f64_to_f32  r 1  dup  r 5 sscale_s
+    r 1 r 3 # 2 shl add dup ld32f f32_to_f64 mp # 152 add ld64 fsub f64_to_f32 swap st32_le
+    r 1 r 8 add w 1
+    r 0 # 1 add w 0
+  repeat
+  wp # 64 add ld64 mp # 152 add ld64 fmul mp # 176 add st64
+)
+
+// `( inputs_u16 targets_u16_or_0 -- loss_f64_or_0 )`
+\proc model_forward_f32 (
+  mp # 168 add st64  mp # 160 add st64
+  embed_fwd_gather_f32
+  # 0 wp # 72 add st64
+  begin
+    wp # 72 add ld64 mp # 8 add ld64 lt
+  while
+    wp # 72 add ld64 forward_one_layer_f32
+    wp # 72 add ld64 # 1 add wp # 72 add st64
+  repeat
+  mp # 104 add ld64  mp # 88 add ld64 mp # 16 add ld64 sub # 2 shl add
+  mp # 216 add ld64 swap  ap # 96 add ld64  ap # 104 add ld64  ap # 112 add ld64  rmsnorm_fwd_f32
+  ap # 112 add ld64  mp # 104 add ld64  mp # 224 add ld64
+  mp # 64 add ld64   mp        ld64     mp # 16 add ld64  sgemm_set_nt_mnk
+
+  mp # 168 add ld64 nonzero64 if
+    ce_loss_and_dlogits_f32
+    mp # 176 add ld64 ;
+  then
+  # 0
+)

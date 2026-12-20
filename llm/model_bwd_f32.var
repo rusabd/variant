@@ -1,0 +1,171 @@
+// llm/model_bwd_f32.var — Analytic Single-Precision (`f32`) Backward Pass for Variant Llama
+//
+// Uses `sgemm_set_nt_mnk`, `sgemm_nt_mnk`, `sgemm_tn_mnk`, `sgemm_set_tn_mnk` (zero matrix transposes!)
+// and `\proc` (zero IVT slots, no 127-byte function size limit).
+
+\include_once("model_f32.var")
+
+\proc rmsnorm_bwd_row_f32 (
+  r 0 r 2 r 8 r 6 smul
+  r 5 r 8 r 5 r 6 sadd
+  r 0 r 1 r 8 r 6 smul
+  r 8 r 2 r 6 sdot_val f32_to_f64 mp # 136 add ld64 fmul f64_neg f64_to_f32
+  r 2 r 8 r 6 saxpy_s
+  r 3 ld32f r 8 dup r 6 sscale_s
+  r 4 r 8 r 4 r 6 sadd
+  r 0 r 7 add w 0
+  r 2 r 7 add w 2
+  r 3 # 4 add w 3
+  r 4 r 7 add w 4
+)
+
+\proc rmsnorm_bwd_f32 (
+  w 5 w 4 w 3 w 2 w 1 w 0
+  mp # 16 add ld64 dup w 6 # 2 shl w 7
+  mp # 208 add ld64 w 8
+  # 0 w 9
+  begin
+    r 9 mp # 64 add ld64 lt
+  while
+    rmsnorm_bwd_row_f32
+    r 9 # 1 add w 9
+  repeat
+)
+
+\proc causal_softmax_bwd_f32 (
+  w 4 w 2 w 1
+  mp # 56 add ld64 dup w 5 # 2 shl w 8
+  # 0 w 0
+  begin
+    r 0 r 5 lt
+  while
+    r 0 # 1 add w 3
+    r 1 r 2 r 3 sdot_val f32_neg w 6
+    r 1 r 2 r 4 r 3 smul
+    r 6 r 1 r 4 r 3 saxpy_s
+    r 5 r 3 sub dup # 0 gt if
+      r 4 r 3 # 2 shl add swap szero
+    else
+      drop
+    then
+    r 1 r 8 add w 1
+    r 2 r 8 add w 2
+    r 4 r 8 add w 4
+    r 0 # 1 add w 0
+  repeat
+)
+
+\proc att_bwd_one_head_f32 (
+  att_head_offsets_f32
+  mp # 192 add ld64 r 14 add  wp # 120 add ld64 r 14 add  mp # 232 add ld64  r 12 r 12 r 13 sgemm_set_nt_mnk
+  wp # 128 add ld64 wp # 48 add ld64 add  mp # 192 add ld64 r 14 add  ap # 152 add ld64 r 14 add  r 12 r 13 r 12 sgemm_set_tn_mnk
+  wp # 128 add ld64 wp # 48 add ld64 add  mp # 232 add ld64  mp # 240 add ld64  causal_softmax_bwd_f32
+  mp # 128 add ld64  mp # 240 add ld64  mp # 232 add ld64  r 15 sscale_s
+  mp # 232 add ld64  wp # 112 add ld64 r 14 add  ap # 136 add ld64 r 14 add  r 12 r 13 r 12 sgemm_set_mnk
+  mp # 232 add ld64  wp # 104 add ld64 r 14 add  ap # 144 add ld64 r 14 add  r 12 r 13 r 12 sgemm_set_tn_mnk
+)
+
+\proc set_lin_args_f32 (
+  wp # 56 add st64  wp # 48 add st64  wp # 40 add st64
+  wp # 32 add st64  wp # 24 add st64  wp # 16 add st64
+  wp # 8  add st64  wp        st64
+)
+
+\proc linear_bwd_set_f32 (
+  wp # 16 add ld64  wp # 8  add ld64  wp # 24 add ld64
+  wp # 40 add ld64  wp # 56 add ld64  wp # 48 add ld64  sgemm_set_nt_mnk
+  wp        ld64    wp # 16 add ld64  wp # 32 add ld64
+  wp # 56 add ld64  wp # 48 add ld64  wp # 40 add ld64  sgemm_tn_mnk
+)
+
+\proc linear_bwd_acc_f32 (
+  wp # 16 add ld64  wp # 8  add ld64  wp # 24 add ld64
+  wp # 40 add ld64  wp # 56 add ld64  wp # 48 add ld64  sgemm_nt_mnk
+  wp        ld64    wp # 16 add ld64  wp # 32 add ld64
+  wp # 56 add ld64  wp # 48 add ld64  wp # 40 add ld64  sgemm_tn_mnk
+)
+
+\proc backward_one_layer_f32 (
+  set_layer_ptrs_f32
+  mp # 64 add ld64 w 12  mp # 16 add ld64 w 13  mp # 40 add ld64 w 14
+  r 12 r 14 mul w 15
+  wp # 216 add ld64  dup  mp # 192 add ld64  r 15 smul
+  mp # 192 add ld64  wp # 192 add ld64  ap # 120 add ld64  mp # 200 add ld64  wp # 200 add ld64
+  r 12 r 13 r 14 set_lin_args_f32 linear_bwd_set_f32
+  mp # 200 add ld64  wp # 216 add ld64  mp # 192 add ld64  r 15 smul
+  \f32(2.0) mp # 192 add ld64 dup r 15 sscale_s
+
+  wp # 208 add ld64  wp # 176 add ld64  mp # 192 add ld64  ap # 128 add ld64  wp # 184 add ld64
+  r 12 r 14 r 13 set_lin_args_f32 linear_bwd_set_f32
+  ap # 128 add ld64  wp # 160 add ld64  wp # 144 add ld64  wp # 152 add ld64
+  ap # 120 add ld64  wp # 168 add ld64  rmsnorm_bwd_f32
+
+  wp # 136 add ld64  ap # 224 add ld64  ap # 120 add ld64  ap # 128 add ld64  ap # 232 add ld64
+  mp # 64 add ld64  mp # 16 add ld64  dup  set_lin_args_f32 linear_bwd_set_f32
+  ap # 128 add ld64  mp # 192 add ld64  # 0 permute_heads_f32
+  mp # 48 add ld64 mp # 24 add ld64 mul wp # 56 add st64
+  # 0 w 11
+  begin
+    r 11 wp # 56 add ld64 lt
+  while
+    att_bwd_one_head_f32
+    r 11 # 1 add w 11
+  repeat
+
+  ap # 136 add ld64 # 1 rope_bhtd_inplace_f32
+  ap # 144 add ld64 # 1 rope_bhtd_inplace_f32
+  ap # 136 add ld64  mp # 192 add ld64  # 1 permute_heads_f32
+  ap # 144 add ld64  mp # 200 add ld64  # 1 permute_heads_f32
+  ap # 152 add ld64  mp # 208 add ld64  # 1 permute_heads_f32
+
+  wp # 96 add ld64  ap # 176 add ld64  mp # 192 add ld64  ap # 128 add ld64  ap # 184 add ld64
+  mp # 64 add ld64  mp # 16 add ld64  dup  set_lin_args_f32 linear_bwd_set_f32
+  wp # 96 add ld64  ap # 192 add ld64  mp # 200 add ld64  ap # 128 add ld64  ap # 200 add ld64
+  mp # 64 add ld64  mp # 16 add ld64  dup  set_lin_args_f32 linear_bwd_acc_f32
+  wp # 96 add ld64  ap # 208 add ld64  mp # 208 add ld64  ap # 128 add ld64  ap # 216 add ld64
+  mp # 64 add ld64  mp # 16 add ld64  dup  set_lin_args_f32 linear_bwd_acc_f32
+  ap # 128 add ld64  ap # 160 add ld64  wp # 80 add ld64  wp # 88 add ld64
+  ap # 120 add ld64  ap # 168 add ld64  rmsnorm_bwd_f32
+)
+
+\proc embed_bwd_scatter_f32 (
+  mp # 16 add ld64 dup w 1 # 2 shl w 2
+  mp # 160 add ld64 w 3
+  mp # 112 add ld64 w 4
+  ap # 120 add ld64 w 5
+  # 0 w 0
+  begin
+    r 0 mp # 64 add ld64 lt
+  while
+    r 3 r 0 # 1 shl add ld16 r 2 mul r 4 add
+    dup  r 5 r 0 r 2 mul add  rot  r 1 sadd
+    r 0 # 1 add w 0
+  repeat
+)
+
+\proc model_backward_f32 (
+  mp # 112 add ld64  mp # 88 add ld64  szero
+  mp # 224 add ld64  mp # 104 add ld64  ap # 128 add ld64
+  mp # 64 add ld64   mp # 16 add ld64   mp        ld64  sgemm_set_mnk
+  mp # 224 add ld64  ap # 112 add ld64  mp # 112 add ld64
+  mp        ld64     mp # 16 add ld64   mp # 64 add ld64  sgemm_tn_mnk
+
+  ap # 120 add ld64  mp # 64 add ld64 mp # 16 add ld64 mul  szero
+  mp # 88 add ld64 mp # 16 add ld64 sub # 2 shl w 1
+  ap # 128 add ld64
+  mp # 104 add ld64 r 1 add
+  ap # 96  add ld64
+  ap # 104 add ld64
+  ap # 120 add ld64
+  mp # 112 add ld64 r 1 add
+  rmsnorm_bwd_f32
+
+  mp # 8 add ld64 wp # 72 add st64
+  begin
+    wp # 72 add ld64 # 0 gt
+  while
+    wp # 72 add ld64 # 1 sub dup wp # 72 add st64
+    backward_one_layer_f32
+  repeat
+  embed_bwd_scatter_f32
+)

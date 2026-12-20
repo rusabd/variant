@@ -65,18 +65,15 @@ j {->alg_hooks1}
   $ # {$ - 1 - fn_frcp}  - # 'O' k
 
 j {->alg_hooks2}
-:fn_rsqnr  dup dup fmul m3_get fmul \f64(1.5) swap fsub fmul ;
-:fn_frsq   dup \f64(0.5) fmul m3_set # 1 shr L {{0x7fffffffffffffff}} and L {{0x5fe6eb50c7b537a9}} swap sub P P P P P ;
+:fn_frsq   m0_set hp # 128 add # 0 hp # 128 add # 1 vrsqrt m0_get ;
 :fn_fsqrt  dup # 0 f64_gt if dup Q fmul else drop # 0 then ;
 :alg_hooks2
-  $ # {$ - 1 - fn_rsqnr} - # 'P' k
   $ # {$ - 1 - fn_frsq}  - # 'Q' k
   $ # {$ - 1 - fn_fsqrt} - # 'R' k
 
 \macro frcp_nr   ( E )
 \macro frcp      ( O )
 \macro fdiv      ( frcp fmul )
-\macro frsqrt_nr ( P )
 \macro frsqrt    ( Q )
 \macro fsqrt     ( R )
 
@@ -234,44 +231,9 @@ j {->alg_hooks2}
 
 // --- Vectorized & Matrix Tensor Primitives (preserve r0..r15 when noted; use scratch) ---
 
-// Fast vectorized `dst[i] = 1.0 / sqrt(src[i])` over `len` f64 elements!
-// Uses fast JIT bit-magic seed loop + 4 AVX2/16-core `PRIM_VEC` Newton-Raphson passes!
-// Stack: `( src dst tmp1 len -- )` (clobbers s0..s4; preserves r0..r15!)
-\word vrsqrt_seed_loop (
-  s0_get w 0
-  s1_get w 1
-  s3_get # 3 shl s0_get add w 2
-  begin
-    r 0 r 2 lt
-  while
-    r 0 ld64 # 1 shr L {{0x7fffffffffffffff}} and
-    L {{0x5fe6eb50c7b537a9}} swap sub
-    r 1 st64
-    r 0 # 8 add w 0
-    r 1 # 8 add w 1
-  repeat
-)
-
-// One vectorized NR pass: `dst = dst * (1.5 - 0.5 * src * dst * dst)`
-// `s0=src, s1=dst, s2=tmp1, s3=len`
-\word vrsqrt_vec_nr (
-  s1_get dup s2_get s3_get vmul                  // tmp1 = dst * dst
-  s2_get s0_get s2_get s3_get vmul               // tmp1 = src * dst^2
-  s2_get s1_get s2_get s3_get vmul               // tmp1 = src * dst^3
-  \f64(1.5) s1_get dup s3_get vscale_s           // dst  = 1.5 * dst
-  \f64(-0.5) s2_get s1_get s3_get vaxpy_s        // dst += -0.5 * src * dst^3
-)
-
-// `( src dst tmp1 len -- )` : 16-core AVX2 vectorized `1/sqrt(src[0..len))` (preserves r0..r15!)
-\word vrsqrt_f64 (
-  s3_set s2_set s1_set s0_set
-  r 0 m6_set  r 1 m7_set  r 2 s4_set
-  vrsqrt_seed_loop
-  m6_get w 0  m7_get w 1  s4_get w 2
-  vrsqrt_vec_nr
-  vrsqrt_vec_nr
-  vrsqrt_vec_nr
-  vrsqrt_vec_nr
+// `( src dst tmp1 len -- )` : single-pass 16-core AVX2+FMA `1/sqrt(src[0..len))` (preserves r0..r15!)
+\macro vrsqrt_f64 (
+  swap drop vrsqrt_u
 )
 
 // Matrix transpose: `src[rows, cols] -> dst[cols, rows]` (`f64`, preserves r0..r15!)

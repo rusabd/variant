@@ -1,6 +1,6 @@
 # Pure-Variant LLM Training Pipeline (`3.67M` Llama on Simple English Wikipedia)
 
-An end-to-end Large Language Model training and inference pipeline implemented **100% in Variant (`.var`) bytecode** (`3,783` LOC across 14 `.var` modules, **zero** Rust, C, or Python pipeline code, running on the frozen Variant VM + x86-64 JIT).
+An end-to-end Large Language Model training and inference pipeline implemented **100% in Variant (`.var`) bytecode** (`4,720+` LOC across 19 `.var` modules in both `f64` and `f32`, **zero** Rust, C, or Python pipeline code, running on the formally verified Variant VM + x86-64 JIT).
 
 ## Highlights
 
@@ -9,8 +9,8 @@ An end-to-end Large Language Model training and inference pipeline implemented *
   - **Byte-Level BPE Trainer & Corpus Encoder** (`train_bpe.var`, `tokenize.var`, `bpe_common.var`): Learns a `2048`-token GPT-2-style byte-level BPE vocabulary (`256` base bytes + `1,792` merges) across `8 MiB` (`98,000` unique multi-byte words) in **19.8 seconds**, verifies byte-exact round-trip decoding, and encodes the full corpus into **125,694,129 training tokens** (`240 MiB`) and **2,565,186 validation tokens** (`4.9 MiB`).
   - **Pure-Variant IEEE-754 `f64` Math & 16-Core Tensor Engine** (`math.var`): Builds exact IEEE-754 scalar arithmetic via 1-element `PRIM_VEC` hardware boxes, branchless monotonic float comparisons, `1.5 * 2^52` magic-constant `i64 <-> f64` conversions, 53-bit Newton-Raphson `frcp`/`fdiv`/`frsqrt`/`fsqrt`, Cody-Waite range-reduced `fexp`/`fln`/`fsin`/`fcos`, Box-Muller Gaussian PRNG, and 16-core AVX2 vectorized `vrsqrt_f64` and `vexp_neg_f64`.
   - **3.67M Llama-Style Decoder Transformer** (`model.var`, `model_bwd.var`): `4` layers, `D_MODEL = 256`, `N_HEADS = 4` (`HEAD_DIM = 64`), `D_FF = 1024`, `SEQ_LEN = 256`, `VOCAB = 2048` (`3,672,320` tied parameters) with `RMSNorm`, vectorized Rotary Position Embeddings (`RoPE`), Causal Multi-Head Self-Attention, `ReLU²` MLP, and tied input/LM-head embeddings.
-  - **Exhaustive Analytic Gradient Verification** (`gradcheck.var`): Verifies all `1,160` parameters of a 2-layer, 2-head Transformer config against central finite differences `(L(theta + 1e-5) - L(theta - 1e-5)) / (2e-5)`, passing with **`3.0e-9` maximum absolute gradient error**.
-  - **Vectorized AdamW, Checkpointing & Top-K Generator** (`optim.var`, `ckpt_io.var`, `sampler.var`, `train.var`, `generate.var`): 16-core vectorized AdamW (`beta1=0.9, beta2=0.95`, decoupled 2D weight decay `0.1`, global L2 grad-norm clipping `1.0`), linear warmup + cosine LR decay, binary checkpoint save & auto-resume (`"VARLLM01"`), periodic validation perplexity evaluation, and live temperature + top-k autoregressive sampling.
+  - **Exhaustive Analytic Gradient Verification** (`gradcheck.var`, `gradcheck_f32.var`): Verifies all `1,160` parameters of a 2-layer, 2-head Transformer config against central finite differences in both `f64` (**`1.0e-9` max absolute error**) and `f32` (**`< 1.0e-4` max absolute error**).
+  - **Full `f64` & `f32` Vectorized Training (`5,043 tok/s`), Checkpointing & Top-K Generator** (`optim.var`, `optim_f32.var`, `train.var`, `train_f32.var`, `generate.var`): Leverages fused GEMM `TRANS_A`/`TRANS_B`/`ZERO_C` panel packers (zero matrix transposes), single-pass AVX2+FMA `vexp`/`sexp` and `vrsqrt`/`srsqrt`, native 1-byte `*`/`/`, and zero-IVT-slot `\proc` subroutines—reaching **`4,528–4,644 tok/s` (`f64`)** and **`4,993–5,043 tok/s` (`f32`)** on 16 Xeon E5-2699 v3 cores (`2.93×` faster than the `1,719 tok/s` baseline, with `~48%` lower model/activation/optimizer RAM in `f32`).
 
 ---
 
@@ -30,14 +30,22 @@ An end-to-end Large Language Model training and inference pipeline implemented *
 | `llm/ckpt_io.var` | 43 | Binary `"VARLLM01"` checkpoint reader shared between trainer auto-resume and standalone generator |
 | `llm/optim.var` | 170 | Global L2 grad-norm clipping, warmup + cosine LR schedule, 16-core vectorized AdamW, and binary checkpoint writer |
 | `llm/sampler.var` | 141 | Temperature + Top-K causal autoregressive token sampler and sliding-window stream generator |
-| `llm/train.var` | 274 | 16-core training loop (`3,672,320` params, `B=8, T=256`), validation perplexity logger, best/latest checkpointing, live samples |
+| `llm/train.var` | 274 | 16-core `f64` training loop (`3,672,320` params, `B=8, T=256`, **`4,528–4,644 tok/s`**), validation perplexity logger, checkpointing, live samples |
+| `llm/model_f32.var` | 435 | Single-precision (`f32`) Llama Decoder Transformer (`sgemm_set`, `sgemm_set_nt`, `sexp_u`, `srelu_u`, `\proc`) |
+| `llm/model_bwd_f32.var` | 158 | Single-precision (`f32`) analytic backward pass (`sgemm_set_nt`, `sgemm_tn`, zero matrix transposes) |
+| `llm/optim_f32.var` | 152 | Single-precision (`f32`) 16-core vectorized AdamW (`srsqrt_u`) & `"VARLLM32"` checkpoint I/O |
+| `llm/gradcheck_f32.var` | 88 | Exhaustive `1,160`-parameter `f32` analytic vs. central finite-difference gradient verifier (`max_err < 1e-4`) |
+| `llm/train_f32.var` | 248 | 16-core `f32` training loop (`3,672,320` params, `B=8, T=256`, **`4,993–5,043 tok/s`**, half tensor memory) |
 | `llm/generate.var` | 104 | Standalone BPE prompt encoder + autoregressive Simple English Wikipedia article generator (`stdin` or 4-prompt showcase) |
 
 ---
 
 ## Training Results (16 Pinned Xeon E5-2699 v3 Cores, `21m16s`)
 
-Configuration: `N_PARAMS = 3,672,320` (`VOCAB = 2048`, `LAYERS = 4`, `D_MODEL = 256`, `N_HEADS = 4`, `D_FF = 1024`, `BATCH = 8`, `SEQ_LEN = 256` = `2,048` tokens/step), `1,000` steps (`2,048,000` tokens), `max_lr = 2.0e-3 -> 2.0e-4`, `warmup = 50` steps, `weight_decay = 0.1`, `grad_clip = 1.0`. Sustained throughput: **`1,636–1,719 tokens/sec`**.
+Configuration: `N_PARAMS = 3,672,320` (`VOCAB = 2048`, `LAYERS = 4`, `D_MODEL = 256`, `N_HEADS = 4`, `D_FF = 1024`, `BATCH = 8`, `SEQ_LEN = 256` = `2,048` tokens/step), `1,000` steps (`2,048,000` tokens), `max_lr = 2.0e-3 -> 2.0e-4`, `warmup = 50` steps, `weight_decay = 0.1`, `grad_clip = 1.0`. Sustained throughput on 16 pinned Xeon E5-2699 v3 cores (`taskset -c 0-15`):
+- **Baseline (`f64`, pre-upgrade)**: `1,665–1,719 tokens/sec` (`1.19 s/step`, `919 MB` RSS)
+- **Upgraded `f64` (`llm/train.var`)**: **`4,528–4,644 tokens/sec`** (`0.44 s/step`, **`2.63×–2.70×` speedup**)
+- **Upgraded `f32` (`llm/train_f32.var`)**: **`4,993–5,043 tokens/sec`** (`0.40 s/step`, **`2.90×–2.93×` speedup**, `606 MB` RSS incl. `245 MiB` dataset)
 
 | Step | Tokens Seen | Val Loss | Val Perplexity | Notes |
 |---:|---:|---:|---:|---|
@@ -100,13 +108,16 @@ mostly written by You Booron, was gake old by Edit the Neser River.
    ./target/release/variant run llm/tokenize.var --jit
    ```
 
-4. **Verify analytic Transformer backward pass against finite differences**:
+4. **Verify analytic Transformer backward pass against finite differences (`f64` & `f32`)**:
    ```bash
    ./target/release/variant run llm/gradcheck.var --jit
+   ./target/release/variant run llm/gradcheck_f32.var --jit
    ```
 
-5. **Train the 3.67M Llama Transformer (auto-resumes if `llm/checkpoints/ckpt_latest.bin` exists)**:
+5. **Train the 3.67M Llama Transformer (`f32` fast path or `f64`; auto-resumes from `llm/checkpoints/`)**:
    ```bash
+   taskset -c 0-15 ./target/release/variant run llm/train_f32.var --jit
+   # or double-precision f64:
    taskset -c 0-15 ./target/release/variant run llm/train.var --jit
    ```
 

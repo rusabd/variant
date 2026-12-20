@@ -1,0 +1,146 @@
+// llm/optim_f32.var — 16-Core Vectorized Single-Precision (`f32`) AdamW, Cosine LR, Clipping & Checkpointing
+//
+// Uses `sdot_val`, `sscale_s`, `saxpy_s`, `smul`, `sadd`, and single-pass AVX2 `srsqrt_u`,
+// cutting optimizer state memory in half (`4` bytes/param).
+
+\include_once("model_f32.var")
+
+\proc op ( hp L {{1600}} add )
+
+\proc fill_const_f32 (
+  // `( ptr count val_f32 -- )`
+  op # 144 add st64  w 1  w 0
+  # 0 w 2
+  begin
+    r 2 r 1 lt
+  while
+    op # 144 add ld64  r 0 r 2 # 2 shl add  st32_le
+    r 2 # 1 add w 2
+  repeat
+)
+
+\proc zero_layer_rms_wd_f32 (
+  mp ld64 mp # 16 add ld64 mul
+  r 3 mp # 96 add ld64 mul add # 2 shl op # 32 add ld64 add
+  dup mp # 16 add ld64 szero
+  mp # 16 add ld64 dup mul # 2 shl mp # 16 add ld64 add # 2 shl add
+  mp # 16 add ld64 szero
+)
+
+\proc optim_init_f32 (
+  mp # 88 add ld64 dup # 2 shl op # 152 add st64
+  op # 152 add ld64 # 64 add # 3 ~ dup op        st64 over szero
+  op # 152 add ld64 # 64 add # 3 ~ dup op # 8  add st64 over szero
+  op # 152 add ld64 # 64 add # 3 ~ op # 16 add st64
+  op # 152 add ld64 # 64 add # 3 ~ op # 24 add st64
+  op # 152 add ld64 # 64 add # 3 ~ dup op # 32 add st64 over \f32(1.0) fill_const_f32
+  op # 152 add ld64 # 64 add # 3 ~ dup op # 136 add st64 swap \f32(1e-16) fill_const_f32
+
+  # 0 w 3
+  begin r 3 mp # 8 add ld64 lt while zero_layer_rms_wd_f32 r 3 # 1 add w 3 repeat
+  op # 32 add ld64  mp # 88 add ld64 mp # 16 add ld64 sub # 2 shl add
+  mp # 16 add ld64 szero
+
+  # 0 op # 40 add st64
+  f1 op # 96  add st64
+  f1 op # 104 add st64
+  \f64(999.0) op # 128 add st64
+)
+
+\proc optim_compute_lr_f32 (
+  op # 40 add ld64 dup op # 56 add ld64 gt not if
+    i64_to_f64 op # 64 add ld64 fmul
+    op # 56 add ld64 i64_to_f64 fdiv
+    op # 112 add st64 ;
+  then
+  dup op # 48 add ld64 lt not if
+    drop op # 72 add ld64 op # 112 add st64 ;
+  then
+  op # 56 add ld64 sub i64_to_f64
+  op # 48 add ld64 op # 56 add ld64 sub i64_to_f64 fdiv
+  \f64(3.141592653589793) fmul fcos f1 fadd \f64(0.5) fmul
+  op # 64 add ld64 op # 72 add ld64 fsub fmul
+  op # 72 add ld64 fadd
+  op # 112 add st64
+)
+
+\proc optim_clip_grads_f32 (
+  mp # 112 add ld64 dup mp # 88 add ld64 sdot_val f32_to_f64 fsqrt
+  dup op # 120 add st64
+  dup op # 88 add ld64 f64_gt if
+    op # 88 add ld64 swap fdiv f64_to_f32
+    mp # 112 add ld64 dup mp # 88 add ld64 sscale_s
+  else
+    drop
+  then
+)
+
+\proc optim_step_f32 (
+  op # 40 add ld64 # 1 add op # 40 add st64
+  optim_clip_grads_f32
+  optim_compute_lr_f32
+
+  mp # 88 add ld64 w 0
+  \f32(0.9)  op       ld64 dup r 0 sscale_s
+  \f32(0.1)  mp # 112 add ld64  op ld64  r 0 saxpy_s
+  mp # 112 add ld64 dup  op # 16 add ld64  r 0 smul
+  \f32(0.95) op # 8 add ld64 dup r 0 sscale_s
+  \f32(0.05) op # 16 add ld64  op # 8 add ld64  r 0 saxpy_s
+
+  op # 24 add ld64 w 1
+  op # 96  add ld64 \f64(0.9)  fmul dup op # 96  add st64 f1 swap fsub frcp op # 160 add st64
+  op # 104 add ld64 \f64(0.95) fmul dup op # 104 add st64 f1 swap fsub frcp f64_to_f32
+  op # 8 add ld64  r 1  r 0 sscale_s
+  r 1  op # 136 add ld64  r 1  r 0 sadd
+  r 1  op # 16 add ld64  r 0 srsqrt_u
+
+  mp # 104 add ld64  op # 32 add ld64  op # 24 add ld64  r 0 smul
+  op # 112 add ld64 op # 80 add ld64 fmul f64_neg f64_to_f32
+  op # 24 add ld64  mp # 104 add ld64  r 0 saxpy_s
+
+  op ld64  op # 16 add ld64  op # 24 add ld64  r 0 smul
+  op # 112 add ld64 op # 160 add ld64 fmul f64_neg f64_to_f32
+  op # 24 add ld64  mp # 104 add ld64  r 0 saxpy_s
+)
+
+// --- Binary Checkpoint Save & Load (`"VARLLM32"`) ---
+
+\proc ckpt_save_f32 (
+  open_wo dup # 0 lt if drop ; then
+  w 4
+  L {{0x5641524c4c4d3332}} op # 192 add st64
+  op # 40  add ld64 op # 200 add st64
+  op # 128 add ld64 op # 208 add st64
+  op # 96  add ld64 op # 216 add st64
+  op # 104 add ld64 op # 224 add st64
+  mp # 88  add ld64 op # 232 add st64
+  hp # 192 add ld64 op # 240 add st64
+  mp       ld64     op # 248 add st64
+  mp # 88 add ld64 # 2 shl w 5
+  r 4  op # 192 add  # 64 write_full
+  r 4  mp # 104 add ld64  r 5 write_full
+  r 4  op       ld64      r 5 write_full
+  r 4  op # 8   add ld64  r 5 write_full
+  r 4 close_fd
+)
+
+\proc ckpt_load_f32 (
+  open_ro dup # 0 lt if drop FALSE ; then
+  w 4
+  r 4  op # 192 add  # 64 read_full # 64 byte_eq not if r 4 close_fd FALSE ; then
+  op # 192 add ld64 L {{0x5641524c4c4d3332}} eq64 not if r 4 close_fd FALSE ; then
+  op # 232 add ld64 mp # 88 add ld64 eq64 not if r 4 close_fd FALSE ; then
+  op # 200 add ld64 op # 40  add st64
+  op # 208 add ld64 op # 128 add st64
+  op # 216 add ld64 op # 96  add st64
+  op # 224 add ld64 op # 104 add st64
+  op # 240 add ld64 hp # 192 add st64
+  mp # 88 add ld64 # 2 shl w 5
+  r 4  mp # 104 add ld64  r 5 read_full drop
+  op ld64 nonzero64 if
+    r 4  op ld64          r 5 read_full drop
+    r 4  op # 8 add ld64  r 5 read_full drop
+  then
+  r 4 close_fd
+  TRUE
+)

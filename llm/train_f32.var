@@ -1,0 +1,249 @@
+// llm/train_f32.var — Pure-Variant Single-Precision (`f32`) 3.67M Llama Trainer on Simple Wikipedia
+//
+// Identical 3.67M-parameter Llama architecture & hyperparameters to `llm/train.var`:
+//   `VOCAB=2048, LAYERS=4, D_MODEL=256, N_HEADS=4, HEAD_DIM=64, D_FF=1024, SEQ_LEN=256, BATCH=8`
+//   (`3,672,320` tied parameters, `2,048` tokens/step, ~205 MiB total footprint).
+// Uses 16-core AVX2+FMA3 `sgemm` (`6x16` micro-kernel with fused `TRANS_A`/`TRANS_B`/`ZERO_C`),
+// single-pass `sexp`/`srsqrt`, native `*`/`/`, and zero-IVT-slot `\proc` subroutines.
+
+\include_once("model_f32.var")
+\include_once("model_bwd_f32.var")
+\include_once("optim_f32.var")
+
+\macro bp_v ( hp L {{256}} add )
+\proc bpe_load_decoder (
+  L {{76864}} # 3 ~ bp_v st64
+  S {bv_e - bv_s} :bv_s "llm/data/bpe_vocab.bin\0" :bv_e drop open_ro
+  dup # 0 lt if
+    S {be_e - be_s} :be_s "error: cannot open llm/data/bpe_vocab.bin\n" :be_e print_str
+    # 1 # 0 ~
+  then
+  dup bp_v ld64 L {{76824}} read_full drop
+  close_fd
+)
+\macro bpe_decode_tok (
+  dup bp_v ld64 L {{11288}} add swap # 5 shl add
+  swap bp_v ld64 L {{7192}} add swap # 1 shl add ld16
+)
+\macro bpe_print_tok ( bpe_decode_tok print_str )
+
+// Autoregressive Top-K Sampler over `f32` final-row logits (converts `V` logits to `f64` scratch)
+\include_once("sampler.var")
+
+\proc generate_stream_f32 (
+  sb w 10
+  r 10 # 104 add st64
+  r 10 # 96  add st64
+  r 10 # 88  add st64
+  r 10 # 80  add st64
+  r 10 # 72  add st64
+  mp # 48 add ld64 r 10 # 112 add st64
+  mp # 56 add ld64 r 10 # 120 add st64
+
+  # 0 w 11
+  begin
+    r 11 sb # 88 add ld64 lt
+  while
+    r 11 tor
+    gen_window_setup
+    # 1 r 3 model_set_batch_seq
+    r 4 # 0 model_forward_f32 drop
+    sb w 10
+    // Convert `f32` row `T-1` of `mp+224` (`V` floats) into `mp+184` (`f64` scratch) for `sample_next_token`
+    mp # 224 add ld64  r 10 # 128 add ld64 # 1 sub mp ld64 mul # 2 shl add w 0
+    mp # 184 add ld64 L {{65536}} add dup w 1
+    # 0 w 2
+    begin
+      r 2 mp ld64 lt
+    while
+      r 0 r 2 # 2 shl add ld32f f32_to_f64
+      r 1 r 2 # 3 shl add st64
+      r 2 # 1 add w 2
+    repeat
+    r 10 # 96 add ld64  r 10 # 104 add ld64  sample_next_token
+    dup gen_append_tok
+    bpe_print_tok
+    fromr # 1 add w 11
+  repeat
+
+  sb w 10
+  r 10 # 112 add ld64  r 10 # 120 add ld64  model_set_batch_seq
+  sb # 80 add ld64
+)
+
+\proc trp ( hp L {{2048}} add )
+
+\proc load_tok_split (
+  open_ro dup # 0 lt if
+    S {te_e - te_s} :te_s "error: cannot open tokenized data split\n" :te_e print_str
+    # 1 # 0 ~
+  then
+  w 3
+  r 3 file_size_fd w 4
+  r 4 # 64 add # 3 ~ w 5
+  r 3 r 5 r 4 read_full drop
+  r 3 close_fd
+  r 5  r 4 # 1 shr
+)
+
+\proc sample_train_batch (
+  mp # 56 add ld64 dup w 1 # 1 shl w 2
+  trp # 8 add ld64 r 1 sub # 2 sub w 3
+  # 0 w 0
+  begin
+    r 0 mp # 48 add ld64 lt
+  while
+    rng_u64 r 3 umod # 1 shl trp ld64 add w 4
+    r 0 r 2 mul w 5
+    r 4         trp # 32 add ld64 r 5 add  r 2 # 0 v
+    r 4 # 2 add trp # 40 add ld64 r 5 add  r 2 # 0 v
+    r 0 # 1 add w 0
+  repeat
+)
+
+\proc fill_val_batch (
+  mp # 56 add ld64 dup w 1 # 1 shl w 2
+  trp # 24 add ld64 L {{80}} udiv w 3
+  # 0 w 0
+  begin
+    r 0 mp # 48 add ld64 lt
+  while
+    r 6 mp # 48 add ld64 mul r 0 add r 3 mul # 1 shl trp # 16 add ld64 add w 4
+    r 0 r 2 mul w 5
+    r 4         trp # 32 add ld64 r 5 add  r 2 # 0 v
+    r 4 # 2 add trp # 40 add ld64 r 5 add  r 2 # 0 v
+    r 0 # 1 add w 0
+  repeat
+)
+
+\proc eval_val_loss_f32 (
+  # 0 trp # 96  add st64
+  # 0 trp # 104 add st64
+  begin
+    trp # 104 add ld64 # 8 lt
+  while
+    trp # 104 add ld64 w 6
+    fill_val_batch
+    trp # 32 add ld64  trp # 40 add ld64  model_forward_f32
+    trp # 96 add ld64 fadd trp # 96 add st64
+    trp # 104 add ld64 # 1 add trp # 104 add st64
+  repeat
+  trp # 96 add ld64 \f64(0.125) fmul
+)
+
+\proc train_one_step_f32 (
+  sample_train_batch
+  trp # 32 add ld64  trp # 40 add ld64  model_forward_f32 drop
+  model_backward_f32
+  optim_step_f32
+
+  trp # 64 add ld64 # 1 add trp # 64 add st64
+  op # 40 add ld64 trp # 80 add ld64 umod # 1 lt if
+    S {l1e - l1s} :l1s "[step " :l1e print_str
+    op # 40 add ld64 print_i64
+    # '/' print_char
+    op # 48 add ld64 print_i64
+    S {l2e - l2s} :l2s "] loss=" :l2e print_str
+    mp # 176 add ld64 print_f64
+    S {l3e - l3s} :l3s " ppl=" :l3e print_str
+    mp # 176 add ld64 fexp print_f64
+    S {l4e - l4s} :l4s " lr=" :l4e print_str
+    op # 112 add ld64 print_f64
+    S {l5e - l5s} :l5s " gnorm=" :l5e print_str
+    op # 120 add ld64 print_f64
+    clock_ms trp # 56 add ld64 sub dup # 1 lt if drop # 1 then w 6
+    S {l6e - l6s} :l6s " tok/s=" :l6e print_str
+    trp # 64 add ld64 mp # 64 add ld64 mul L {{1000}} mul r 6 udiv print_i64
+    S {l7e - l7s} :l7s " elapsed_s=" :l7e print_str
+    r 6 L {{1000}} udiv print_i64
+    print_nl
+  then
+  op # 40 add ld64 trp # 88 add ld64 umod # 1 lt if
+    eval_val_loss_f32 dup trp # 112 add st64
+    S {v1e - v1s} :v1s ">>> [eval step " :v1e print_str
+    op # 40 add ld64 print_i64
+    S {v2e - v2s} :v2s "] val_loss=" :v2e print_str
+    dup print_f64
+    S {v3e - v3s} :v3s " val_ppl=" :v3e print_str
+    fexp print_f64 print_nl
+    trp # 112 add ld64 op # 128 add ld64 f64_lt if
+      trp # 112 add ld64 op # 128 add st64
+      S {ck2e - ck2s} :ck2s "llm/checkpoints/ckpt_f32_best.bin\0" :ck2e drop ckpt_save_f32
+      S {nb_e - nb_s} :nb_s "  [ckpt] saved best f32 checkpoint\n" :nb_e print_str
+    then
+    S {ck1e - ck1s} :ck1s "llm/checkpoints/ckpt_f32_latest.bin\0" :ck1e drop ckpt_save_f32
+    S {sp1e - sp1s} :sp1s "  [sample] # April  April" :sp1e print_str
+    trp ld64  trp # 48 add ld64  # 10 # 0 v
+    trp # 48 add ld64  # 5  # 40  \f64(0.8)  # 40  generate_stream_f32 drop
+    print_nl
+  then
+)
+
+// --- Main `f32` Training Entry Point ---
+L {{2048}} mp        st64
+# 4        mp # 8  add st64
+L {{256}}  mp # 16 add st64
+# 4        mp # 24 add st64
+# 64       mp # 32 add st64
+L {{1024}} mp # 40 add st64
+# 8        mp # 48 add st64
+L {{256}}  mp # 56 add st64
+
+L {{1337}} rng_seed
+bpe_load_decoder
+model_alloc_f32
+optim_init_f32
+
+L {{1000}}   op # 48 add st64
+# 50         op # 56 add st64
+\f64(0.002)  op # 64 add st64
+\f64(0.0002) op # 72 add st64
+\f64(0.1)    op # 80 add st64
+\f64(1.0)    op # 88 add st64
+# 25         trp # 80 add st64
+# 100        trp # 88 add st64
+
+S {tf_e - tf_s} :tf_s "llm/data/train_tokens.bin\0" :tf_e drop load_tok_split
+trp # 8 add st64  trp st64
+S {vf_e - vf_s} :vf_s "llm/data/val_tokens.bin\0" :vf_e drop load_tok_split
+trp # 24 add st64  trp # 16 add st64
+
+mp # 64 add ld64 # 1 shl dup # 3 ~ trp # 32 add st64
+# 3 ~ trp # 40 add st64
+L {{4096}} # 3 ~ trp # 48 add st64
+
+S {hd1e - hd1s} :hd1s "[train-f32] Variant 3.67M Llama (f32) | params=" :hd1e print_str
+mp # 88 add ld64 print_i64
+S {hd2e - hd2s} :hd2s " | train_toks=" :hd2e print_str
+trp # 8 add ld64 print_i64
+S {hd3e - hd3s} :hd3s " | val_toks=" :hd3e print_str
+trp # 24 add ld64 print_i64 print_nl
+
+S {rs_e - rs_s} :rs_s "llm/checkpoints/ckpt_f32_latest.bin\0" :rs_e drop ckpt_load_f32
+if
+  S {ar1e - ar1s} :ar1s "[train-f32] auto-resumed f32 checkpoint at step=" :ar1e print_str
+  op # 40 add ld64 print_i64
+  S {ar2e - ar2s} :ar2s " best_val_loss=" :ar2e print_str
+  op # 128 add ld64 print_f64 print_nl
+lelse
+  model_init_weights_f32
+  S {fr_e - fr_s} :fr_s "[train-f32] fresh init; step-0 eval: val_loss=" :fr_e print_str
+  eval_val_loss_f32 dup print_f64
+  S {v0_2e - v0_2s} :v0_2s " val_ppl=" :v0_2e print_str
+  fexp print_f64 print_nl
+then
+
+clock_ms trp # 56 add st64
+# 0 trp # 64 add st64
+
+begin
+  op # 40 add ld64 op # 48 add ld64 lt
+while
+  train_one_step_f32
+repeat
+
+S {fn_e - fn_s} :fn_s "[train-f32] training complete! best_val_loss=" :fn_e print_str
+op # 128 add ld64 dup print_f64
+S {fp_e - fp_s} :fp_s " best_val_ppl=" :fp_e print_str
+fexp print_f64 print_nl
+;
