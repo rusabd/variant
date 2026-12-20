@@ -40,6 +40,14 @@ pub fn eval_udivmod(a: u64, b: u64) -> (u64, u64) {
     }
 }
 
+/// Variant `|` (`PRIM_LOAD32 = 30`) / `=` (`PRIM_STORE32 = 31`) 32-bit value truncation and
+/// zero-extension model: storing a 64-bit value as 4 little-endian bytes and loading 4 bytes
+/// with zero-extension (`mov ebp, [rax]`) yields the lower 32 bits (`val & 0xFFFF_FFFF`).
+#[inline(always)]
+pub fn eval_u32_zero_ext(val: u64) -> u64 {
+    val & 0xFFFF_FFFF
+}
+
 /// Variant `>` primitive: unified arithmetic-right / logical-left shift.
 ///
 /// - `n >= 0`: arithmetic right shift by `min(n, 63)`.
@@ -235,6 +243,8 @@ mod tests {
             for n in 0u8..64 {
                 assert_eq!(eval_shl_from_shift(a, n), a << (n as u32));
             }
+            assert_eq!(eval_u32_zero_ext(a), (a as u32) as u64);
+            assert_eq!(eval_u32_zero_ext(eval_u32_zero_ext(a)), eval_u32_zero_ext(a));
         }
         for cnt in 0u8..=255 {
             let (gs, ge) = eval_countdown_a_guest(cnt);

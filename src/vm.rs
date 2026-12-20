@@ -4,16 +4,16 @@ use variant_core::alu::{eval_mul, eval_shift, eval_udivmod};
 use variant_core::viral::{CopyDir, overlap_copy_dir, viral_copy_xor_slice, viral_xor_inplace};
 pub use variant_core::{
     DEFAULT_OPS, HW_REG_COUNT, NUM_REGS, PRIM_AND, PRIM_CTX, PRIM_DROP, PRIM_DUP, PRIM_FROM_R,
-    PRIM_HERE, PRIM_HOOK, PRIM_JUMP, PRIM_LIMIT, PRIM_LIT8, PRIM_LOAD8, PRIM_LOAD64, PRIM_MUL,
-    PRIM_MUTATE, PRIM_NOP, PRIM_OVER, PRIM_POKE, PRIM_REG_GET, PRIM_REG_PUT, PRIM_RET, PRIM_SHIFT,
-    PRIM_STORE8, PRIM_STORE64, PRIM_SUB, PRIM_SWAP, PRIM_SYS, PRIM_TO_R, PRIM_UDIVMOD, PRIM_VEC,
-    PRIM_VIRAL, PRIM_XOR, REG_INDEX_MASK, is_primitive_entry,
+    PRIM_HERE, PRIM_HOOK, PRIM_JUMP, PRIM_LIMIT, PRIM_LIT8, PRIM_LOAD8, PRIM_LOAD32, PRIM_LOAD64,
+    PRIM_MUL, PRIM_MUTATE, PRIM_NOP, PRIM_OVER, PRIM_POKE, PRIM_REG_GET, PRIM_REG_PUT, PRIM_RET,
+    PRIM_SHIFT, PRIM_STORE8, PRIM_STORE32, PRIM_STORE64, PRIM_SUB, PRIM_SWAP, PRIM_SYS, PRIM_TO_R,
+    PRIM_UDIVMOD, PRIM_VEC, PRIM_VIRAL, PRIM_XOR, REG_INDEX_MASK, is_primitive_entry,
 };
 
-pub const PRIM_NAMES: [&str; 30] = [
+pub const PRIM_NAMES: [&str; 32] = [
     "NOP", "LIT8", "SUB", "XOR", "AND", "SHIFT", "LOAD8", "STORE8", "LOAD64", "STORE64", "HERE",
     "CTX", "MUTATE", "VIRAL", "JUMP", "RET", "DUP", "SWAP", "DROP", "SYS", "HOOK", "REG_GET",
-    "REG_PUT", "OVER", "POKE", "TO_R", "FROM_R", "VEC", "MUL", "UDIVMOD",
+    "REG_PUT", "OVER", "POKE", "TO_R", "FROM_R", "VEC", "MUL", "UDIVMOD", "LOAD32", "STORE32",
 ];
 
 const STACK_WORDS: usize = 8192;
@@ -516,6 +516,21 @@ impl Vm {
                             *sp = r;
                         }
                     }
+                    PRIM_LOAD32 => {
+                        if sp == dstack_empty {
+                            sync_back!();
+                            return HaltReason::StackUnderflow;
+                        }
+                        unsafe {
+                            let addr = *sp;
+                            *sp = (addr as *const u32).read_unaligned() as u64;
+                        }
+                    }
+                    PRIM_STORE32 => {
+                        let addr = pop!();
+                        let val = pop!();
+                        unsafe { (addr as *mut u32).write_unaligned(val as u32) };
+                    }
                     _ => {}
                 }
             } else {
@@ -789,6 +804,16 @@ impl Vm {
                         let (q, r) = eval_udivmod(a, b);
                         push!(q);
                         push!(r);
+                    }
+                    PRIM_LOAD32 => {
+                        let addr = pop!();
+                        let val = unsafe { (addr as *const u32).read_unaligned() } as u64;
+                        push!(val);
+                    }
+                    PRIM_STORE32 => {
+                        let addr = pop!();
+                        let val = pop!();
+                        unsafe { (addr as *mut u32).write_unaligned(val as u32) };
                     }
                     _ => {}
                 }

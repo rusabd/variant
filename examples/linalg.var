@@ -19,16 +19,11 @@
 \macro f32_abs ( L {{0x7fffffff}} and )               // ( x -- |x| )
 \macro f64_get ( # 3 shl add ld64 )                   // ( base idx -- f64 )
 \macro f64_set ( # 3 shl add st64 )                   // ( val base idx -- )
-\macro f32_get ( # 2 shl add ld64 L {{0xffffffff}} and ) // ( base idx -- f32 )
+\macro f32_get ( # 2 shl add ld32 )                   // ( base idx -- f32 )
 
 // ( val addr -- ) : store 32-bit little-endian value without touching adjacent 4 bytes
-\word st32_le (
-  over # 255 and over st8
-  over # 8 shr # 255 and over # 1 add st8
-  over # 16 shr # 255 and over # 2 add st8
-  swap # 24 shr # 255 and swap # 3 add st8
-)
-\macro f32_set ( # 2 shl add st32_le )                // ( val base idx -- )
+\word st32_le ( st32 )
+\macro f32_set ( # 2 shl add st32 )                   // ( val base idx -- )
 
 // Unary 3-arg `( src dst len -- )` shorthands (insert dummy `b = 0` automatically)
 \macro vrelu_u  ( tor # 0 swap fromr vrelu )
@@ -37,6 +32,10 @@
 \macro sexp_u   ( tor # 0 swap fromr sexp )
 \macro vrsqrt_u ( tor # 0 swap fromr vrsqrt )
 \macro srsqrt_u ( tor # 0 swap fromr srsqrt )
+\macro vsum_u   ( tor # 0 swap fromr vsum )
+\macro vmax_u   ( tor # 0 swap fromr vmax )
+\macro ssum_u   ( tor # 0 swap fromr ssum )
+\macro smax_u   ( tor # 0 swap fromr smax )
 
 // --- Dimension packing & GEMM / GEMV shorthand ---
 \macro pack_dims        ( # 40 shl swap # 20 shl add add ) // ( M N K -- packed )
@@ -94,7 +93,35 @@
   heap
   heap # 16 add ld64
   sdot
-  heap ld64 L {{0xffffffff}} and
+  heap ld32
+)
+
+// ( ptr len -- f64 ) : sum of `len` f64 elements returning f64 bits on the stack
+\word vsum_val (
+  heap # 16 add st64
+  # 0 heap heap # 16 add ld64 vsum
+  heap ld64
+)
+
+// ( ptr len -- f64 ) : max of `len` f64 elements returning f64 bits on the stack (-inf if len == 0)
+\word vmax_val (
+  heap # 16 add st64
+  # 0 heap heap # 16 add ld64 vmax
+  heap ld64
+)
+
+// ( ptr len -- f32 ) : sum of `len` f32 elements returning zero-extended f32 bits on the stack
+\word ssum_val (
+  heap # 16 add st64
+  # 0 heap heap # 16 add ld64 ssum
+  heap ld32
+)
+
+// ( ptr len -- f32 ) : max of `len` f32 elements returning zero-extended f32 bits on the stack (-inf if len == 0)
+\word smax_val (
+  heap # 16 add st64
+  # 0 heap heap # 16 add ld64 smax
+  heap ld32
 )
 
 // ( alpha_f64 src dst len -- ) : dst[i] = alpha * src[i]
@@ -201,4 +228,180 @@
 // ( A B C c_len dims -- ) : C = A * B (single-pass beta=0 overwrite via `dgemm_set`)
 \word dgemm_eq (
   swap drop dgemm_set
+)
+
+// ============================================================================
+// Safe IEEE-754 Scalar Conversions & Uniform (0, 1) PRNG Mapping
+// (Zero IVT slots via `\proc`, use `heap + 32..63` scratch, preserve all r0..r15)
+// ============================================================================
+
+// ( u64 -- f64 ) : map arbitrary 64-bit unsigned integer uniformly into (0.0, 1.0)
+// Range is strictly `[2^-52, 1.0 - 2^-52]` for all 2^64 inputs (safe for `log(u)` & CDF sampling).
+\proc u64_to_f64_u01 (
+  # 12 shr L {{0x000ffffffffffffe}} and # 1 add
+  L {{0x3ff0000000000000}} add
+  heap # 40 add st64
+  \f64(-1.0) heap # 48 add st64
+  heap # 40 add heap # 48 add heap # 40 add # 1 vadd
+  heap # 40 add ld64
+)
+
+// ( f32 -- f64 ) : exact IEEE-754 single-to-double bit conversion (normals, subnormals, +-0, +-inf, NaN)
+\proc f32_to_f64 (
+  L {{0xffffffff}} and
+  dup heap # 40 add st64
+  L {{0x80000000}} and # 32 shl heap # 48 add st64
+  heap # 40 add ld64 # 23 shr # 255 and
+  dup # 0 xor # 1 sub # 63 shr if
+    drop
+    heap # 40 add ld64 L {{0x7fffff}} and
+    dup # 0 xor # 1 sub # 63 shr if
+      drop heap # 48 add ld64 ;
+    then
+    L {{0x4338000000000000}} add heap # 40 add st64
+    \f64(-6755399441055744.0) heap # 56 add st64
+    heap # 40 add heap # 56 add heap # 40 add # 1 vadd
+    L {{0x36a0000000000000}} heap # 56 add st64
+    heap # 40 add heap # 56 add heap # 40 add # 1 vmul
+    heap # 40 add ld64 heap # 48 add ld64 xor ;
+  then
+  dup # 255 xor # 1 sub # 63 shr if
+    drop
+    heap # 40 add ld64 L {{0x7fffff}} and
+    dup # 0 gt if
+      L {{0x3fffff}} and # 29 shl L {{0x7ff8000000000000}} add
+    else
+      drop L {{0x7ff0000000000000}}
+    then
+    heap # 48 add ld64 xor ;
+  then
+  L {{896}} add # 52 shl
+  heap # 40 add ld64 L {{0x7fffff}} and # 29 shl add
+  heap # 48 add ld64 xor
+)
+
+// ( f64 -- f32 ) : exact IEEE-754 round-to-nearest-even double-to-single bit conversion
+// Handles normals, mantissa-carry overflow, subnormals, underflow to +-0, +-inf, and NaN.
+\proc f64_to_f32 (
+  dup heap # 40 add st64
+  # 63 shr # 1 and # 31 shl heap # 48 add st64
+  heap # 40 add ld64 # 52 shr L {{0x7ff}} and
+  dup heap # 56 add st64
+  L {{2047}} xor # 1 sub # 63 shr if
+    heap # 40 add ld64 L {{0x000fffffffffffff}} and # 0 gt if
+      L {{0x7fc00000}}
+    else
+      L {{0x7f800000}}
+    then
+    heap # 48 add ld64 xor ;
+  then
+  heap # 56 add ld64 L {{1150}} gt if
+    L {{0x7f800000}} heap # 48 add ld64 xor ;
+  then
+  heap # 56 add ld64 L {{896}} gt if
+    heap # 40 add ld64 L {{0x000fffffffffffff}} and
+    dup # 29 shr swap L {{0x1fffffff}} and
+    dup L {{0x10000000}} gt if
+      drop # 1
+    else
+      L {{0x10000000}} xor # 1 sub # 63 shr if
+        dup # 1 and
+      else
+        # 0
+      then
+    then
+    add
+    heap # 56 add ld64 L {{896}} sub # 23 shl add
+    heap # 48 add ld64 xor ;
+  then
+  heap # 56 add ld64 L {{873}} lt if
+    heap # 48 add ld64 ;
+  then
+  heap # 40 add ld64 L {{0x000fffffffffffff}} and L {{0x0010000000000000}} add
+  heap # 40 add st64
+  L {{926}} heap # 56 add ld64 sub
+  heap # 40 add ld64 over shr
+  swap # 1 sub # 1 swap shl
+  dup heap # 56 add st64
+  # 1 shl # 1 sub heap # 40 add ld64 and
+  dup heap # 56 add ld64 gt if
+    drop # 1
+  else
+    heap # 56 add ld64 xor # 1 sub # 63 shr if
+      dup # 1 and
+    else
+      # 0
+    then
+  then
+  add heap # 48 add ld64 xor
+)
+
+// ( i64 -- f64 ) : exact IEEE-754 round-to-nearest-even signed 64-bit integer -> f64
+// Bit-exact across all 2^64 i64 inputs, including |x| >= 2^51, i64::MAX, and i64::MIN.
+\proc i64_to_f64 (
+  dup L {{0x0008000000000000}} add # 52 shr L {{0xfff}} and
+  # 0 xor # 1 sub # 63 shr if
+    L {{0x0008000000000000}} add L {{0x000fffffffffffff}} and
+    L {{0x4330000000000000}} add
+    heap # 40 add st64
+    \f64(-6755399441055744.0) heap # 48 add st64
+    heap # 40 add heap # 48 add heap # 40 add # 1 vadd
+    heap # 40 add ld64 ;
+  then
+  dup # 0 lt if
+    L {{0x8000000000000000}} heap # 56 add st64
+    neg
+  else
+    # 0 heap # 56 add st64
+  then
+  dup # 12 shr L {{0x000fffffffffffff}} and
+  L {{0x4330000000000000}} add heap # 40 add st64
+  \f64(-4503599627370496.0) heap # 48 add st64
+  heap # 40 add heap # 48 add heap # 40 add # 1 vadd
+  \f64(4096.0) heap # 48 add st64
+  heap # 40 add heap # 48 add heap # 40 add # 1 vmul
+  L {{0xfff}} and L {{0x4330000000000000}} add heap # 48 add st64
+  \f64(-4503599627370496.0) heap # 32 add st64
+  heap # 48 add heap # 32 add heap # 48 add # 1 vadd
+  heap # 40 add heap # 48 add heap # 40 add # 1 vadd
+  heap # 40 add ld64 heap # 56 add ld64 xor
+)
+
+// ( f64 -- i64 ) : IEEE-754 round-to-nearest-even f64 -> i64 across full finite range
+// Saturates to i64::MAX / i64::MIN on >= 2^63 / +-inf (and i64::MIN on NaN).
+\proc f64_round_i64 (
+  dup # 52 shr L {{0x7ff}} and
+  dup L {{1074}} lt if
+    drop
+    heap # 40 add st64
+    \f64(6755399441055744.0) heap # 48 add st64
+    heap # 40 add heap # 48 add heap # 40 add # 1 vadd
+    heap # 40 add ld64 L {{0x4338000000000000}} sub ;
+  then
+  dup L {{1086}} lt if
+    heap # 48 add st64
+    dup # 63 shr # 1 and heap # 56 add st64
+    L {{0x000fffffffffffff}} and L {{0x0010000000000000}} add
+    heap # 48 add ld64 L {{1074}} xor # 1 sub # 63 shr if
+      dup # 1 shr swap # 1 and over # 1 and and add
+    else
+      heap # 48 add ld64 L {{1075}} sub shl
+    then
+    heap # 56 add ld64 # 0 gt if neg then ;
+  then
+  L {{2047}} xor # 1 sub # 63 shr if
+    dup L {{0x000fffffffffffff}} and # 0 gt if
+      drop L {{0x8000000000000000}} ;
+    then
+    # 63 shr # 1 and # 0 gt if
+      L {{0x8000000000000000}}
+    else
+      L {{0x7fffffffffffffff}}
+    then ;
+  then
+  # 63 shr # 1 and # 0 gt if
+    L {{0x8000000000000000}}
+  else
+    L {{0x7fffffffffffffff}}
+  then
 )

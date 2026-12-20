@@ -1162,8 +1162,8 @@ theorem decode_gemm_dims_bounded (packed : Std.U64) :
 
 /-- Element byte width classification is exact under the widened 5-bit `VEC_MODE_MASK = 0x1F`
     and GEMM flags `ZERO_C (0x20) | TRANS_A (0x40) | TRANS_B (0x80)`:
-    `f64` ops (`0..=5`, `10..=11`, and `6 | gemm_flags`) -> `8`,
-    `f32` ops (`7..=8`, `12..=17`, and `9 | gemm_flags`) -> `4`,
+    `f64` ops (`0..=5`, `10..=11`, `18..=19`, and `6 | gemm_flags`) -> `8`,
+    `f32` ops (`7..=8`, `12..=17`, `20..=21`, and `9 | gemm_flags`) -> `4`,
     and `vec_is_valid_op op = ok true` holds iff `vec_elem_bytes op` returns `8` or `4`. -/
 theorem vec_elem_bytes_valid_spec (op : Std.U64) :
     (guard.vec_elem_bytes op = ok 8#u64 ∨
@@ -1179,21 +1179,29 @@ theorem vec_elem_bytes_valid_spec (op : Std.U64) :
     · simp [hc10]
     · by_cases hc11 : op = 11#u64
       · simp [hc11]
-      · by_cases hb6 : (op &&& 18446744073709551391#u64) = 6#u64
-        · simp [hc5, hc10, hc11, hb6]
-        · by_cases hc7 : op = 7#u64
-          · simp [hc7]
-          · by_cases hc8 : op = 8#u64
-            · simp [hc8]
-            · by_cases hc12 : op ≥ 12#u64
-              · by_cases hc17 : op ≤ 17#u64
-                · simp [hc5, hc10, hc11, hb6, hc7, hc8, hc12, hc17]
-                · by_cases hb9 : (op &&& 18446744073709551391#u64) = 9#u64
-                  · simp [hc5, hc10, hc11, hc7, hc8, hc12, hc17, hb9]
-                  · simp [hc5, hc10, hc11, hb6, hc7, hc8, hc12, hc17, hb9]
-              · by_cases hb9 : (op &&& 18446744073709551391#u64) = 9#u64
-                · simp [hc5, hc10, hc11, hc7, hc8, hc12, hb9]
-                · simp [hc5, hc10, hc11, hb6, hc7, hc8, hc12, hb9]
+      · by_cases hc18 : op = 18#u64
+        · simp [hc18]
+        · by_cases hc19 : op = 19#u64
+          · simp [hc19]
+          · by_cases hb6 : (op &&& 18446744073709551391#u64) = 6#u64
+            · simp [hc5, hc10, hc11, hc18, hc19, hb6]
+            · by_cases hc7 : op = 7#u64
+              · simp [hc7]
+              · by_cases hc8 : op = 8#u64
+                · simp [hc8]
+                · by_cases hc20 : op = 20#u64
+                  · simp [hc20]
+                  · by_cases hc21 : op = 21#u64
+                    · simp [hc21]
+                    · by_cases hc12 : op ≥ 12#u64
+                      · by_cases hc17 : op ≤ 17#u64
+                        · simp [hc5, hc10, hc11, hc18, hc19, hb6, hc7, hc8, hc12, hc17]
+                        · by_cases hb9 : (op &&& 18446744073709551391#u64) = 9#u64
+                          · simp [hc5, hc10, hc11, hc18, hc19, hc7, hc8, hc20, hc21, hc12, hc17, hb9]
+                          · simp [hc5, hc10, hc11, hc18, hc19, hb6, hc7, hc8, hc20, hc21, hc12, hc17, hb9]
+                      · by_cases hb9 : (op &&& 18446744073709551391#u64) = 9#u64
+                        · simp [hc5, hc10, hc11, hc18, hc19, hc7, hc8, hc20, hc21, hc12, hb9]
+                        · simp [hc5, hc10, hc11, hc18, hc19, hb6, hc7, hc8, hc20, hc21, hc12, hb9]
 
 /-! ## 12. Pure-Return `fast_block` Calling-Convention & Trampoline-Exit Gate -/
 
@@ -1324,5 +1332,40 @@ theorem eval_udivmod_euclidean_spec (a b : Std.U64) :
         simpa using hz
       rw [BitVec.lt_def, BitVec.toNat_umod]
       exact Nat.mod_lt abv.toNat hpos
+
+/-! ## 14. Core 32-Bit Load/Store (`PRIM_LOAD32 = 30`, `PRIM_STORE32 = 31`) Semantics -/
+
+/-- `PRIM_LOAD32` (`|`, 30) and `PRIM_STORE32` (`=`, 31) claim the final two built-in
+    VM primitive slots strictly below `PRIM_LIMIT = 32`. -/
+theorem prim_load32_store32_are_primitives :
+    is_primitive_entry PRIM_LOAD32 = ok true ∧
+    is_primitive_entry PRIM_STORE32 = ok true := by
+  unfold is_primitive_entry PRIM_LOAD32 PRIM_STORE32 PRIM_LIMIT
+  constructor <;> (apply congrArg ok; decide)
+
+/-- `eval_u32_zero_ext` models 32-bit store truncation (`=`) composed with 32-bit zero-extending
+    load (`|` / x86-64 `mov ebp, [rax]`): it agrees bit-for-bit with `(val.bv.setWidth 32).zeroExtend 64`,
+    bounds the result strictly below `2^32`, and is idempotent. -/
+theorem eval_u32_zero_ext_idempotent_bounds_spec (val : Std.U64) :
+    alu.eval_u32_zero_ext val = ok (⟨(val.bv.setWidth 32).zeroExtend 64⟩ : Std.U64) ∧
+    ((val.bv.setWidth 32).zeroExtend 64).toNat < 2 ^ 32 ∧
+    (do
+      let x ← alu.eval_u32_zero_ext val
+      alu.eval_u32_zero_ext x) = alu.eval_u32_zero_ext val := by
+  cases val with | mk vbv =>
+  dsimp only [UScalarTy.numBits] at vbv
+  simp only [alu.eval_u32_zero_ext, bind_ok]
+  refine ⟨?_, ?_, ?_⟩
+  · apply congrArg ok
+    apply uscalar_ext
+    change vbv &&& 4294967295#64 = (vbv.setWidth 32).zeroExtend 64
+    bv_decide
+  · have hlt : (vbv.setWidth 32).zeroExtend 64 < 4294967296#64 := by bv_decide
+    rw [BitVec.lt_def] at hlt
+    exact hlt
+  · apply congrArg ok
+    apply uscalar_ext
+    change (vbv &&& 4294967295#64) &&& 4294967295#64 = vbv &&& 4294967295#64
+    bv_decide
 
 end VariantCore.Verification

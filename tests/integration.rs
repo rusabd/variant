@@ -2076,3 +2076,568 @@ fn test_unlimited_procs_large_words_long_branches_and_include_once_jit_parity() 
     // big_loops_proc(5) -> (5+4+3+2+1 = 15) + 4*10 = 55
     assert_eq!(s_jit, vec![4, 720, 222, 111, 55]);
 }
+
+#[test]
+fn test_load32_store32_and_f32_get_exact_page_boundary_guard_page() {
+    // Regression test for the page-exact `f32_get` `PROT_NONE` guard-page crash:
+    // `L {{4096}} # 3 ~` allocates exactly 1 page (1024 `f32` elements) with a trailing
+    // `4096`B `PROT_NONE` guard page immediately at `buf + 4096`.
+    // The old `f32_get` (`# 2 shl add ld64 L {{0xffffffff}} and`) executed an 8-byte load at
+    // `buf + 4092`, crossing into `[4096..4100)` (`SIGSEGV`).
+    // Native 4-byte `PRIM_LOAD32` (`|`) and `PRIM_STORE32` (`=`) stay strictly inside `[4092..4096)`,
+    // zero-extend 32-bit reads, preserve adjacent bytes on unaligned stores, and match across
+    // `run_fast`, `run_slow`, and `JitEngine` (including hw-pinned `r0`, memory `r8`, and `heap` peepholes).
+    let src = r#"
+        \include("linalg.var")
+
+        // Inlinable leaf (< 16 ops) exercising `ld32` / `st32`
+        \word copy_u32_leaf (
+            // ( src dst -- )
+            swap ld32 swap st32
+        )
+
+        // Allocate exact 4096B page right against PROT_NONE guard page!
+        L {{4096}} # 3 ~ w 0
+
+        // 1. Write & read last f32 element (index 1023 -> byte offset 4092..4096)
+        \f32(-42.5) r 0 L {{1023}} f32_set
+        r 0 L {{1023}} f32_get
+
+        // 2. Truncate 64-bit value with upper garbage via `r i =` and zero-extend via `r i |` (both r0 & r8)
+        r 0 L {{4092}} add w 1
+        r 0 L {{4088}} add w 8
+        L {{0xdeadbeefcafebabe}} r 1 =
+        L {{0xfeedface12345678}} r 8 =
+        r 1 |
+        r 8 |
+
+        // 3. Unaligned 32-bit store/load at `buf + 3` must NOT clobber surrounding sentinel bytes!
+        L {{0xaaaaaaaa55555555}} r 0 st64
+        L {{0x11223344}} r 0 # 3 add st32
+        r 0 # 2 add ld8
+        r 0 # 3 add ld32
+        r 0 # 7 add ld8
+
+        // 4. `heap` + `heap # off +` 32-bit peepholes + leaf copy
+        L {{0x9999999987654321}} heap =
+        heap |
+        r 8 heap # 36 add copy_u32_leaf
+        heap # 36 add |
+
+        // Free exact 4096B page (`( ptr size -- ) # 4 ~`)
+        r 0 L {{4096}} # 4 ~
+        ;
+    "#;
+
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let code = assemble_str(src, Some(&base)).expect("assemble load32/store32 guard-page test");
+
+    let run = |mode: u8| -> Vec<u64> {
+        let mut vm = Vm::new();
+        if mode == 1 {
+            vm.step_limit = Some(10_000_000); // forces `run_slow`
+        }
+        let entry = vm.load_chunk(&code).expect("load");
+        let res = if mode == 2 {
+            let mut jit = JitEngine::new(&mut vm);
+            jit.run(&mut vm, entry)
+        } else {
+            vm.run_from(entry)
+        };
+        assert!(
+            matches!(res, HaltReason::Returned(_)),
+            "mode {mode} failed: {:?}",
+            res
+        );
+        vm.stack_slice().to_vec()
+    };
+
+    let s_fast = run(0);
+    let s_slow = run(1);
+    let s_jit = run(2);
+    assert_eq!(s_fast, s_slow, "interp fast vs slow mismatch");
+    assert_eq!(s_fast, s_jit, "interp vs jit mismatch");
+
+    assert_eq!(s_jit[0], (-42.5f32).to_bits() as u64);
+    assert_eq!(s_jit[1], 0xcafe_babeu64);
+    assert_eq!(s_jit[2], 0x1234_5678u64);
+    assert_eq!(s_jit[3], 0x55u64); // byte 2 untouched
+    assert_eq!(s_jit[4], 0x1122_3344u64); // unaligned u32 at +3..+7
+    assert_eq!(s_jit[5], 0xaau64); // byte 7 untouched
+    assert_eq!(s_jit[6], 0x8765_4321u64);
+    assert_eq!(s_jit[7], 0x1234_5678u64);
+}
+
+#[test]
+fn test_vec_sum_and_max_f64_f32_1t_16t_and_jit_parity() {
+    // 1. Test `VEC_F64_SUM (18)`, `VEC_F64_MAX (19)`, `VEC_F32_SUM (20)`, `VEC_F32_MAX (21)`
+    //    across 1T and 16T (`n = 100,003` >= 65,536), all-negative inputs, `n = 1`, and `n = 0`.
+    let n = 100_003usize;
+    let mut neg64: Vec<f64> = (0..n)
+        .map(|i| -1000.0 - ((i * 73 + 19) % 9973) as f64 * 0.125)
+        .collect();
+    neg64[77_777] = -3.75; // unique maximum in an all-negative vector!
+
+    let mut neg32: Vec<f32> = (0..n)
+        .map(|i| -500.0 - ((i * 31 + 11) % 4093) as f32 * 0.25)
+        .collect();
+    neg32[88_888] = -1.25; // unique maximum in an all-negative vector!
+
+    let ref_sum64: f64 = neg64.iter().copied().sum();
+    let ref_sum32: f64 = neg32.iter().map(|&x| x as f64).sum();
+
+    let mut sum64_1t = 0.0f64;
+    let mut sum32_1t = 0.0f32;
+
+    for &threads in &["1", "16"] {
+        unsafe {
+            std::env::set_var("VARIANT_THREADS", threads);
+        }
+        let mut out_sum64 = -1.0f64;
+        let mut out_max64 = 0.0f64;
+        let mut out_sum32 = -1.0f32;
+        let mut out_max32 = 0.0f32;
+        let mut empty_max64 = 0.0f64;
+        let mut empty_max32 = 0.0f32;
+        let mut empty_sum64 = 99.0f64;
+        let mut empty_sum32 = 99.0f32;
+
+        unsafe {
+            variant::vec_ops::exec_vec_op(
+                neg64.as_ptr() as u64,
+                0,
+                (&mut out_sum64 as *mut f64) as u64,
+                n as u64,
+                variant_core::VEC_F64_SUM,
+            );
+            variant::vec_ops::exec_vec_op(
+                neg64.as_ptr() as u64,
+                0,
+                (&mut out_max64 as *mut f64) as u64,
+                n as u64,
+                variant_core::VEC_F64_MAX,
+            );
+            variant::vec_ops::exec_vec_op(
+                neg32.as_ptr() as u64,
+                0,
+                (&mut out_sum32 as *mut f32) as u64,
+                n as u64,
+                variant_core::VEC_F32_SUM,
+            );
+            variant::vec_ops::exec_vec_op(
+                neg32.as_ptr() as u64,
+                0,
+                (&mut out_max32 as *mut f32) as u64,
+                n as u64,
+                variant_core::VEC_F32_MAX,
+            );
+            // Empty n == 0 identities: sum = 0.0, max = -inf
+            variant::vec_ops::exec_vec_op(
+                neg64.as_ptr() as u64,
+                0,
+                (&mut empty_max64 as *mut f64) as u64,
+                0,
+                variant_core::VEC_F64_MAX,
+            );
+            variant::vec_ops::exec_vec_op(
+                neg32.as_ptr() as u64,
+                0,
+                (&mut empty_max32 as *mut f32) as u64,
+                0,
+                variant_core::VEC_F32_MAX,
+            );
+            variant::vec_ops::exec_vec_op(
+                neg64.as_ptr() as u64,
+                0,
+                (&mut empty_sum64 as *mut f64) as u64,
+                0,
+                variant_core::VEC_F64_SUM,
+            );
+            variant::vec_ops::exec_vec_op(
+                neg32.as_ptr() as u64,
+                0,
+                (&mut empty_sum32 as *mut f32) as u64,
+                0,
+                variant_core::VEC_F32_SUM,
+            );
+        }
+
+        assert_eq!(out_max64, -3.75f64);
+        assert_eq!(out_max32, -1.25f32);
+        assert_eq!(empty_max64, f64::NEG_INFINITY);
+        assert_eq!(empty_max32, f32::NEG_INFINITY);
+        assert_eq!(empty_sum64, 0.0f64);
+        assert_eq!(empty_sum32, 0.0f32);
+        assert!((out_sum64 - ref_sum64).abs() <= 1e-6 * ref_sum64.abs());
+        assert!(((out_sum32 as f64) - ref_sum32).abs() <= 1e-4 * ref_sum32.abs());
+        if threads == "1" {
+            sum64_1t = out_sum64;
+            sum32_1t = out_sum32;
+        } else {
+            // Deterministic chunk-ordered reduction: 16T matches 1T closely and never races
+            assert!((out_sum64 - sum64_1t).abs() <= 1e-7 * sum64_1t.abs());
+            assert!((out_sum32 - sum32_1t).abs() <= 1e-4 * sum32_1t.abs());
+        }
+    }
+    unsafe {
+        std::env::remove_var("VARIANT_THREADS");
+    }
+
+    // 2. Test `.var` stdlib words `vsum_val`, `vmax_val`, `ssum_val`, `smax_val` in interp + JIT
+    //    (including short causal-softmax lengths 1, 5, 9 and all-negative vectors)
+    let src = r#"
+        \include("linalg.var")
+        \f64vec V64 ( -9.0 -2.5 -7.0 -4.0 -1.5 -8.0 -3.0 -6.0 -5.0 )
+        \f32vec V32 ( -9.0 -2.5 -7.0 -4.0 -1.5 -8.0 -3.0 -6.0 -5.0 )
+
+        V64 # 1 vmax_val
+        V64 # 5 vmax_val
+        V64 # 9 vsum_val
+        V32 # 1 smax_val
+        V32 # 5 smax_val
+        V32 # 9 ssum_val
+        V32 # 0 smax_val
+        ;
+    "#;
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let code = assemble_str(src, Some(&base)).expect("assemble vsum/vmax/ssum/smax test");
+    for use_jit in [false, true] {
+        let mut vm = Vm::new();
+        let entry = vm.load_chunk(&code).expect("load");
+        let res = if use_jit {
+            let mut jit = JitEngine::new(&mut vm);
+            jit.run(&mut vm, entry)
+        } else {
+            vm.run_from(entry)
+        };
+        assert!(matches!(res, HaltReason::Returned(_)));
+        let st = vm.stack_slice();
+        assert_eq!(f64::from_bits(st[0]), -9.0f64);
+        assert_eq!(f64::from_bits(st[1]), -1.5f64);
+        assert_eq!(f64::from_bits(st[2]), -46.0f64);
+        assert_eq!(f32::from_bits(st[3] as u32), -9.0f32);
+        assert_eq!(f32::from_bits(st[4] as u32), -1.5f32);
+        assert_eq!(f32::from_bits(st[5] as u32), -46.0f32);
+        assert_eq!(f32::from_bits(st[6] as u32), f32::NEG_INFINITY);
+    }
+}
+
+#[test]
+fn test_inline_jit_f32_and_reduction_avx2_all_tail_lengths_and_reg_preservation() {
+    // Exhaustively test inline JIT AVX2+FMA emission for:
+    //   - f32 elementwise & FMA/dot ops: `saxpy (7)`, `sdot (8)`, `sadd (12)`, `smul (13)`, `sscale (14)`, `srelu (15)`
+    //   - f64 & f32 reductions: `vsum (18)`, `vmax (19)`, `ssum (20)`, `smax (21)`
+    // across BOTH register-direct (`r 0 r 1 r 2 r 3 # <op> V`) and stack-based (`... # <op> V`)
+    // callsites, across every SIMD boundary/tail length (0, 1, 3, 4, 7, 8, 15, 16, 31, 32, 33, 63, 64, 99),
+    // AND verifying hw-pinned `r0..r3` (`R8..R11`) + live `RBP` TOS preservation!
+    let max_n = 128usize;
+    let a32: Vec<f32> = (0..max_n)
+        .map(|i| -12.5 + ((i * 29 + 5) % 97) as f32 * 0.25)
+        .collect();
+    let b32: Vec<f32> = (0..max_n)
+        .map(|i| -8.0 + ((i * 17 + 11) % 83) as f32 * 0.125)
+        .collect();
+    let neg32: Vec<f32> = (0..max_n)
+        .map(|i| -200.0 - ((i * 43 + 7) % 113) as f32 * 0.5)
+        .collect();
+    let neg64: Vec<f64> = (0..max_n)
+        .map(|i| -300.0 - ((i * 53 + 9) % 127) as f64 * 0.25)
+        .collect();
+    let alpha32: f32 = 1.75;
+
+    let src = r#"
+        \include("linalg.var")
+
+        // Pure-return fast_block exercising register-direct AND stack-based inline AVX2 ops
+        // Inputs in r0=a32, r1=b32, r2=dst32, r3=len, r4=&alpha32, r5=neg32, r6=neg64, r7=out_scalar
+        \proc run_all_inline_ops (
+            // Keep a live sentinel on TOS (`RBP`) across register-direct inline AVX2 calls!
+            L {{0x13579bdf2468ace0}}
+
+            // 1. Register-direct `sadd` (12), `smul` (13), `sscale` (14), `saxpy` (7), `srelu` (15)
+            r 0 r 1 r 2 r 3 sadd
+            r 2 r 1 r 2 r 3 smul
+            r 4 r 0 r 8 r 3 sscale
+            r 4 r 1 r 2 r 3 saxpy
+            r 8 r 1 r 9 r 3 srelu
+
+            // 2. Stack-based `sdot` (8), `ssum` (20), `smax` (21), `vsum` (18), `vmax` (19)
+            r 0 r 1 r 7 r 3 sdot
+            r 5 # 0 r 7 # 4 add r 3 ssum
+            r 5 # 0 r 7 # 8 add r 3 smax
+            r 6 # 0 r 7 # 16 add r 3 vsum
+            r 6 # 0 r 7 # 24 add r 3 vmax
+
+            // Verify r0..r3 and TOS sentinel survived untouched!
+            r 3 xor
+        )
+
+        run_all_inline_ops
+        ;
+    "#;
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let code = assemble_str(src, Some(&base)).expect("assemble inline f32 avx2 test");
+
+    for &len in &[0usize, 1, 3, 4, 7, 8, 15, 16, 31, 32, 33, 63, 64, 99] {
+        let mut dst_interp = vec![-777.0f32; max_n];
+        let mut scale_interp = vec![-777.0f32; max_n];
+        let mut relu_interp = vec![-777.0f32; max_n];
+        let mut sc_interp = [0u64; 4];
+
+        let mut dst_jit = vec![-777.0f32; max_n];
+        let mut scale_jit = vec![-777.0f32; max_n];
+        let mut relu_jit = vec![-777.0f32; max_n];
+        let mut sc_jit = [0u64; 4];
+
+        for use_jit in [false, true] {
+            let mut vm = Vm::new();
+            let entry = vm.load_chunk(&code).expect("load");
+            vm.ctx.regs[0] = a32.as_ptr() as u64;
+            vm.ctx.regs[1] = b32.as_ptr() as u64;
+            vm.ctx.regs[2] = if use_jit {
+                dst_jit.as_mut_ptr() as u64
+            } else {
+                dst_interp.as_mut_ptr() as u64
+            };
+            vm.ctx.regs[3] = len as u64;
+            vm.ctx.regs[4] = (&alpha32 as *const f32) as u64;
+            vm.ctx.regs[5] = neg32.as_ptr() as u64;
+            vm.ctx.regs[6] = neg64.as_ptr() as u64;
+            vm.ctx.regs[7] = if use_jit {
+                sc_jit.as_mut_ptr() as u64
+            } else {
+                sc_interp.as_mut_ptr() as u64
+            };
+            vm.ctx.regs[8] = if use_jit {
+                scale_jit.as_mut_ptr() as u64
+            } else {
+                scale_interp.as_mut_ptr() as u64
+            };
+            vm.ctx.regs[9] = if use_jit {
+                relu_jit.as_mut_ptr() as u64
+            } else {
+                relu_interp.as_mut_ptr() as u64
+            };
+
+            let res = if use_jit {
+                let mut jit = JitEngine::new(&mut vm);
+                jit.run(&mut vm, entry)
+            } else {
+                vm.run_from(entry)
+            };
+            assert!(matches!(res, HaltReason::Returned(_)), "len={len} jit={use_jit}");
+            assert_eq!(
+                vm.stack_slice(),
+                &[0x1357_9bdf_2468_ace0u64 ^ (len as u64)],
+                "TOS/r3 clobbered at len={len} jit={use_jit}"
+            );
+            assert_eq!(vm.ctx.regs[0], a32.as_ptr() as u64);
+            assert_eq!(vm.ctx.regs[1], b32.as_ptr() as u64);
+            assert_eq!(vm.ctx.regs[3], len as u64);
+        }
+
+        for i in 0..max_n {
+            assert!(
+                (dst_jit[i] - dst_interp[i]).abs() <= 1e-5,
+                "dst mismatch len={len} i={i}: jit={} interp={}",
+                dst_jit[i],
+                dst_interp[i]
+            );
+            assert_eq!(scale_jit[i], scale_interp[i], "sscale mismatch len={len} i={i}");
+            assert_eq!(relu_jit[i], relu_interp[i], "srelu mismatch len={len} i={i}");
+        }
+        let sc_i_32 = unsafe { std::slice::from_raw_parts(sc_interp.as_ptr() as *const f32, 3) };
+        let sc_j_32 = unsafe { std::slice::from_raw_parts(sc_jit.as_ptr() as *const f32, 3) };
+        assert!((sc_j_32[0] - sc_i_32[0]).abs() <= 1e-3, "sdot mismatch len={len}");
+        assert!((sc_j_32[1] - sc_i_32[1]).abs() <= 1e-3, "ssum mismatch len={len}");
+        assert_eq!(
+            sc_j_32[2].to_bits(),
+            sc_i_32[2].to_bits(),
+            "smax mismatch len={len}: jit={} interp={}",
+            sc_j_32[2],
+            sc_i_32[2]
+        );
+        let vsum_i = f64::from_bits(sc_interp[2]);
+        let vsum_j = f64::from_bits(sc_jit[2]);
+        let vmax_i = f64::from_bits(sc_interp[3]);
+        let vmax_j = f64::from_bits(sc_jit[3]);
+        assert!((vsum_j - vsum_i).abs() <= 1e-9, "vsum mismatch len={len}");
+        assert_eq!(
+            vmax_j.to_bits(),
+            vmax_i.to_bits(),
+            "vmax mismatch len={len}: jit={} interp={}",
+            vmax_j,
+            vmax_i
+        );
+    }
+}
+
+#[test]
+fn test_linalg_ieee754_scalar_conversions_full_range_and_u01_bounds() {
+    let src = r#"
+        \include("linalg.var")
+        // Dispatcher in r0:
+        //   0 -> u64_to_f64_u01(r1)
+        //   1 -> f32_to_f64(r1)
+        //   2 -> f64_to_f32(r1)
+        //   3 -> i64_to_f64(r1)
+        //   4 -> f64_round_i64(r1)
+        r 0 # 0 xor # 1 sub # 63 shr if r 1 u64_to_f64_u01 ; then
+        r 0 # 1 xor # 1 sub # 63 shr if r 1 f32_to_f64 ; then
+        r 0 # 2 xor # 1 sub # 63 shr if r 1 f64_to_f32 ; then
+        r 0 # 3 xor # 1 sub # 63 shr if r 1 i64_to_f64 ; then
+        r 1 f64_round_i64 ;
+    "#;
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let code = assemble_str(src, Some(&base)).expect("assemble ieee754 scalar conversions");
+
+    let eval_both = |op: u64, arg: u64| -> u64 {
+        let mut out = [0u64; 2];
+        for (idx, use_jit) in [false, true].into_iter().enumerate() {
+            let mut vm = Vm::new();
+            let entry = vm.load_chunk(&code).expect("load");
+            for r in 0..16 {
+                vm.ctx.regs[r] = 0xA5A5_0000_0000_0000u64 | (r as u64);
+            }
+            vm.ctx.regs[0] = op;
+            vm.ctx.regs[1] = arg;
+            let res = if use_jit {
+                let mut jit = JitEngine::new(&mut vm);
+                jit.run(&mut vm, entry)
+            } else {
+                vm.run_from(entry)
+            };
+            assert!(matches!(res, HaltReason::Returned(_)));
+            // Verify ALL r0..r15 registers were preserved!
+            assert_eq!(vm.ctx.regs[0], op);
+            assert_eq!(vm.ctx.regs[1], arg);
+            for r in 2..16 {
+                assert_eq!(vm.ctx.regs[r], 0xA5A5_0000_0000_0000u64 | (r as u64));
+            }
+            out[idx] = vm.stack_slice()[0];
+        }
+        assert_eq!(out[0], out[1], "interp vs jit mismatch for op={op} arg=0x{arg:x}");
+        out[1]
+    };
+
+    // 1. `u64_to_f64_u01`: strictly inside `(0.0, 1.0)` across all 64-bit extremes (no >= 2^51 overflow!)
+    for &u in &[
+        0u64,
+        1,
+        (1u64 << 51) - 1,
+        1u64 << 51,
+        1u64 << 52,
+        1u64 << 63,
+        0xDEAD_BEEF_CAFE_BABEu64,
+        u64::MAX - 1,
+        u64::MAX,
+    ] {
+        let v = f64::from_bits(eval_both(0, u));
+        assert!(v > 0.0 && v < 1.0, "u64_to_f64_u01(0x{u:x}) = {v} out of (0, 1)");
+    }
+    assert!(f64::from_bits(eval_both(0, 1u64 << 63)) >= 0.5);
+
+    // 2. `f32_to_f64` & `f64_to_f32`: normals, subnormals, +-0.0, +-inf, NaN, RNE rounding & overflow
+    let f32_samples: &[f32] = &[
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        3.1415927,
+        -42.125,
+        f32::MIN_POSITIVE,
+        f32::from_bits(1),        // smallest f32 subnormal (2^-149)
+        f32::from_bits(0x7fffff), // largest f32 subnormal
+        f32::MAX,
+        f32::MIN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    for &f in f32_samples {
+        let d_bits = eval_both(1, f.to_bits() as u64);
+        assert_eq!(d_bits, (f as f64).to_bits(), "f32_to_f64({f}) mismatch");
+        let back32 = eval_both(2, d_bits) as u32;
+        assert_eq!(back32, f.to_bits(), "f64_to_f32 round-trip({f}) mismatch");
+    }
+    assert!(f64::from_bits(eval_both(1, f32::NAN.to_bits() as u64)).is_nan());
+    assert!(f32::from_bits(eval_both(2, f64::NAN.to_bits()) as u32).is_nan());
+
+    let f64_to_f32_edges: &[f64] = &[
+        1.0 + (2.0f64).powi(-24),           // exact tie with even LSB -> 1.0f32
+        1.0 + 3.0 * (2.0f64).powi(-25),     // > tie -> 1.0 + 2^-23
+        1.0 + (2.0f64).powi(-23) + (2.0f64).powi(-24), // tie with odd LSB -> rounds up!
+        (f32::MAX as f64) * 1.0000001,      // mantissa carry overflow -> +inf
+        -(f32::MAX as f64) * 1.0000001,     // -> -inf
+        (2.0f64).powi(-150),                // subnormal tie with even 0 -> +0.0f32
+        -(2.0f64).powi(-150) * 1.01,        // > tie -> -2^-149
+        1e-300,                             // deep underflow -> +0.0f32
+        -1e-300,                            // deep underflow -> -0.0f32
+        1e300,                              // huge overflow -> +inf
+        -1e300,                             // huge overflow -> -inf
+    ];
+    for &d in f64_to_f32_edges {
+        let got = eval_both(2, d.to_bits()) as u32;
+        let want = (d as f32).to_bits();
+        assert_eq!(got, want, "f64_to_f32({d:e}) got 0x{got:08x} want 0x{want:08x}");
+    }
+
+    // 3. `i64_to_f64`: bit-exact across ALL i64 magnitudes (including >= 2^51, RNE ties, i64::MAX, i64::MIN!)
+    let i64_samples: &[i64] = &[
+        0,
+        1,
+        -1,
+        42,
+        -42,
+        (1i64 << 51) - 1,
+        -(1i64 << 51),
+        1i64 << 51,
+        (1i64 << 51) + 12345,
+        -(1i64 << 51) - 12345,
+        1i64 << 52,
+        (1i64 << 53) + 1, // RNE tie (even)
+        (1i64 << 53) + 2, // exact
+        (1i64 << 53) + 3, // RNE tie (odd -> +4)
+        -((1i64 << 53) + 3),
+        1i64 << 60,
+        -(1i64 << 60),
+        i64::MAX,
+        i64::MAX - 1,
+        i64::MIN + 1,
+        i64::MIN,
+    ];
+    for &x in i64_samples {
+        let got = eval_both(3, x as u64);
+        let want = (x as f64).to_bits();
+        assert_eq!(
+            got, want,
+            "i64_to_f64({x}) got {} (0x{got:016x}) want {} (0x{want:016x})",
+            f64::from_bits(got),
+            x as f64
+        );
+    }
+
+    // 4. `f64_round_i64`: RNE rounding + full finite range + saturation
+    let round_cases: &[(f64, i64)] = &[
+        (0.0, 0),
+        (-0.0, 0),
+        (2.5, 2),
+        (3.5, 4),
+        (-2.5, -2),
+        (-3.5, -4),
+        ((1i64 << 51) as f64 + 0.5, 1i64 << 51),
+        ((1i64 << 51) as f64 + 1.5, (1i64 << 51) + 2),
+        (-((1i64 << 51) as f64 + 1.5), -((1i64 << 51) + 2)),
+        ((1i64 << 60) as f64, 1i64 << 60),
+        (-((1i64 << 60) as f64), -(1i64 << 60)),
+        (i64::MIN as f64, i64::MIN),
+        (1e30, i64::MAX),
+        (-1e30, i64::MIN),
+        (f64::INFINITY, i64::MAX),
+        (f64::NEG_INFINITY, i64::MIN),
+        (f64::NAN, i64::MIN),
+    ];
+    for &(d, want) in round_cases {
+        let got = eval_both(4, d.to_bits()) as i64;
+        assert_eq!(got, want, "f64_round_i64({d}) got {got} want {want}");
+    }
+}

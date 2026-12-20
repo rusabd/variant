@@ -16,7 +16,7 @@
 
 ## 2. Memory Model & VM State (`VmCtx`)
 
-All addresses in Variant are **raw 64-bit host virtual addresses**. Unchecked raw loads/stores (`@`, `!`, `[`, `]`) operate directly on host memory, identical to C pointers.
+All addresses in Variant are **raw 64-bit host virtual addresses**. Unchecked raw loads/stores (`@`, `!`, `|`, `=`, `[`, `]`) operate directly on host memory, identical to C pointers.
 
 Because null-page addresses (`0x0000`) are unmapped on modern OSes, the VM exposes its control structure via the `%` (`Ctx`) primitive, which pushes `&mut VmCtx as u64`.
 
@@ -40,14 +40,14 @@ Header fields are placed at offsets `0..56` so every field offset and the `ivt` 
 ### Domain-Separated Non-Aliasing Memory Model
 
 To maximize both pure-interpreter and JIT throughput while preserving first-class self-modifying code:
-- **Pure Data Stores (`!`, `]`)**: Write directly to raw data memory (heap arena, `~` `mmap` buffers, C FFI buffers). By contract, `!` and `]` **never** alias executable code pages, `VmCtx`/IVT, VM registers, or VM stacks (`dstack`/`rstack`). In the JIT, every `!` and `]` compiles to a raw 1-instruction `mov` with **zero runtime store guards** (formally verified in Lean 4: `store_data_no_smc_guard`).
+- **Pure Data Stores (`!`, `=`, `]`)**: Write directly to raw data memory (heap arena, `~` `mmap` buffers, C FFI buffers). By contract, `!`, `=`, and `]` **never** alias executable code pages, `VmCtx`/IVT, VM registers, or VM stacks (`dstack`/`rstack`). In the JIT, every `!`, `=`, and `]` compiles to a raw 1-instruction `mov` with **zero runtime store guards** (formally verified in Lean 4: `store_data_no_smc_guard`).
 - **Explicit Viral/Meta Mutation (`m`, `q`, `v`, `k`)**: Self-modifying code and IVT hooking go through explicit primitives: `m` (IP-relative 1-byte SMC), `q` (arbitrary-address 1-byte code/meta patch), `v` (bulk viral copy/XOR), and `k` (dedicated IVT hook).
 - **Non-Aliasing VM Registers (`r <0..15>`, `w <0..15>`) & Return Stack (`t`, `f`)**: Unaddressable by `!`/`]`, allowing the pure interpreter to keep `sp`, `rp`, and `regs[0..16]` in CPU registers/L1 without per-op `VmCtx` round-trips, and allowing the JIT to globally pin `r0..r3` in x86-64 `R8..R11` across all blocks and subroutine calls.
 
 ### IVT Dispatch Semantics
 
 Every fetched opcode byte `op` (`0..255`) indexes `entry = ctx.ivt[op as usize]`:
-- **`entry < 32`**: Execute built-in core primitive `entry` directly (IDs `0..29` currently defined; `30..31` reserved as NOP).
+- **`entry < 32`**: Execute built-in core primitive `entry` directly (all 32 slots `0..=31` defined).
 - **`entry >= 32`**: Treated as a raw host code pointer (`*mut u8`). The VM pushes the current `ip` (pointing to the byte immediately after `op`) onto the Return Stack and sets `ip = entry as *mut u8`.
 
 Because valid user-space pointers on 64-bit OSes are always `>= 0x1000`, primitive IDs (`0..31`) never collide with host code pointers. All uninitialized IVT slots are initialized to `0` (`NOP`), so every byte `0x00..0xFF` is safely executable as a NOP sled or metamorphic junk padding until hooked.
@@ -60,7 +60,7 @@ Because valid user-space pointers on 64-bit OSes are always `>= 0x1000`, primiti
 
 ---
 
-## 3. Core ISA (30 Primitives)
+## 3. Core ISA (32 Primitives)
 
 All operations operate on 64-bit stack cells. `ip` is incremented past the fetched opcode byte *before* the primitive executes (so inside every primitive, `ip` points to the byte immediately following the opcode).
 
@@ -93,17 +93,19 @@ All operations operate on 64-bit stack cells. `ip` is incremented past the fetch
 | `24` | `q` | **Poke** | `( val addr -- )` | Explicit arbitrary-address code/meta byte write `*(addr as *mut u8) = val as u8` with full JIT SMC invalidation. |
 | `25` | `t` | **ToR** | `( val -- )` | Move top of data stack onto return stack (`>r`). |
 | `26` | `f` | **FromR** | `( -- val )` | Move top of return stack onto data stack (`r>`). |
-| `27` | `V` | **Vec** | `( a b dst len op -- )` | Pure-data SIMD/matrix block primitive (`op & 0x1F` in `0..17`; GEMM flags `0x20` `ZERO_C`, `0x40` `TRANS_A`, `0x80` `TRANS_B`). |
+| `27` | `V` | **Vec** | `( a b dst len op -- )` | Pure-data SIMD/matrix block primitive (`op & 0x1F` in `0..21`; GEMM flags `0x20` `ZERO_C`, `0x40` `TRANS_A`, `0x80` `TRANS_B`). |
 | `28` | `*` | **Mul** | `( a b -- a*b )` | 64-bit wrapping multiplication `a.wrapping_mul(b)`. |
 | `29` | `/` | **UDivMod** | `( a b -- quot rem )` | Total 64-bit unsigned division & remainder (`b == 0 -> (0, a)`, else `(a / b, a % b)`). |
+| `30` | `\|` | **Load32** | `( addr -- u32 )` | Raw unaligned 32-bit zero-extending read `(addr as *const u32).read_unaligned() as u64`. |
+| `31` | `=` | **Store32** | `( val addr -- )` | Pure data unaligned 32-bit write `(addr as *mut u32).write_unaligned(val as u32)` (non-aliasing, zero JIT guards). |
 
 ### Notes on `V` (Block-Vector & Matrix Primitive)
 
 Symmetric with `v` (viral block copy-XOR), `V` provides a single minimal, pure-data (`StoreKind::Data`, zero SMC guards) vector/matrix primitive over raw Variant pointers:
-- **`op & 0x1F` (`VEC_MODE_MASK = 0x1F`, modes `0..17`)**:
-  - `f64` vector ops: `0` `vadd` (`dst = a + b`), `1` `vmul` (`dst = a * b`), `2` `vaxpy` (`dst += (*a) * b`), `3` `vdot` (`*dst = sum(a * b)`), `4` `vscale` (`dst = (*a) * b`), `5` `vrelu` (`dst = max(0, a)`), `10` `vexp` (`dst = exp(a)` via single-pass AVX2+FMA Cody-Waite range reduction), `11` `vrsqrt` (`dst = 1/sqrt(a)` via `vrsqrtps` + 3 Newton-Raphson FMA steps).
-  - `f32` vector ops: `7` `saxpy`, `8` `sdot`, `12` `sadd`, `13` `smul`, `14` `sscale`, `15` `srelu`, `16` `sexp`, `17` `srsqrt` (8× `f32`/YMM, 4×-unrolled AVX2+FMA, auto-parallelized across `ParallelPool` for `len >= 65,536`).
-  - Under `--jit` on AVX2+FMA CPUs, `# <op> V` (`0..5`) emits direct **4×-unrolled inline x86-64 AVX2+FMA machine code** for `len < 65,536`, fuses chained `vadd` + `vrelu` (`VEC_F64_ADD_RELU_FUSED = 0x100`), and dispatches `len >= 65,536` across `ParallelPool`.
+- **`op & 0x1F` (`VEC_MODE_MASK = 0x1F`, modes `0..21`)**:
+  - `f64` vector & reduction ops: `0` `vadd` (`dst = a + b`), `1` `vmul` (`dst = a * b`), `2` `vaxpy` (`dst += (*a) * b`), `3` `vdot` (`*dst = sum(a * b)`), `4` `vscale` (`dst = (*a) * b`), `5` `vrelu` (`dst = max(0, a)`), `10` `vexp` (`dst = exp(a)` via single-pass AVX2+FMA Cody-Waite range reduction), `11` `vrsqrt` (`dst = 1/sqrt(a)` via `vrsqrtps` + 3 Newton-Raphson FMA steps), `18` `vsum` (`*dst = sum(a)`), `19` `vmax` (`*dst = max(a)`, `-inf` if `len == 0`).
+  - `f32` vector & reduction ops: `7` `saxpy`, `8` `sdot`, `12` `sadd`, `13` `smul`, `14` `sscale`, `15` `srelu`, `16` `sexp`, `17` `srsqrt`, `20` `ssum`, `21` `smax` (8× `f32`/YMM, 4×-unrolled AVX2+FMA, auto-parallelized across `ParallelPool` for `len >= 65,536`).
+  - Under `--jit` on AVX2+FMA CPUs, `# <op> V` emits direct **4×-unrolled inline x86-64 AVX2+FMA machine code** (zero C-ABI call and zero `R8..R11` register spills) across both `f64` (`0..=5`, `18..=19`) and `f32` (`7..=8`, `12..=15`, `20..=21`) for `len < 65,536`, fuses chained `vadd` + `vrelu` (`VEC_F64_ADD_RELU_FUSED = 0x100`), and dispatches `len >= 65,536` across `ParallelPool`.
 - **`op & 0x1F == 6` (`f64` GEMM) & `op & 0x1F == 9` (`f32` GEMM) + Flags `0x20`/`0x40`/`0x80`**:
   - `VEC_FLAG_ZERO_C = 0x20` (`32`): overwrite mode (`C = op(A) * op(B)`, `beta = 0`: `dgemm_set = 38`, `sgemm_set = 41`) vs. accumulate (`C += op(A) * op(B)`, `beta = 1`: `6`, `9`).
   - `VEC_FLAG_TRANS_A = 0x40` (`64`) and `VEC_FLAG_TRANS_B = 0x80` (`128`): fuse `A^T` (`K×M` row-major) and/or `B^T` (`N×K` row-major) directly into the AVX2 L2/L3 panel packers (`dgemm{,_set}_{tn,nt,tt}`, `sgemm{,_set}_{tn,nt,tt}`) with zero extra memory passes and zero changes to the `6×8` / `6×16` `asm!` micro-kernels (`vec_elem_bytes_valid_spec` proven in Lean 4).
@@ -293,13 +295,13 @@ Zero external third-party Rust crates are used; the main `variant` crate depends
 ```text
 variant-core/                 // Pure safe core semantics (#![forbid(unsafe_code)]), hax-verified
   src/
-    lib.rs                    // Core primitive IDs (0..27), DEFAULT_OPS, NUM_REGS, VEC_* modes
-    alu.rs                    // Wrapping subtraction & saturated/signed shift semantics
+    lib.rs                    // Core primitive IDs (0..31), DEFAULT_OPS, NUM_REGS, VEC_* modes
+    alu.rs                    // Wrapping sub/mul, total udivmod, u32 zero-ext & shift semantics
     guard.rs                  // Domain-separated StoreKind, VmCtx layout (2240 B), GEMM dim packing
     viral.rs                  // Overlap-safe copy direction & XOR-copy / XOR-in-place semantics
     semantics.rs              // Pure stack/ALU/register model for verified JIT peephole & loop rewrites
   proofs/lean/                // Auto-extracted via `cargo hax into lean` + Lean 4 proofs
-    VariantCore/Verification/ProofObligations.lean  // 44 sorry-free theorems (`lake build`)
+    VariantCore/Verification/ProofObligations.lean  // 50 sorry-free theorems (`lake build`)
 src/
   lib.rs                      // Library exports (`asm`, `jit`, `sys`, `vec_ops`, `vm`)
   main.rs                     // CLI (`run`, `asm`, `repl`, `-e`) + persistent REPL
@@ -309,11 +311,11 @@ src/
   sys.rs                      // `~` host traps: POSIX read/write, 2 MiB THP mmap/munmap, raw syscall, dlopen/dlsym/ccall
   asm.rs                      // Two-pass `.var` byte-assembler, `\macro`/`\word`, embedded `meta_vm`
 tests/
-  integration.rs              // 28 end-to-end tests (primitives, registers, `V` AVX2/SET/fused/MT parity, linalg macros, REPL, FFI, Forth, JIT)
+  integration.rs              // 40 end-to-end tests (32 primitives, registers, `V` AVX2/f32/sum/max/MT parity, linalg & IEEE-754 helpers, REPL, FFI, Forth, JIT)
 examples/
-  std.var                     // Reusable extension hooks (`+`, `<`, `H`, `?`, `L`, `S`)
-  forth.var                   // Forth-style metaprogramming library (`if`/`else`/`then`, `begin`/`until`, etc.)
-  linalg.var                  // High-level float, vector & matrix macros/words (`vdot_val`, `dgemm_eq`, `dgemv_eq`, etc.)
+  std.var                     // Reusable extension hooks (`+`, `<`, `H`, `?`, `L`, `S`, `G`, `Z`)
+  forth.var                   // Forth-style metaprogramming library (`if`/`else`/`lelse`/`then`, `begin`/`while`/`repeat`/`until`, etc.)
+  linalg.var                  // Float, vector, matrix & IEEE-754 scalar stdlib (`vdot_val`, `smax_val`, `i64_to_f64`, `f64_to_f32`, `u64_to_f64_u01`, etc.)
   hello.var                   // Hello world via `~` write
   if_loop.var                 // Self-modifying `if` + inline mutable counter loop
   poly.var                    // Self-decrypting `\xor` payload using `v`
@@ -387,8 +389,8 @@ Activated with `--jit` (or `/jit` in REPL), executing compiled native code from 
 
 1. **Formal Verification (`variant-core` → `hax` → Lean 4)**:
    - Core semantics in `variant-core/src/` are extracted to Lean 4 via `cargo hax into lean` and checked by `lake build` in `variant-core/proofs/lean/`.
-   - **48 `sorry`-free Lean 4 theorems** (`ProofObligations.lean`) prove ALU shift saturation/bounds, 64-bit wrapping `*` commutativity/distributivity & total `/` Euclidean identity (`q * b + r = a` for all `a, b`, `b != 0 -> r < b`), `fast_blocks` 0-arg `TOS`-in-`RBP` ABI soundness, domain-separated zero-guard data stores (`store_data_no_smc_guard`), unified `VmCtx` store-guard soundness, non-aliasing register index bounds/layout/read-after-write/non-interference/fused add-sub equivalence, widened `PRIM_VEC` mode/transpose/zero-C flags & GEMM dimension packing, `v` overlap copy direction and XOR involution, and semantic equivalence of JIT peephole/unroll rewrites.
+   - **50 `sorry`-free Lean 4 theorems** (`ProofObligations.lean`) prove ALU shift saturation/bounds, 64-bit wrapping `*` commutativity/distributivity & total `/` Euclidean identity (`q * b + r = a` for all `a, b`, `b != 0 -> r < b`), 32-bit `|`/`=` truncation/zero-extension bounds & idempotence, `fast_blocks` 0-arg `TOS`-in-`RBP` ABI soundness, domain-separated zero-guard data stores (`store_data_no_smc_guard`), unified `VmCtx` store-guard soundness, non-aliasing register index bounds/layout/read-after-write/non-interference/fused add-sub equivalence, widened `PRIM_VEC` mode/reduction/transpose/zero-C flags & GEMM dimension packing, `v` overlap copy direction and XOR involution, and semantic equivalence of JIT peephole/unroll rewrites.
 2. **Unit & Integration Tests (`cargo test --workspace`)**:
-   - `variant-core` unit tests (4 tests) and `tests/integration.rs` (36 end-to-end tests) verifying all 30 primitives, non-aliasing registers (`r0..r15`), all `V` vector/matrix AVX2+FMA modes (including `ZERO_C`/`TRANS_A`/`TRANS_B` across 1T/16T `f64`/`f32`, single-pass `vexp`/`sexp`/`vrsqrt`/`srsqrt`, `f32` vector suite, JIT-fused `vadd + vrelu`, `n == 1` GEMV, and multi-threaded parity), unlimited `\proc`, `>127`B auto-upgraded branches (`if`/`lelse`/`while`/`until`), `\include_once`, `PROT_NONE` guard pages, REPL, metaprogramming, self-modifying `if`, IVT hooking, polymorphic `\xor` payloads, viral closures, raw C FFI, and interpreter-vs-JIT parity.
+   - `variant-core` unit tests (4 tests) and `tests/integration.rs` (40 end-to-end tests) verifying all 32 primitives (`|`/`=` page-exact `PROT_NONE` guard-page safety), non-aliasing registers (`r0..r15`), all `V` vector/matrix/reduction AVX2+FMA modes (including `vsum`/`vmax`/`ssum`/`smax`, inline `f32` JIT AVX2, `ZERO_C`/`TRANS_A`/`TRANS_B` across 1T/16T `f64`/`f32`, single-pass `vexp`/`sexp`/`vrsqrt`/`srsqrt`, JIT-fused `vadd + vrelu`, `n == 1` GEMV, and multi-threaded parity), full-range IEEE-754 scalar conversions (`f32 <-> f64`, `i64 <-> f64`, `u64_to_f64_u01`), unlimited `\proc`, `>127`B auto-upgraded branches (`if`/`lelse`/`while`/`until`), `\include_once`, REPL, metaprogramming, self-modifying `if`, IVT hooking, polymorphic `\xor` payloads, viral closures, raw C FFI, and interpreter-vs-JIT parity.
 3. **Interactive Course Verification (`python3 course/verify.py --solutions`)**:
    - Verifies all 8 lessons end-to-end across both interpreter and JIT modes.

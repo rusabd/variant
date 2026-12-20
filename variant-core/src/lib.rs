@@ -35,6 +35,8 @@ pub const PRIM_FROM_R: u64 = 26;
 pub const PRIM_VEC: u64 = 27;
 pub const PRIM_MUL: u64 = 28;
 pub const PRIM_UDIVMOD: u64 = 29;
+pub const PRIM_LOAD32: u64 = 30;
+pub const PRIM_STORE32: u64 = 31;
 
 pub const PRIM_LIMIT: u64 = 32;
 pub const NUM_REGS: usize = 16;
@@ -60,7 +62,11 @@ pub const VEC_F32_SCALE: u64 = 14;
 pub const VEC_F32_RELU: u64 = 15;
 pub const VEC_F32_EXP: u64 = 16;
 pub const VEC_F32_RSQRT: u64 = 17;
-pub const VEC_OP_COUNT: u64 = 18;
+pub const VEC_F64_SUM: u64 = 18;
+pub const VEC_F64_MAX: u64 = 19;
+pub const VEC_F32_SUM: u64 = 20;
+pub const VEC_F32_MAX: u64 = 21;
+pub const VEC_OP_COUNT: u64 = 22;
 pub const VEC_MODE_MASK: u64 = 0x1F;
 pub const VEC_FLAG_ZERO_C: u64 = 0x20;
 pub const VEC_FLAG_TRANS_A: u64 = 0x40;
@@ -101,6 +107,8 @@ pub const DEFAULT_OPS: &[(u8, u64)] = &[
     (b'V', PRIM_VEC),
     (b'*', PRIM_MUL),
     (b'/', PRIM_UDIVMOD),
+    (b'|', PRIM_LOAD32),
+    (b'=', PRIM_STORE32),
 ];
 
 /// Returns `true` iff an IVT entry encodes a built-in VM primitive sentinel
