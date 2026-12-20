@@ -1324,6 +1324,11 @@ impl JitEngine {
                             d += 1;
                             ip += 1;
                         }
+                        PRIM_VEC => {
+                            min_d = min_d.min(d - 5);
+                            d -= 5;
+                            ip += 1;
+                        }
                         PRIM_JUMP => {
                             if self.live_operands.contains(&(ip + 1)) {
                                 return None;

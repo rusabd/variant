@@ -1807,3 +1807,177 @@ fn test_core_mul_and_udivmod_interp_slow_and_jit_parity() {
     assert_eq!(s_jit[5], 0);
     assert_eq!(s_jit[6], 0xdead_beef_cafe_babeu64);
 }
+
+#[test]
+fn test_f32_vec_suite_and_avx2_vexp_vrsqrt_accuracy_and_mt_parity() {
+    let n = 100_003usize; // >= 65,536 (exercises 16-core ParallelPool + vector tails!)
+
+    // 1. Test `vexp` & `vrsqrt` (`f64`) + `sadd`, `smul`, `sscale`, `srelu`, `sexp`, `srsqrt` (`f32`)
+    let x64: Vec<f64> = (0..n)
+        .map(|i| -40.0 + (i as f64 / n as f64) * 80.0)
+        .collect();
+    let pos64: Vec<f64> = (0..n)
+        .map(|i| 1e-5 + ((i * 37 + 13) % 10007) as f64 * 0.01)
+        .collect();
+
+    let a32: Vec<f32> = (0..n)
+        .map(|i| -20.0 + (i as f32 / n as f32) * 40.0)
+        .collect();
+    let b32: Vec<f32> = (0..n)
+        .map(|i| ((i * 19 + 7) % 1009) as f32 * 0.01 - 5.0)
+        .collect();
+    let pos32: Vec<f32> = (0..n)
+        .map(|i| 1e-5 + ((i * 41 + 3) % 9973) as f32 * 0.01)
+        .collect();
+
+    for &threads in &["1", "16"] {
+        unsafe {
+            std::env::set_var("VARIANT_THREADS", threads);
+        }
+        let mut out_exp64 = vec![0.0f64; n];
+        let mut out_rsqrt64 = vec![0.0f64; n];
+        let mut out_add32 = vec![0.0f32; n];
+        let mut out_mul32 = vec![0.0f32; n];
+        let mut out_scale32 = vec![0.0f32; n];
+        let mut out_relu32 = vec![0.0f32; n];
+        let mut out_exp32 = vec![0.0f32; n];
+        let mut out_rsqrt32 = vec![0.0f32; n];
+        let alpha32: f32 = 2.5;
+
+        unsafe {
+            variant::vec_ops::exec_vec_op(
+                x64.as_ptr() as u64,
+                0,
+                out_exp64.as_mut_ptr() as u64,
+                n as u64,
+                variant_core::VEC_F64_EXP,
+            );
+            variant::vec_ops::exec_vec_op(
+                pos64.as_ptr() as u64,
+                0,
+                out_rsqrt64.as_mut_ptr() as u64,
+                n as u64,
+                variant_core::VEC_F64_RSQRT,
+            );
+            variant::vec_ops::exec_vec_op(
+                a32.as_ptr() as u64,
+                b32.as_ptr() as u64,
+                out_add32.as_mut_ptr() as u64,
+                n as u64,
+                variant_core::VEC_F32_ADD,
+            );
+            variant::vec_ops::exec_vec_op(
+                a32.as_ptr() as u64,
+                b32.as_ptr() as u64,
+                out_mul32.as_mut_ptr() as u64,
+                n as u64,
+                variant_core::VEC_F32_MUL,
+            );
+            variant::vec_ops::exec_vec_op(
+                (&alpha32 as *const f32) as u64,
+                b32.as_ptr() as u64,
+                out_scale32.as_mut_ptr() as u64,
+                n as u64,
+                variant_core::VEC_F32_SCALE,
+            );
+            variant::vec_ops::exec_vec_op(
+                a32.as_ptr() as u64,
+                0,
+                out_relu32.as_mut_ptr() as u64,
+                n as u64,
+                variant_core::VEC_F32_RELU,
+            );
+            variant::vec_ops::exec_vec_op(
+                a32.as_ptr() as u64,
+                0,
+                out_exp32.as_mut_ptr() as u64,
+                n as u64,
+                variant_core::VEC_F32_EXP,
+            );
+            variant::vec_ops::exec_vec_op(
+                pos32.as_ptr() as u64,
+                0,
+                out_rsqrt32.as_mut_ptr() as u64,
+                n as u64,
+                variant_core::VEC_F32_RSQRT,
+            );
+        }
+
+        for i in (0..n).step_by(31) {
+            let e64 = x64[i].exp();
+            assert!(
+                (out_exp64[i] - e64).abs() <= 1e-13 * e64.max(1e-300),
+                "vexp f64 mismatch at {i}: got {} vs {}",
+                out_exp64[i],
+                e64
+            );
+            let r64 = 1.0 / pos64[i].sqrt();
+            assert!(
+                (out_rsqrt64[i] - r64).abs() <= 1e-14 * r64,
+                "vrsqrt f64 mismatch at {i}: got {} vs {}",
+                out_rsqrt64[i],
+                r64
+            );
+            assert_eq!(out_add32[i], a32[i] + b32[i]);
+            assert_eq!(out_mul32[i], a32[i] * b32[i]);
+            assert_eq!(out_scale32[i], alpha32 * b32[i]);
+            assert_eq!(out_relu32[i], a32[i].max(0.0));
+            let e32 = a32[i].exp();
+            assert!(
+                (out_exp32[i] - e32).abs() <= 5e-6 * e32.max(1e-38),
+                "sexp f32 mismatch at {i}: got {} vs {}",
+                out_exp32[i],
+                e32
+            );
+            let r32 = 1.0 / pos32[i].sqrt();
+            assert!(
+                (out_rsqrt32[i] - r32).abs() <= 2e-6 * r32,
+                "srsqrt f32 mismatch at {i}: got {} vs {}",
+                out_rsqrt32[i],
+                r32
+            );
+        }
+    }
+    unsafe {
+        std::env::remove_var("VARIANT_THREADS");
+    }
+
+    // 2. Also verify `.var` macros (`sadd`, `smul`, `srelu_u`, `sexp_u`, `srsqrt_u`, `f32_set`, `f32_get`)
+    let src = r#"
+        \include("linalg.var")
+        \f32vec A ( -2.0 0.0 1.0 4.0 )
+        \f32vec B (  3.0 4.0 3.0 5.0 )
+        \f32zeros C ( 4 )
+        \f32zeros D ( 4 )
+        A B C # 4 sadd
+        C D # 4 srelu_u
+        \f32(9.0) D # 0 f32_set
+        D D # 4 srsqrt_u
+        D # 0 f32_get
+        D # 1 f32_get
+        D # 2 f32_get
+        ;
+    "#;
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let code = assemble_str(src, Some(&base)).expect("assemble f32 linalg test");
+    for use_jit in [false, true] {
+        let mut vm = Vm::new();
+        let entry = vm.load_chunk(&code).expect("load");
+        let res = if use_jit {
+            let mut jit = JitEngine::new(&mut vm);
+            jit.run(&mut vm, entry)
+        } else {
+            vm.run_from(entry)
+        };
+        assert!(matches!(res, HaltReason::Returned(_)));
+        let vals: Vec<f32> = vm
+            .stack_slice()
+            .iter()
+            .map(|&b| f32::from_bits(b as u32))
+            .collect();
+        // A+B = [1, 4, 4, 9] -> relu = [1, 4, 4, 9] -> D[0]=9 -> rsqrt([9, 4, 4, 9]) = [1/3, 0.5, 0.5, ...]
+        assert!((vals[0] - (1.0f32 / 3.0)).abs() < 1e-6);
+        assert!((vals[1] - 0.5f32).abs() < 1e-6);
+        assert!((vals[2] - 0.5f32).abs() < 1e-6);
+    }
+}

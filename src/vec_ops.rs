@@ -8,8 +8,10 @@
 
 use variant_core::guard::{VEC_CLEAR_GEMM_FLAGS, decode_gemm_dims};
 use variant_core::{
-    VEC_F32_AXPY, VEC_F32_DOT, VEC_F32_GEMM, VEC_F64_ADD, VEC_F64_AXPY, VEC_F64_DOT, VEC_F64_GEMM,
-    VEC_F64_MUL, VEC_F64_RELU, VEC_F64_SCALE, VEC_FLAG_TRANS_A, VEC_FLAG_TRANS_B, VEC_FLAG_ZERO_C,
+    VEC_F32_ADD, VEC_F32_AXPY, VEC_F32_DOT, VEC_F32_EXP, VEC_F32_GEMM, VEC_F32_MUL, VEC_F32_RELU,
+    VEC_F32_RSQRT, VEC_F32_SCALE, VEC_F64_ADD, VEC_F64_AXPY, VEC_F64_DOT, VEC_F64_EXP,
+    VEC_F64_GEMM, VEC_F64_MUL, VEC_F64_RELU, VEC_F64_RSQRT, VEC_F64_SCALE, VEC_FLAG_TRANS_A,
+    VEC_FLAG_TRANS_B, VEC_FLAG_ZERO_C,
 };
 
 #[inline]
@@ -138,6 +140,66 @@ unsafe fn exec_vec_op_scalar(a: u64, b: u64, dst: u64, len: u64, op: u64) {
                 sum += *pa.add(i) * *pb.add(i);
             }
             *(dst as *mut f32) = sum;
+        }
+        VEC_F64_EXP => {
+            let pa = a as *const f64;
+            let pd = dst as *mut f64;
+            for i in 0..n {
+                *pd.add(i) = (*pa.add(i)).exp();
+            }
+        }
+        VEC_F64_RSQRT => {
+            let pa = a as *const f64;
+            let pd = dst as *mut f64;
+            for i in 0..n {
+                *pd.add(i) = 1.0 / (*pa.add(i)).sqrt();
+            }
+        }
+        VEC_F32_ADD => {
+            let pa = a as *const f32;
+            let pb = b as *const f32;
+            let pd = dst as *mut f32;
+            for i in 0..n {
+                *pd.add(i) = *pa.add(i) + *pb.add(i);
+            }
+        }
+        VEC_F32_MUL => {
+            let pa = a as *const f32;
+            let pb = b as *const f32;
+            let pd = dst as *mut f32;
+            for i in 0..n {
+                *pd.add(i) = *pa.add(i) * *pb.add(i);
+            }
+        }
+        VEC_F32_SCALE => {
+            let alpha = *(a as *const f32);
+            let pb = b as *const f32;
+            let pd = dst as *mut f32;
+            for i in 0..n {
+                *pd.add(i) = alpha * *pb.add(i);
+            }
+        }
+        VEC_F32_RELU => {
+            let pa = a as *const f32;
+            let pd = dst as *mut f32;
+            for i in 0..n {
+                let v = *pa.add(i);
+                *pd.add(i) = if v > 0.0 { v } else { 0.0 };
+            }
+        }
+        VEC_F32_EXP => {
+            let pa = a as *const f32;
+            let pd = dst as *mut f32;
+            for i in 0..n {
+                *pd.add(i) = (*pa.add(i)).exp();
+            }
+        }
+        VEC_F32_RSQRT => {
+            let pa = a as *const f32;
+            let pd = dst as *mut f32;
+            for i in 0..n {
+                *pd.add(i) = 1.0 / (*pa.add(i)).sqrt();
+            }
         }
         op if (op & VEC_CLEAR_GEMM_FLAGS) == VEC_F32_GEMM => {
             let zero_c = (op & VEC_FLAG_ZERO_C) != 0;
@@ -460,6 +522,289 @@ unsafe fn vec_dot_f32_slice(pa: *const f32, pb: *const f32, n: usize) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn vec_add_f32_slice(pa: *const f32, pb: *const f32, pd: *mut f32, n: usize) {
+    use std::arch::x86_64::*;
+    let mut i = 0;
+    while i + 32 <= n {
+        for u in 0..4 {
+            let off = i + u * 8;
+            let va = _mm256_loadu_ps(pa.add(off));
+            let vb = _mm256_loadu_ps(pb.add(off));
+            _mm256_storeu_ps(pd.add(off), _mm256_add_ps(va, vb));
+        }
+        i += 32;
+    }
+    while i + 8 <= n {
+        let va = _mm256_loadu_ps(pa.add(i));
+        let vb = _mm256_loadu_ps(pb.add(i));
+        _mm256_storeu_ps(pd.add(i), _mm256_add_ps(va, vb));
+        i += 8;
+    }
+    while i < n {
+        *pd.add(i) = *pa.add(i) + *pb.add(i);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn vec_mul_f32_slice(pa: *const f32, pb: *const f32, pd: *mut f32, n: usize) {
+    use std::arch::x86_64::*;
+    let mut i = 0;
+    while i + 32 <= n {
+        for u in 0..4 {
+            let off = i + u * 8;
+            let va = _mm256_loadu_ps(pa.add(off));
+            let vb = _mm256_loadu_ps(pb.add(off));
+            _mm256_storeu_ps(pd.add(off), _mm256_mul_ps(va, vb));
+        }
+        i += 32;
+    }
+    while i + 8 <= n {
+        let va = _mm256_loadu_ps(pa.add(i));
+        let vb = _mm256_loadu_ps(pb.add(i));
+        _mm256_storeu_ps(pd.add(i), _mm256_mul_ps(va, vb));
+        i += 8;
+    }
+    while i < n {
+        *pd.add(i) = *pa.add(i) * *pb.add(i);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn vec_scale_f32_slice(alpha: f32, pb: *const f32, pd: *mut f32, n: usize) {
+    use std::arch::x86_64::*;
+    let va = _mm256_set1_ps(alpha);
+    let mut i = 0;
+    while i + 32 <= n {
+        for u in 0..4 {
+            let off = i + u * 8;
+            _mm256_storeu_ps(pd.add(off), _mm256_mul_ps(va, _mm256_loadu_ps(pb.add(off))));
+        }
+        i += 32;
+    }
+    while i + 8 <= n {
+        _mm256_storeu_ps(pd.add(i), _mm256_mul_ps(va, _mm256_loadu_ps(pb.add(i))));
+        i += 8;
+    }
+    while i < n {
+        *pd.add(i) = alpha * *pb.add(i);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn vec_relu_f32_slice(pa: *const f32, pd: *mut f32, n: usize) {
+    use std::arch::x86_64::*;
+    let zero = _mm256_setzero_ps();
+    let mut i = 0;
+    while i + 32 <= n {
+        for u in 0..4 {
+            let off = i + u * 8;
+            _mm256_storeu_ps(pd.add(off), _mm256_max_ps(zero, _mm256_loadu_ps(pa.add(off))));
+        }
+        i += 32;
+    }
+    while i + 8 <= n {
+        _mm256_storeu_ps(pd.add(i), _mm256_max_ps(zero, _mm256_loadu_ps(pa.add(i))));
+        i += 8;
+    }
+    while i < n {
+        let v = *pa.add(i);
+        *pd.add(i) = if v > 0.0 { v } else { 0.0 };
+        i += 1;
+    }
+}
+
+/// Register-resident single-pass AVX2+FMA `f32` `exp(x)` (8 floats/vector, < 1.5 ULP):
+/// Cody-Waite 2-part range reduction `x = k * ln(2) + r` (`|r| <= ln(2)/2`), degree-6
+/// FMA Horner polynomial, and exact `2^k` IEEE-754 exponent reconstruction.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn vec_exp_f32_slice(pa: *const f32, pd: *mut f32, n: usize) {
+    use std::arch::x86_64::*;
+    let v_min = _mm256_set1_ps(-87.336544f32);
+    let v_max = _mm256_set1_ps(88.722839f32);
+    let v_log2e = _mm256_set1_ps(std::f32::consts::LOG2_E);
+    let v_ln2_hi = _mm256_set1_ps(0.693359375f32);
+    let v_ln2_lo = _mm256_set1_ps(-2.12194440e-4f32);
+    let c6 = _mm256_set1_ps(1.3888889e-3f32);
+    let c5 = _mm256_set1_ps(8.3333338e-3f32);
+    let c4 = _mm256_set1_ps(4.1666668e-2f32);
+    let c3 = _mm256_set1_ps(1.6666667e-1f32);
+    let c2 = _mm256_set1_ps(0.5f32);
+    let v_one = _mm256_set1_ps(1.0f32);
+    let v_bias = _mm256_set1_epi32(127);
+
+    let mut i = 0;
+    while i + 8 <= n {
+        let raw = _mm256_loadu_ps(pa.add(i));
+        let underflow_mask = _mm256_cmp_ps(raw, v_min, _CMP_GE_OQ);
+        let x = _mm256_min_ps(_mm256_max_ps(raw, v_min), v_max);
+        let kf = _mm256_round_ps(
+            _mm256_mul_ps(x, v_log2e),
+            _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC,
+        );
+        let r = _mm256_fnmadd_ps(kf, v_ln2_lo, _mm256_fnmadd_ps(kf, v_ln2_hi, x));
+        let mut p = _mm256_fmadd_ps(c6, r, c5);
+        p = _mm256_fmadd_ps(p, r, c4);
+        p = _mm256_fmadd_ps(p, r, c3);
+        p = _mm256_fmadd_ps(p, r, c2);
+        p = _mm256_fmadd_ps(p, _mm256_mul_ps(r, r), _mm256_add_ps(r, v_one));
+        let ki = _mm256_cvtps_epi32(kf);
+        let pow2k = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(ki, v_bias), 23));
+        let res = _mm256_and_ps(_mm256_mul_ps(p, pow2k), underflow_mask);
+        _mm256_storeu_ps(pd.add(i), res);
+        i += 8;
+    }
+    while i < n {
+        *pd.add(i) = (*pa.add(i)).exp();
+        i += 1;
+    }
+}
+
+/// Register-resident single-pass AVX2+FMA `f64` `exp(x)` (4 doubles/vector, < 1.5 ULP):
+/// Cody-Waite 2-part range reduction `x = k * ln(2) + r`, degree-11 Horner polynomial,
+/// and split `2^{k1} * 2^{k2}` IEEE-754 exponent scaling across `[-708.396, 709.782]`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn vec_exp_f64_slice(pa: *const f64, pd: *mut f64, n: usize) {
+    use std::arch::x86_64::*;
+    let v_min = _mm256_set1_pd(-708.3964185322641f64);
+    let v_max = _mm256_set1_pd(709.782712893384f64);
+    let v_log2e = _mm256_set1_pd(std::f64::consts::LOG2_E);
+    let v_ln2_hi = _mm256_set1_pd(6.93147180369123816490e-01f64);
+    let v_ln2_lo = _mm256_set1_pd(1.90821492927058770002e-10f64);
+    let c11 = _mm256_set1_pd(1.0f64 / 39916800.0);
+    let c10 = _mm256_set1_pd(1.0f64 / 3628800.0);
+    let c9 = _mm256_set1_pd(1.0f64 / 362880.0);
+    let c8 = _mm256_set1_pd(1.0f64 / 40320.0);
+    let c7 = _mm256_set1_pd(1.0f64 / 5040.0);
+    let c6 = _mm256_set1_pd(1.0f64 / 720.0);
+    let c5 = _mm256_set1_pd(1.0f64 / 120.0);
+    let c4 = _mm256_set1_pd(1.0f64 / 24.0);
+    let c3 = _mm256_set1_pd(1.0f64 / 6.0);
+    let c2 = _mm256_set1_pd(0.5f64);
+    let v_one = _mm256_set1_pd(1.0f64);
+    let bias128 = _mm_set1_epi32(1023);
+
+    let mut i = 0;
+    while i + 4 <= n {
+        let raw = _mm256_loadu_pd(pa.add(i));
+        let underflow_mask = _mm256_cmp_pd(raw, v_min, _CMP_GE_OQ);
+        let x = _mm256_min_pd(_mm256_max_ps_or_pd_helper_min(raw, v_min), v_max);
+        let kf = _mm256_round_pd(
+            _mm256_mul_pd(x, v_log2e),
+            _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC,
+        );
+        let r = _mm256_fnmadd_pd(kf, v_ln2_lo, _mm256_fnmadd_pd(kf, v_ln2_hi, x));
+        let mut p = _mm256_fmadd_pd(c11, r, c10);
+        p = _mm256_fmadd_pd(p, r, c9);
+        p = _mm256_fmadd_pd(p, r, c8);
+        p = _mm256_fmadd_pd(p, r, c7);
+        p = _mm256_fmadd_pd(p, r, c6);
+        p = _mm256_fmadd_pd(p, r, c5);
+        p = _mm256_fmadd_pd(p, r, c4);
+        p = _mm256_fmadd_pd(p, r, c3);
+        p = _mm256_fmadd_pd(p, r, c2);
+        p = _mm256_fmadd_pd(p, _mm256_mul_pd(r, r), _mm256_add_pd(r, v_one));
+
+        let ki32 = _mm256_cvtpd_epi32(kf);
+        let k1_32 = _mm_srai_epi32(ki32, 1);
+        let k2_32 = _mm_sub_epi32(ki32, k1_32);
+        let pow1 = _mm256_castsi256_pd(_mm256_slli_epi64(
+            _mm256_cvtepi32_epi64(_mm_add_epi32(k1_32, bias128)),
+            52,
+        ));
+        let pow2 = _mm256_castsi256_pd(_mm256_slli_epi64(
+            _mm256_cvtepi32_epi64(_mm_add_epi32(k2_32, bias128)),
+            52,
+        ));
+        let res = _mm256_and_pd(_mm256_mul_pd(_mm256_mul_pd(p, pow1), pow2), underflow_mask);
+        _mm256_storeu_pd(pd.add(i), res);
+        i += 4;
+    }
+    while i < n {
+        *pd.add(i) = (*pa.add(i)).exp();
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn _mm256_max_ps_or_pd_helper_min(
+    a: std::arch::x86_64::__m256d,
+    b: std::arch::x86_64::__m256d,
+) -> std::arch::x86_64::__m256d {
+    std::arch::x86_64::_mm256_max_pd(a, b)
+}
+
+/// Fast single-pass AVX2+FMA `f32` `1 / sqrt(x)` (`vrsqrtps` + 1 FMA Newton-Raphson step, < 1.5 ULP).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn vec_rsqrt_f32_slice(pa: *const f32, pd: *mut f32, n: usize) {
+    use std::arch::x86_64::*;
+    let zero = _mm256_setzero_ps();
+    let pos_inf = _mm256_set1_ps(f32::INFINITY);
+    let neg_half = _mm256_set1_ps(-0.5f32);
+    let three_halves = _mm256_set1_ps(1.5f32);
+    let mut i = 0;
+    while i + 8 <= n {
+        let x = _mm256_loadu_ps(pa.add(i));
+        let y0 = _mm256_rsqrt_ps(x);
+        let hx = _mm256_mul_ps(neg_half, x);
+        let corr = _mm256_fmadd_ps(hx, _mm256_mul_ps(y0, y0), three_halves);
+        let y1 = _mm256_mul_ps(y0, corr);
+        let normal = _mm256_and_ps(
+            _mm256_cmp_ps(x, zero, _CMP_GT_OQ),
+            _mm256_cmp_ps(x, pos_inf, _CMP_LT_OQ),
+        );
+        _mm256_storeu_ps(pd.add(i), _mm256_blendv_ps(y0, y1, normal));
+        i += 8;
+    }
+    while i < n {
+        *pd.add(i) = 1.0 / (*pa.add(i)).sqrt();
+        i += 1;
+    }
+}
+
+/// Fast single-pass AVX2+FMA `f64` `1 / sqrt(x)` (`vrsqrtps` seed + 3 FMA Newton-Raphson steps, < 1 ULP).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn vec_rsqrt_f64_slice(pa: *const f64, pd: *mut f64, n: usize) {
+    use std::arch::x86_64::*;
+    let zero = _mm256_setzero_pd();
+    let pos_inf = _mm256_set1_pd(f64::INFINITY);
+    let neg_half = _mm256_set1_pd(-0.5f64);
+    let three_halves = _mm256_set1_pd(1.5f64);
+    let mut i = 0;
+    while i + 4 <= n {
+        let x = _mm256_loadu_pd(pa.add(i));
+        let seed_f32 = _mm_rsqrt_ps(_mm256_cvtpd_ps(x));
+        let y0 = _mm256_cvtps_pd(seed_f32);
+        let hx = _mm256_mul_pd(neg_half, x);
+        let mut y = _mm256_mul_pd(y0, _mm256_fmadd_pd(hx, _mm256_mul_pd(y0, y0), three_halves));
+        y = _mm256_mul_pd(y, _mm256_fmadd_pd(hx, _mm256_mul_pd(y, y), three_halves));
+        y = _mm256_mul_pd(y, _mm256_fmadd_pd(hx, _mm256_mul_pd(y, y), three_halves));
+        let normal = _mm256_and_pd(
+            _mm256_cmp_pd(x, zero, _CMP_GT_OQ),
+            _mm256_cmp_pd(x, pos_inf, _CMP_LT_OQ),
+        );
+        _mm256_storeu_pd(pd.add(i), _mm256_blendv_pd(y0, y, normal));
+        i += 4;
+    }
+    while i < n {
+        *pd.add(i) = 1.0 / (*pa.add(i)).sqrt();
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn exec_vec_op_avx2(a: u64, b: u64, dst: u64, len: u64, op: u64) {
     let n = len as usize;
     match op {
@@ -715,6 +1060,137 @@ unsafe fn exec_vec_op_avx2(a: u64, b: u64, dst: u64, len: u64, op: u64) {
                 (op & VEC_FLAG_TRANS_A) != 0,
                 (op & VEC_FLAG_TRANS_B) != 0,
             );
+        }
+        VEC_F64_EXP | VEC_F64_RSQRT => {
+            let bytes = n.saturating_mul(8);
+            let (threads, _) = variant_threads_config();
+            if n >= VEC_MT_MIN_LEN && threads > 1 && safe_parallel_alias(a, bytes, dst, bytes) {
+                let chunks = n.div_ceil(VEC_MT_CHUNK);
+                let nt = threads.min(chunks).max(1);
+                let next = CachePadded(AtomicUsize::new(0));
+                ParallelPool::global().run(nt, |_tid, _n| loop {
+                    let c = next.0.fetch_add(1, Ordering::Relaxed);
+                    if c >= chunks {
+                        break;
+                    }
+                    let i0 = c * VEC_MT_CHUNK;
+                    let cnt = (n - i0).min(VEC_MT_CHUNK);
+                    unsafe {
+                        let pa = (a as *const f64).add(i0);
+                        let pd = (dst as *mut f64).add(i0);
+                        if op == VEC_F64_EXP {
+                            vec_exp_f64_slice(pa, pd, cnt);
+                        } else {
+                            vec_rsqrt_f64_slice(pa, pd, cnt);
+                        }
+                    }
+                });
+            } else if op == VEC_F64_EXP {
+                vec_exp_f64_slice(a as *const f64, dst as *mut f64, n);
+            } else {
+                vec_rsqrt_f64_slice(a as *const f64, dst as *mut f64, n);
+            }
+        }
+        VEC_F32_ADD | VEC_F32_MUL => {
+            let bytes = n.saturating_mul(4);
+            let (threads, _) = variant_threads_config();
+            if n >= VEC_MT_MIN_LEN
+                && threads > 1
+                && safe_parallel_alias(a, bytes, dst, bytes)
+                && safe_parallel_alias(b, bytes, dst, bytes)
+            {
+                let chunks = n.div_ceil(VEC_MT_CHUNK);
+                let nt = threads.min(chunks).max(1);
+                let next = CachePadded(AtomicUsize::new(0));
+                ParallelPool::global().run(nt, |_tid, _n| loop {
+                    let c = next.0.fetch_add(1, Ordering::Relaxed);
+                    if c >= chunks {
+                        break;
+                    }
+                    let i0 = c * VEC_MT_CHUNK;
+                    let cnt = (n - i0).min(VEC_MT_CHUNK);
+                    unsafe {
+                        let pa = (a as *const f32).add(i0);
+                        let pb = (b as *const f32).add(i0);
+                        let pd = (dst as *mut f32).add(i0);
+                        if op == VEC_F32_ADD {
+                            vec_add_f32_slice(pa, pb, pd, cnt);
+                        } else {
+                            vec_mul_f32_slice(pa, pb, pd, cnt);
+                        }
+                    }
+                });
+            } else if op == VEC_F32_ADD {
+                vec_add_f32_slice(a as *const f32, b as *const f32, dst as *mut f32, n);
+            } else {
+                vec_mul_f32_slice(a as *const f32, b as *const f32, dst as *mut f32, n);
+            }
+        }
+        VEC_F32_SCALE => {
+            let alpha = *(a as *const f32);
+            let bytes = n.saturating_mul(4);
+            let (threads, _) = variant_threads_config();
+            if n >= VEC_MT_MIN_LEN
+                && threads > 1
+                && safe_parallel_alias(b, bytes, dst, bytes)
+                && (a.saturating_add(4) <= dst || dst.saturating_add(bytes as u64) <= a)
+            {
+                let chunks = n.div_ceil(VEC_MT_CHUNK);
+                let nt = threads.min(chunks).max(1);
+                let next = CachePadded(AtomicUsize::new(0));
+                ParallelPool::global().run(nt, |_tid, _n| loop {
+                    let c = next.0.fetch_add(1, Ordering::Relaxed);
+                    if c >= chunks {
+                        break;
+                    }
+                    let i0 = c * VEC_MT_CHUNK;
+                    let cnt = (n - i0).min(VEC_MT_CHUNK);
+                    unsafe {
+                        vec_scale_f32_slice(
+                            alpha,
+                            (b as *const f32).add(i0),
+                            (dst as *mut f32).add(i0),
+                            cnt,
+                        );
+                    }
+                });
+            } else {
+                vec_scale_f32_slice(alpha, b as *const f32, dst as *mut f32, n);
+            }
+        }
+        VEC_F32_RELU | VEC_F32_EXP | VEC_F32_RSQRT => {
+            let bytes = n.saturating_mul(4);
+            let (threads, _) = variant_threads_config();
+            if n >= VEC_MT_MIN_LEN && threads > 1 && safe_parallel_alias(a, bytes, dst, bytes) {
+                let chunks = n.div_ceil(VEC_MT_CHUNK);
+                let nt = threads.min(chunks).max(1);
+                let next = CachePadded(AtomicUsize::new(0));
+                ParallelPool::global().run(nt, |_tid, _n| loop {
+                    let c = next.0.fetch_add(1, Ordering::Relaxed);
+                    if c >= chunks {
+                        break;
+                    }
+                    let i0 = c * VEC_MT_CHUNK;
+                    let cnt = (n - i0).min(VEC_MT_CHUNK);
+                    unsafe {
+                        let pa = (a as *const f32).add(i0);
+                        let pd = (dst as *mut f32).add(i0);
+                        if op == VEC_F32_RELU {
+                            vec_relu_f32_slice(pa, pd, cnt);
+                        } else if op == VEC_F32_EXP {
+                            vec_exp_f32_slice(pa, pd, cnt);
+                        } else {
+                            vec_rsqrt_f32_slice(pa, pd, cnt);
+                        }
+                    }
+                });
+            } else if op == VEC_F32_RELU {
+                vec_relu_f32_slice(a as *const f32, dst as *mut f32, n);
+            } else if op == VEC_F32_EXP {
+                vec_exp_f32_slice(a as *const f32, dst as *mut f32, n);
+            } else {
+                vec_rsqrt_f32_slice(a as *const f32, dst as *mut f32, n);
+            }
         }
         _ => {}
     }

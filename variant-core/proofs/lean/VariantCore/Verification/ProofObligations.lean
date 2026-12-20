@@ -1162,8 +1162,8 @@ theorem decode_gemm_dims_bounded (packed : Std.U64) :
 
 /-- Element byte width classification is exact under the widened 5-bit `VEC_MODE_MASK = 0x1F`
     and GEMM flags `ZERO_C (0x20) | TRANS_A (0x40) | TRANS_B (0x80)`:
-    `f64` ops (`0..=5` and `6 | gemm_flags`) -> `8`,
-    `f32` ops (`7..=8` and `9 | gemm_flags`) -> `4`,
+    `f64` ops (`0..=5`, `10..=11`, and `6 | gemm_flags`) -> `8`,
+    `f32` ops (`7..=8`, `12..=17`, and `9 | gemm_flags`) -> `4`,
     and `vec_is_valid_op op = ok true` holds iff `vec_elem_bytes op` returns `8` or `4`. -/
 theorem vec_elem_bytes_valid_spec (op : Std.U64) :
     (guard.vec_elem_bytes op = ok 8#u64 ∨
@@ -1175,15 +1175,25 @@ theorem vec_elem_bytes_valid_spec (op : Std.U64) :
   simp only [guard.vec_elem_bytes, guard.vec_is_valid_op, hmask, lift, bind_ok]
   by_cases hc5 : op ≤ 5#u64
   · simp [hc5]
-  · by_cases hb6 : (op &&& 18446744073709551391#u64) = 6#u64
-    · simp [hc5, hb6]
-    · by_cases hc7 : op = 7#u64
-      · simp [hc7]
-      · by_cases hc8 : op = 8#u64
-        · simp [hc8]
-        · by_cases hb9 : (op &&& 18446744073709551391#u64) = 9#u64
-          · simp [hc5, hc7, hc8, hb9]
-          · simp [hc5, hb6, hc7, hc8, hb9]
+  · by_cases hc10 : op = 10#u64
+    · simp [hc10]
+    · by_cases hc11 : op = 11#u64
+      · simp [hc11]
+      · by_cases hb6 : (op &&& 18446744073709551391#u64) = 6#u64
+        · simp [hc5, hc10, hc11, hb6]
+        · by_cases hc7 : op = 7#u64
+          · simp [hc7]
+          · by_cases hc8 : op = 8#u64
+            · simp [hc8]
+            · by_cases hc12 : op ≥ 12#u64
+              · by_cases hc17 : op ≤ 17#u64
+                · simp [hc5, hc10, hc11, hb6, hc7, hc8, hc12, hc17]
+                · by_cases hb9 : (op &&& 18446744073709551391#u64) = 9#u64
+                  · simp [hc5, hc10, hc11, hc7, hc8, hc12, hc17, hb9]
+                  · simp [hc5, hc10, hc11, hb6, hc7, hc8, hc12, hc17, hb9]
+              · by_cases hb9 : (op &&& 18446744073709551391#u64) = 9#u64
+                · simp [hc5, hc10, hc11, hc7, hc8, hc12, hb9]
+                · simp [hc5, hc10, hc11, hb6, hc7, hc8, hc12, hb9]
 
 /-! ## 12. Pure-Return `fast_block` Calling-Convention & Trampoline-Exit Gate -/
 
