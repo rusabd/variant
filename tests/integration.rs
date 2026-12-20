@@ -1576,20 +1576,26 @@ fn test_branch_rel8_overflow_rejected_at_compile_time() {
     let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
     let body_140_nops = ". ".repeat(140);
 
-    // 1. Oversized forward `if ... then` (> 127 bytes)
-    let src_if = format!("\\include(\"forth.var\")\n# 1 # 0 gt if {} then ;", body_140_nops);
-    let err_if = assemble_str(&src_if, Some(&base)).expect_err("oversized if must fail");
+    // 1. Oversized short `else` (> 127 bytes without `lelse`) must fail with a helpful diagnostic
+    let src_else = format!(
+        "\\include(\"forth.var\")\n# 1 # 0 gt if # 1 else {} # 2 then ;",
+        body_140_nops
+    );
+    let err_else = assemble_str(&src_else, Some(&base)).expect_err("oversized short else must fail");
     assert!(
-        err_if.contains("exceeds 127-byte rel8"),
-        "unexpected error for oversized if: {err_if}"
+        err_else.contains("exceeds 127-byte rel8") && err_else.contains("lelse"),
+        "unexpected error for oversized else: {err_else}"
     );
 
-    // 2. Oversized backward `begin ... until` (> 128 bytes)
-    let src_until = format!("\\include(\"forth.var\")\nbegin {} # 0 # 1 sub until ;", body_140_nops);
-    let err_until = assemble_str(&src_until, Some(&base)).expect_err("oversized until must fail");
+    // 2. Oversized `cnt_dec_until` (> 128 bytes) must fail cleanly at compile time
+    let src_cnt = format!(
+        "\\include(\"forth.var\")\nbegin {} # 3 cnt_dec_until ;",
+        body_140_nops
+    );
+    let err_cnt = assemble_str(&src_cnt, Some(&base)).expect_err("oversized cnt_dec_until must fail");
     assert!(
-        err_until.contains("exceeds 128-byte rel8"),
-        "unexpected error for oversized until: {err_until}"
+        err_cnt.contains("exceeds 128-byte rel8"),
+        "unexpected error for oversized cnt_dec_until: {err_cnt}"
     );
 }
 
@@ -1980,4 +1986,93 @@ fn test_f32_vec_suite_and_avx2_vexp_vrsqrt_accuracy_and_mt_parity() {
         assert!((vals[1] - 0.5f32).abs() < 1e-6);
         assert!((vals[2] - 0.5f32).abs() < 1e-6);
     }
+}
+
+#[test]
+fn test_unlimited_procs_large_words_long_branches_and_include_once_jit_parity() {
+    // 1. Define 180 distinct `\proc` subroutines (> 127 IVT limit!),
+    // 2. Exercise > 250-byte `\proc` AND `\word` bodies,
+    // 3. Exercise > 200-byte `if ... then`, `if ... lelse ... then`, `begin ... while ... repeat`, and `begin ... until`,
+    // 4. Exercise recursive `\proc` (`fact_proc`) and idempotent `\include_once("linalg.var")`!
+    let mut src = String::from(
+        "\\include_once(\"linalg.var\")\n\\include_once(\"linalg.var\")\n\\include_once(\"forth.var\")\n",
+    );
+    for idx in 0..180 {
+        src.push_str(&format!("\\proc p_inc_{idx} ( # 1 add )\n"));
+    }
+    let pad220 = ". ".repeat(220);
+    src.push_str(&format!(
+        r#"
+        // Recursive \proc
+        \proc fact_proc (
+            dup # 1 gt if
+                dup # 1 sub fact_proc mul
+            else
+                drop # 1
+            then
+        )
+
+        // > 300-byte \word body + > 200-byte `if ... lelse ... then`
+        \word big_word_branch (
+            # 10 gt if
+                {pad220}
+                # 111
+            lelse
+                {pad220}
+                # 222
+            then
+        )
+
+        // > 500-byte \proc body + > 220-byte `while ... repeat` and `begin ... until`
+        \proc big_loops_proc (
+            w 0
+            # 0 w 1
+            begin
+                r 0 # 0 gt
+            while
+                {pad220}
+                r 1 r 0 add w 1
+                r 0 # 1 sub w 0
+            repeat
+            # 4 w 2
+            begin
+                {pad220}
+                r 1 # 10 add w 1
+                r 2 # 1 sub w 2
+                r 2 # 1 lt
+            until
+            r 1
+        )
+
+        # 0 p_inc_0 p_inc_42 p_inc_127 p_inc_179
+        # 6 fact_proc
+        # 5 big_word_branch
+        # 25 big_word_branch
+        # 5 big_loops_proc
+        ;
+        "#
+    ));
+
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let code = assemble_str(&src, Some(&base)).expect("assemble 180 procs + long branches");
+
+    let run = |use_jit: bool| -> Vec<u64> {
+        let mut vm = Vm::new();
+        let entry = vm.load_chunk(&code).expect("load");
+        let res = if use_jit {
+            let mut jit = JitEngine::new(&mut vm);
+            jit.run(&mut vm, entry)
+        } else {
+            vm.run_from(entry)
+        };
+        assert!(matches!(res, HaltReason::Returned(_)), "halt (jit={use_jit}): {:?}", res);
+        vm.stack_slice().to_vec()
+    };
+
+    let s_interp = run(false);
+    let s_jit = run(true);
+    assert_eq!(s_interp, s_jit, "interp vs jit mismatch on procs & long branches");
+    // 4 inc calls -> 4; 6! -> 720; big_word_branch(5) -> 222; big_word_branch(25) -> 111;
+    // big_loops_proc(5) -> (5+4+3+2+1 = 15) + 4*10 = 55
+    assert_eq!(s_jit, vec![4, 720, 222, 111, 55]);
 }

@@ -988,6 +988,64 @@ impl JitEngine {
         }
     }
 
+    /// Match `G` (`std_far_jmp`): `f d [ x # 8 <add> <add> t ;` (10 bytes).
+    fn match_std_far_jmp_routine(&self, vm: &Vm, target: u64) -> Option<u64> {
+        unsafe {
+            let p = target as *const u8;
+            if vm.ctx.ivt[*p as usize] != PRIM_FROM_R
+                || vm.ctx.ivt[*p.add(1) as usize] != PRIM_DUP
+                || vm.ctx.ivt[*p.add(2) as usize] != PRIM_LOAD64
+                || vm.ctx.ivt[*p.add(3) as usize] != PRIM_SWAP
+                || vm.ctx.ivt[*p.add(4) as usize] != PRIM_LIT8
+                || *p.add(5) != 8
+                || self.live_operands.contains(&(target + 5))
+            {
+                return None;
+            }
+            let add_t = vm.ctx.ivt[*p.add(6) as usize];
+            if add_t >= PRIM_LIMIT
+                && self.is_std_add_routine(vm, add_t)
+                && vm.ctx.ivt[*p.add(7) as usize] == add_t
+                && vm.ctx.ivt[*p.add(8) as usize] == PRIM_TO_R
+                && vm.ctx.ivt[*p.add(9) as usize] == PRIM_RET
+            {
+                Some(add_t)
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Match `Z` (`std_far_call`): `f d [ x # 8 <add> d t <add> t ;` (12 bytes).
+    fn match_std_far_call_routine(&self, vm: &Vm, target: u64) -> Option<u64> {
+        unsafe {
+            let p = target as *const u8;
+            if vm.ctx.ivt[*p as usize] != PRIM_FROM_R
+                || vm.ctx.ivt[*p.add(1) as usize] != PRIM_DUP
+                || vm.ctx.ivt[*p.add(2) as usize] != PRIM_LOAD64
+                || vm.ctx.ivt[*p.add(3) as usize] != PRIM_SWAP
+                || vm.ctx.ivt[*p.add(4) as usize] != PRIM_LIT8
+                || *p.add(5) != 8
+                || self.live_operands.contains(&(target + 5))
+            {
+                return None;
+            }
+            let add_t = vm.ctx.ivt[*p.add(6) as usize];
+            if add_t >= PRIM_LIMIT
+                && self.is_std_add_routine(vm, add_t)
+                && vm.ctx.ivt[*p.add(7) as usize] == PRIM_DUP
+                && vm.ctx.ivt[*p.add(8) as usize] == PRIM_TO_R
+                && vm.ctx.ivt[*p.add(9) as usize] == add_t
+                && vm.ctx.ivt[*p.add(10) as usize] == PRIM_TO_R
+                && vm.ctx.ivt[*p.add(11) as usize] == PRIM_RET
+            {
+                Some(add_t)
+            } else {
+                None
+            }
+        }
+    }
+
     /// Match read-only ctx-header field routine: `% # <off> <add> [ ;` (6 bytes, off >= 16).
     /// E.g., `\word hp ( % # 40 + [ )` -> loads `ctx.heap_base` in 1 instruction!
     fn match_std_ctx_field_routine(&self, vm: &Vm, target: u64) -> Option<(u8, u64)> {
@@ -1206,7 +1264,7 @@ impl JitEngine {
     /// Analyze whether subroutine `entry` is a pure-return routine eligible for native
     /// 1-instruction `call`/`ret` (and `TOS`-in-`RBP` ABI when `min_in >= 1 && net_delta == 0`).
     fn analyze_pure_return(&self, vm: &Vm, entry: u64) -> Option<PureReturnInfo> {
-        let max_ip = entry + 192;
+        let max_ip = entry + 4096;
         let mut work: Vec<(u64, isize)> = vec![(entry, 0)];
         let mut visited: HashMap<u64, isize> = HashMap::new();
         let mut min_d = 0isize;
@@ -1215,7 +1273,7 @@ impl JitEngine {
 
         while let Some((mut ip, mut d)) = work.pop() {
             let mut steps = 0usize;
-            while steps < 192 {
+            while steps < 2048 {
                 if ip < entry || ip >= max_ip {
                     return None;
                 }
@@ -1363,6 +1421,54 @@ impl JitEngine {
                     }
                     d += 1;
                     ip += 9;
+                } else if self.match_std_if_routine(vm, target).is_some()
+                    && !self.live_operands.contains(&(ip + 1))
+                    && unsafe { *((ip + 1) as *const u8) } == 9
+                {
+                    let g_op = unsafe { *((ip + 2) as *const u8) };
+                    let g_target = vm.ctx.ivt[g_op as usize];
+                    if g_target < PRIM_LIMIT
+                        || self.match_std_far_jmp_routine(vm, g_target).is_none()
+                        || (3..11u64).any(|off| self.live_operands.contains(&(ip + off)))
+                    {
+                        return None;
+                    }
+                    min_d = min_d.min(d - 1);
+                    d -= 1;
+                    let rel64 = unsafe { ((ip + 3) as *const i64).read_unaligned() };
+                    let after_g = ip + 11;
+                    let dest = (after_g as i64).wrapping_add(rel64) as u64;
+                    if dest < entry || dest >= max_ip {
+                        return None;
+                    }
+                    work.push((dest, d));
+                    ip = after_g;
+                } else if self.match_std_far_jmp_routine(vm, target).is_some() {
+                    if (1..=8u64).any(|off| self.live_operands.contains(&(ip + off))) {
+                        return None;
+                    }
+                    let rel64 = unsafe { ((ip + 1) as *const i64).read_unaligned() };
+                    ip = ((ip + 9) as i64).wrapping_add(rel64) as u64;
+                } else if self.match_std_far_call_routine(vm, target).is_some() {
+                    if (1..=8u64).any(|off| self.live_operands.contains(&(ip + off))) {
+                        return None;
+                    }
+                    let rel64 = unsafe { ((ip + 1) as *const i64).read_unaligned() };
+                    let callee = ((ip + 9) as i64).wrapping_add(rel64) as u64;
+                    if self.is_inlinable_leaf(vm, callee, 0) {
+                        let (li, ld) = self.leaf_stack_effect(vm, callee, 0)?;
+                        min_d = min_d.min(d - li);
+                        d += ld;
+                    } else if callee == entry {
+                        has_self_call = true;
+                        min_d = min_d.min(d - 1);
+                    } else if let Some(&(_, callee_info)) = self.fast_blocks.get(&callee) {
+                        min_d = min_d.min(d - callee_info.min_in);
+                        d += callee_info.net_delta;
+                    } else {
+                        return None;
+                    }
+                    ip += 9;
                 } else if let Some((40, _)) = self.match_std_ctx_field_routine(vm, target) {
                     d += 1;
                     ip += 1;
@@ -1383,7 +1489,7 @@ impl JitEngine {
                     return None;
                 }
             }
-            if steps >= 192 {
+            if steps >= 2048 {
                 return None;
             }
         }
@@ -1412,7 +1518,7 @@ impl JitEngine {
             return;
         }
         let mut ip = start_ip;
-        for _ in 0..128 {
+        for _ in 0..1024 {
             let b = unsafe { *(ip as *const u8) };
             let entry = vm.ctx.ivt[b as usize];
             if entry == PRIM_RET {
@@ -1424,7 +1530,9 @@ impl JitEngine {
                     _ => 1,
                 };
             } else {
-                if self.match_std_lit64_routine(vm, entry).is_some() {
+                if self.match_std_lit64_routine(vm, entry).is_some()
+                    || self.match_std_far_jmp_routine(vm, entry).is_some()
+                {
                     ip += 9;
                     continue;
                 }
@@ -1432,19 +1540,27 @@ impl JitEngine {
                     ip += 2;
                     continue;
                 }
-                if entry != start_ip
-                    && !self.fast_blocks.contains_key(&entry)
-                    && !self.is_std_add_routine(vm, entry)
-                    && self.match_std_over_routine(vm, entry).is_none()
-                    && self.match_std_ctx_field_routine(vm, entry).is_none()
-                    && !self.is_inlinable_leaf(vm, entry, 0)
+                let (callee, step) = if self.match_std_far_call_routine(vm, entry).is_some()
+                    && !(1..=8u64).any(|off| self.live_operands.contains(&(ip + off)))
                 {
-                    self.precompile_pure_callees(vm, entry, depth + 1);
-                    if let Some(info) = self.analyze_pure_return(vm, entry) {
-                        let _ = self.compile_block_inner(vm, entry, Some(info));
+                    let rel64 = unsafe { ((ip + 1) as *const i64).read_unaligned() };
+                    (((ip + 9) as i64).wrapping_add(rel64) as u64, 9u64)
+                } else {
+                    (entry, 1u64)
+                };
+                if callee != start_ip
+                    && !self.fast_blocks.contains_key(&callee)
+                    && !self.is_std_add_routine(vm, callee)
+                    && self.match_std_over_routine(vm, callee).is_none()
+                    && self.match_std_ctx_field_routine(vm, callee).is_none()
+                    && !self.is_inlinable_leaf(vm, callee, 0)
+                {
+                    self.precompile_pure_callees(vm, callee, depth + 1);
+                    if let Some(info) = self.analyze_pure_return(vm, callee) {
+                        let _ = self.compile_block_inner(vm, callee, Some(info));
                     }
                 }
-                ip += 1;
+                ip += step;
             }
         }
     }
@@ -5493,8 +5609,73 @@ impl JitEngine {
                     break;
                 }
             } else {
-                // Hooked user opcode call (target = entry)
-                let next_ip = cur_ip + 1;
+                // Hooked user opcode call (target = entry, or resolved `Z {{rel64}}` `\proc` target!)
+                let mut entry = entry;
+                let mut next_ip = cur_ip + 1;
+
+                if let Some(add_target) = self.match_std_far_call_routine(vm, entry) {
+                    let imm_start = cur_ip + 1;
+                    if !(0..8u64).any(|off| self.live_operands.contains(&(imm_start + off))) {
+                        self.mark_all_bytes(entry, 12);
+                        self.operand_addrs.insert(entry + 5);
+                        self.mark_all_bytes(add_target, 6);
+                        self.mark_all_bytes(imm_start, 8);
+                        for off in 0..8u64 {
+                            self.operand_addrs.insert(imm_start + off);
+                        }
+                        let rel64 = unsafe { (imm_start as *const i64).read_unaligned() };
+                        next_ip = cur_ip + 9;
+                        entry = (next_ip as i64).wrapping_add(rel64) as u64;
+                    }
+                }
+
+                // Fast specialization 1a: `G {{rel64}}` (`f d [ x # 8 + + t ;`) -> 1-insn static `jmp rel32`!
+                if next_ip == cur_ip + 1 {
+                    if let Some(add_target) = self.match_std_far_jmp_routine(vm, entry) {
+                        let imm_start = cur_ip + 1;
+                        if !(0..8u64).any(|off| self.live_operands.contains(&(imm_start + off))) {
+                            self.mark_all_bytes(entry, 10);
+                            self.operand_addrs.insert(entry + 5);
+                            self.mark_all_bytes(add_target, 6);
+                            self.mark_all_bytes(imm_start, 8);
+                            for off in 0..8u64 {
+                                self.operand_addrs.insert(imm_start + off);
+                            }
+                            let rel64 = unsafe { (imm_start as *const i64).read_unaligned() };
+                            let after_g = cur_ip + 9;
+                            let target_ip = (after_g as i64).wrapping_add(rel64) as u64;
+                            if vm.ctx.ivt[unsafe { *(target_ip as *const u8) } as usize] == PRIM_RET
+                            {
+                                self.mark_opcode_byte(target_ip);
+                                if st.fast_tos_in_rbp {
+                                    st.load_tos(&mut e);
+                                } else {
+                                    st.flush_tos(&mut e);
+                                }
+                                st.known_depth = 0;
+                                self.emit_ret_inline(&mut e, &mut st);
+                            } else if rel64 > 0 && st.fwd_patches.contains_key(&after_g) {
+                                st.flush_tos(&mut e);
+                                st.known_depth = 0;
+                                let j_end = e.jmp_rel32_placeholder();
+                                st.fwd_patches.entry(target_ip).or_default().push(j_end);
+                                cur_ip = after_g;
+                                continue;
+                            } else {
+                                st.flush_tos(&mut e);
+                                st.known_depth = 0;
+                                self.emit_patchable_jmp(&mut e, &mut st, target_ip);
+                            }
+                            if st.fwd_patches.contains_key(&after_g) {
+                                st.tos_in_rbp = false;
+                                st.known_depth = 0;
+                                cur_ip = after_g;
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                }
 
                 // Fast specialization 1b: `L {{imm64}}` (`f d [ x # 8 + t ;`) -> 1-insn 64-bit imm load + store/reg fusions!
                 if let Some(add_target) = self.match_std_lit64_routine(vm, entry) {
@@ -5695,12 +5876,66 @@ impl JitEngine {
                     }
                 }
 
-                // Fast specialization 3: `?` -> inline branch!
+                // Fast specialization 3: `?` -> inline branch (including 64-bit `? 9 G {{rel64}}` long branch)!
+                if next_ip == cur_ip + 1 {
                 if let Some((add_target, if_len)) = self.match_std_if_routine(vm, entry) {
                     self.mark_all_bytes(entry, if_len);
                     self.mark_all_bytes(add_target, 6);
                     let len_addr = cur_ip + 1;
                     let fallthrough_ip = cur_ip + 2;
+                    if !self.is_live_operand(len_addr)
+                        && unsafe { *(len_addr as *const u8) } == 9
+                    {
+                        let g_op = unsafe { *(fallthrough_ip as *const u8) };
+                        let g_entry = vm.ctx.ivt[g_op as usize];
+                        if g_entry >= PRIM_LIMIT
+                            && !(3..11u64).any(|off| self.live_operands.contains(&(cur_ip + off)))
+                        {
+                            if let Some(g_add) = self.match_std_far_jmp_routine(vm, g_entry) {
+                                self.mark_all_bytes(cur_ip + 2, 9);
+                                self.operand_addrs.insert(len_addr);
+                                for off in 3..11u64 {
+                                    self.operand_addrs.insert(cur_ip + off);
+                                }
+                                self.mark_all_bytes(g_entry, 10);
+                                self.operand_addrs.insert(g_entry + 5);
+                                self.mark_all_bytes(g_add, 6);
+
+                                self.ensure_depth(&mut e, &mut st, 1);
+                                if st.tos_in_rbp {
+                                    e.mov_r64_r64(RAX, RBP);
+                                    st.tos_in_rbp = false;
+                                } else {
+                                    e.mov_r64_mem(RAX, R13, 0);
+                                }
+                                e.sub_r64_imm8(R13, 8);
+                                st.known_depth = 0;
+
+                                let rel64 =
+                                    unsafe { ((cur_ip + 3) as *const i64).read_unaligned() };
+                                let after_g = cur_ip + 11;
+                                let target_ip = (after_g as i64).wrapping_add(rel64) as u64;
+                                e.and_r32_imm32(RAX, 9);
+                                if rel64 >= 0 {
+                                    let j_skip = e.jz_rel32_placeholder();
+                                    st.fwd_patches.entry(target_ip).or_default().push(j_skip);
+                                } else if let Some(&hdr_pos) = st.clean_entries.get(&target_ip) {
+                                    e.je_rel32_to(hdr_pos);
+                                } else if let Some(&target_native) =
+                                    (!st.fast_ret).then(|| self.blocks.get(&target_ip)).flatten()
+                                {
+                                    e.je_abs_rel32(target_native);
+                                } else {
+                                    let j_exit = e.jne_rel32_placeholder();
+                                    self.emit_patchable_jmp(&mut e, &mut st, target_ip);
+                                    let exit_pos = e.pos;
+                                    e.patch_rel32(j_exit, exit_pos);
+                                }
+                                cur_ip = after_g;
+                                continue;
+                            }
+                        }
+                    }
                     self.ensure_depth(&mut e, &mut st, 1);
                     if st.tos_in_rbp {
                         e.mov_r64_r64(RAX, RBP);
@@ -5725,6 +5960,7 @@ impl JitEngine {
                         break;
                     }
                     continue;
+                }
                 }
 
                 // Fast specialization 4: ctx-header field hook (`hp` = `% # 40 + [ ;`) + fused global ops!

@@ -6,6 +6,8 @@
 //   '?' : ( mask -- ) ? <len> <body...>   skip <len> bytes if mask == -1
 //   'L' : ( -- u64 ) L {{val}}            inline 64-bit literal
 //   'S' : ( -- ptr len ) S <len> "..."    inline length-prefixed string
+//   'G' : ( -- ) G {{rel64}}              position-independent 64-bit relative jump
+//   'Z' : ( -- ) Z {{rel64}}              position-independent 64-bit relative call
 
 j {->std_install}
 
@@ -29,10 +31,20 @@ j {->std_install}
 :std_str
   f d # 1 + x @ o o + t ;
 
+// 'G' (9 bytes): far relative jump to `(ip_of_G + 9) + rel64`
+:std_far_jmp
+  f d [ x # 8 + + t ;
+
+// 'Z' (11 bytes): far relative call to `(ip_of_Z + 9) + rel64`, pushing `ip_of_Z + 9` to rstack
+:std_far_call
+  f d [ x # 8 + d t + t ;
+
 :std_install
-  # 20                      # 'H' k
-  $ # {$ - 1 - std_add} -   # '+' k
-  $ # {$ - 1 - std_shl} -   # '<' k
-  $ # {$ - 1 - std_if} -    # '?' k
-  $ # {$ - 1 - std_lit64} - # 'L' k
-  $ # {$ - 1 - std_str} -   # 'S' k
+  # 20                         # 'H' k
+  $ # {$ - 1 - std_add} -      # '+' k
+  $ # {$ - 1 - std_shl} -      # '<' k
+  $ # {$ - 1 - std_if} -       # '?' k
+  $ # {$ - 1 - std_lit64} -    # 'L' k
+  $ # {$ - 1 - std_str} -      # 'S' k
+  $ # {$ - 1 - std_far_jmp} -  # 'G' k
+  $ # {$ - 1 - std_far_call} - # 'Z' k

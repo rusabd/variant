@@ -4,7 +4,7 @@ Full specification: [designs/language-spec.md](file:///home/ubuntu/dev/variant/d
 
 ---
 
-## 1. Core 28 Single-Byte Primitives
+## 1. Core 30 Single-Byte Primitives
 
 All stack cells and registers are 64-bit (`u64` / `i64` / raw host pointers). Stack notation: `( before -- after )`.
 
@@ -26,6 +26,8 @@ All stack cells and registers are 64-bit (`u64` / `i64` / raw host pointers). St
 |:--:|---:|---|---|---|
 | `#` | `1` | **Lit8** | `( -- u8 )` | `# <byte>`: push unsigned immediate byte (`0..255`) |
 | `-` | `2` | **Sub** | `( a b -- a-b )` | Wrapping 64-bit subtraction (`a + b` is `a - (0 - b)`) |
+| `*` | `28` | **Mul** | `( a b -- a*b )` | Wrapping 64-bit multiplication (`mul`) |
+| `/` | `29` | **UDivMod** | `( a b -- quot rem )` | Total 64-bit unsigned div/rem (`b == 0 -> 0, a`; `udiv`, `umod`, `udivmod`) |
 | `^` | `3` | **Xor** | `( a b -- a^b )` | Bitwise XOR |
 | `&` | `4` | **And** | `( a b -- a&b )` | Bitwise AND |
 | `>` | `5` | **Shift** | `( a n -- r )` | Signed `n as i64`: `n >= 0` arithmetic `>>` (clamped at 63); `n < 0` logical `<< (-n)` |
@@ -61,7 +63,7 @@ All stack cells and registers are 64-bit (`u64` / `i64` / raw host pointers). St
 | `code # 0 ~` | `0` | `exit(code)` |
 | `fd buf len # 1 ~` | `1` | POSIX `read(fd, buf, len) -> n` |
 | `fd buf len # 2 ~` | `2` | POSIX `write(fd, buf, len) -> n` |
-| `size # 3 ~` | `3` | `mmap` zeroed RW memory (`>= 2 MiB` auto-aligned to 2 MiB + `MADV_HUGEPAGE`) `-> ptr` |
+| `size # 3 ~` | `3` | `mmap` zeroed RW memory (`>= 2 MiB` auto-aligned to 2 MiB + `MADV_HUGEPAGE`, trailing `PROT_NONE` guard page) `-> ptr` |
 | `ptr size # 4 ~` | `4` | `munmap(ptr, size) -> 0` |
 | `a0 a1 a2 a3 a4 a5 nr # 5 ~` | `5` | Raw Linux `syscall(nr, a0..a5) -> res` |
 | `cstr_ptr # 6 ~` | `6` | `dlopen(cstr_ptr, RTLD_LAZY) -> handle` (`0` = current process) |
@@ -76,15 +78,16 @@ Stack signature: `( a b dst len_or_dims # <op> V )` (or shorthand macros from [f
 
 | `# op` | Macro | Precision | Semantics (`len >= 65,536` Level-1 & large GEMM/GEMV auto-parallelize across `VARIANT_THREADS`) |
 |---:|---|---|---|
-| `0` | `vadd` | `f64` | `dst[0..len] = a[i] + b[i]` *(chained `vadd` + `vrelu` auto-fuses in JIT)* |
-| `1` | `vmul` | `f64` | `dst[0..len] = a[i] * b[i]` |
-| `2` | `vaxpy` | `f64` | `dst[0..len] += (*a) * b[i]` (`a` points to scalar `alpha`) |
-| `3` | `vdot` | `f64` | `*dst = sum(a[i] * b[i])` |
-| `4` | `vscale` | `f64` | `dst[0..len] = (*a) * b[i]` (`b` unused in `vrelu`: pass `# 0`) |
-| `5` | `vrelu` | `f64` | `dst[0..len] = max(0.0, a[i])` (`b` unused: pass `# 0`) |
-| `6` / `22` | `dgemm` / `dgemm_set` | `f64` | `C += A * B` (`6`) or `C = A * B` (`22`, `beta=0`); `N=1` triggers fast L3 `GEMV` |
-| `7` / `8` | `saxpy` / `sdot` | `f32` | Single-precision `axpy` (`7`) and `dot` (`8`) |
-| `9` / `25` | `sgemm` / `sgemm_set` | `f32` | `C += A * B` (`9`) or `C = A * B` (`25`, `beta=0`) |
+| `0` / `12` | `vadd` / `sadd` | `f64` / `f32` | `dst[0..len] = a[i] + b[i]` *(chained `vadd` + `vrelu` auto-fuses in JIT)* |
+| `1` / `13` | `vmul` / `smul` | `f64` / `f32` | `dst[0..len] = a[i] * b[i]` |
+| `2` / `7` | `vaxpy` / `saxpy` | `f64` / `f32` | `dst[0..len] += (*a) * b[i]` (`a` points to scalar `alpha`) |
+| `3` / `8` | `vdot` / `sdot` | `f64` / `f32` | `*dst = sum(a[i] * b[i])` |
+| `4` / `14` | `vscale` / `sscale` | `f64` / `f32` | `dst[0..len] = (*a) * b[i]` |
+| `5` / `15` | `vrelu` / `srelu` | `f64` / `f32` | `dst[0..len] = max(0.0, a[i])` (`b` unused: pass `# 0`, or `vrelu_u` / `srelu_u`) |
+| `10` / `16` | `vexp` / `sexp` | `f64` / `f32` | `dst[0..len] = exp(a[i])` (single-pass AVX2+FMA Cody-Waite; `vexp_u` / `sexp_u`) |
+| `11` / `17` | `vrsqrt` / `srsqrt` | `f64` / `f32` | `dst[0..len] = 1 / sqrt(a[i])` (`vrsqrtps` + Newton-Raphson FMA; `vrsqrt_u` / `srsqrt_u`) |
+| `6` / `38` | `dgemm` / `dgemm_set` | `f64` | `C += op(A) * op(B)` (`6`) or `C = op(A) * op(B)` (`38`, `ZERO_C=0x20`); `+0x40` `TRANS_A`, `+0x80` `TRANS_B` (`_tn`/`_nt`/`_tt`) |
+| `9` / `41` | `sgemm` / `sgemm_set` | `f32` | `C += op(A) * op(B)` (`9`) or `C = op(A) * op(B)` (`41`, `ZERO_C=0x20`); `+0x40` `TRANS_A`, `+0x80` `TRANS_B` (`_tn`/`_nt`/`_tt`) |
 
 - **Dimension encoding (`len_or_dims`)**: `< 2^20` = square `N×N×N`; else `M | (N << 20) | (K << 40)` (use `\dims(N)`, `\dims(M, K)` for GEMV, `\dims(M, N, K)` for rectangular GEMM, or runtime `M N K dgemm_set_mnk` / `M K dgemv_set`).
 
@@ -98,11 +101,12 @@ Stack signature: `( a b dst len_or_dims # <op> V )` (or shorthand macros from [f
   - `{expr}` — 1-byte computed expression (`+ - * / & | ^ << >>`, `$` = current offset); `{->label}` = relative `i8` jump offset to `:label`.
   - `{{expr}}` — 8-byte little-endian `u64` (used with `std.var`'s `L {{0x1234...}}`).
 - **Code & Metaprogramming Directives**:
-  - `\include("path.var")` — splice file relative to current source file.
+  - `\include("path.var")` / `\include_once("path.var")` — splice file relative to current source file (`\include_once` skips already-included canonical paths).
   - `\pad(n)` / `\align(n)` / `\xor(key) ( body... )` — zero-fill, align, or XOR-encode an assembled block.
   - `\macro name ( body... )` — zero-overhead inline expansion with hygienic local labels.
-  - `\word name ( body... )` — allocates an unused IVT opcode (`0x80..0xFE`), emits a 7-byte position-independent `k` hook installer, and binds `name` to that 1-byte call.
-  - `\meta_run ( ... )` / `\meta name ( ... )` — execute Variant code at **compile time** inside `meta_vm` (`heap+0` = `here`, `heap+64..` = output buffer) to synthesize/backpatch bytecode (`if`/`else`/`then`).
+  - `\word name ( body... )` — allocates an unused IVT opcode (`0x80..0xFE`), emits a position-independent `k` hook installer (auto-upgrading bodies `> 127`B via `G {{rel64}}`), and binds `name` to that 1-byte call.
+  - `\proc name ( body... )` — zero-IVT-slot procedure of unlimited count and body size, invoked via 9-byte `Z {{rel64}}` (compiled by JIT to `fast_blocks` inline / 1-insn `call rel32`).
+  - `\meta_run ( ... )` / `\meta name ( ... )` — execute Variant code at **compile time** inside `meta_vm` (`heap+0` = `here`, `heap+64..` = output buffer) to synthesize/backpatch bytecode (`if`/`else`/`lelse`/`then`, `begin`/`while`/`repeat`, `begin`/`until`, auto-upgrading spans `> 127`B to `G {{rel64}}`).
 - **Float, Vector & Matrix Heap Directives** *(require `std.var` / `forth.var` / `linalg.var`)*:
   - `\f64(3.14)` / `\f32(3.14)` — push IEEE-754 bits via `L {{...}}`.
   - `\f64vec vx ( 1.0, 2.0, 3.0 )` / `\f64zeros vy ( 3 )` (and `\f32vec` / `\f32zeros`) — 64B-aligned heap vector; auto-binds `vx` (ptr) and `vx_len`.
