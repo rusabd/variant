@@ -12,7 +12,7 @@ pub const VMCTX_REGS_SIZE: u64 = 128;
 pub const VMCTX_TOTAL_SIZE: u64 = 2240;
 
 /// Domain-separated store classification for Variant's non-aliasing memory model:
-/// - `Data`: pure data stores (`!`, `]`) that never alias executable code, `VmCtx`, or VM stacks.
+/// - `Data`: pure data stores (`!`, `=`, `]`) that never alias executable code, `VmCtx`, or VM stacks.
 /// - `Poke`: explicit arbitrary-address code/meta byte mutation (`q`).
 /// - `Mutate`: IP-relative inline SMC byte mutation (`m`).
 /// - `Viral`: bulk viral copy/XOR (`v`).
@@ -28,7 +28,7 @@ pub enum StoreKind {
 }
 
 /// Under the domain-separated memory model, only explicit viral/meta mutation ops
-/// require SMC / IVT coherency checks. Pure data stores (`!`, `]`) emit zero guards.
+/// require SMC / IVT coherency checks. Pure data stores (`!`, `=`, `]`) emit zero guards.
 #[inline(always)]
 pub fn store_requires_smc_guard(kind: StoreKind) -> bool {
     match kind {

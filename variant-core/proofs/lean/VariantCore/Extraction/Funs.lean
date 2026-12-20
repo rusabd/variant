@@ -64,8 +64,14 @@ def alu.eval_udivmod
        let i1 ← a % b
        ok (i, i1)
 
+/-- [variant_core::alu::eval_u32_zero_ext]:
+    Source: 'src/alu.rs', lines 47:0-49:1
+    Visibility: public -/
+def alu.eval_u32_zero_ext (val : Std.U64) : RustM Std.U64 := do
+  ok (val &&& 4294967295#u64)
+
 /-- [variant_core::alu::eval_shift]:
-    Source: 'src/alu.rs', lines 48:0-60:1
+    Source: 'src/alu.rs', lines 56:0-68:1
     Visibility: public -/
 def alu.eval_shift (a : Std.U64) (n : Std.I64) : RustM Std.U64 := do
   if n >= 0#i64
@@ -85,14 +91,14 @@ def alu.eval_shift (a : Std.U64) (n : Std.I64) : RustM Std.U64 := do
          a <<< i1
 
 /-- [variant_core::alu::eval_add_from_sub]:
-    Source: 'src/alu.rs', lines 65:0-67:1
+    Source: 'src/alu.rs', lines 73:0-75:1
     Visibility: public -/
 def alu.eval_add_from_sub (a : Std.U64) (b : Std.U64) : RustM Std.U64 := do
   let i ← alu.eval_sub 0#u64 b
   alu.eval_sub a i
 
 /-- [variant_core::alu::eval_add_from_sub_imm]:
-    Source: 'src/alu.rs', lines 72:0-74:1
+    Source: 'src/alu.rs', lines 80:0-82:1
     Visibility: public -/
 def alu.eval_add_from_sub_imm
   (a : Std.U64) (b : Std.U64) (imm : Std.U8) : RustM Std.U64 := do
@@ -101,7 +107,7 @@ def alu.eval_add_from_sub_imm
   alu.eval_sub a i1
 
 /-- [variant_core::alu::eval_shl_from_shift]:
-    Source: 'src/alu.rs', lines 79:0-82:1
+    Source: 'src/alu.rs', lines 87:0-90:1
     Visibility: public -/
 def alu.eval_shl_from_shift (a : Std.U64) (n : Std.U8) : RustM Std.U64 := do
   let i ← lift (UScalar.cast .U64 n)
@@ -110,13 +116,13 @@ def alu.eval_shl_from_shift (a : Std.U64) (n : Std.U8) : RustM Std.U64 := do
   alu.eval_shift a neg_n
 
 /-- [variant_core::alu::eval_sign_mask]:
-    Source: 'src/alu.rs', lines 87:0-89:1
+    Source: 'src/alu.rs', lines 95:0-97:1
     Visibility: public -/
 def alu.eval_sign_mask (x : Std.U64) : RustM Std.U64 := do
   alu.eval_shift x 63#i64
 
 /-- [variant_core::alu::eval_until_offset]:
-    Source: 'src/alu.rs', lines 95:0-99:1
+    Source: 'src/alu.rs', lines 103:0-107:1
     Visibility: public -/
 def alu.eval_until_offset (x : Std.U64) (rel : Std.U8) : RustM Std.U8 := do
   let mask ← alu.eval_sign_mask x
@@ -126,7 +132,7 @@ def alu.eval_until_offset (x : Std.U64) (rel : Std.U8) : RustM Std.U8 := do
   ok (UScalar.cast .U8 i1)
 
 /-- [variant_core::alu::eval_forth_if_offset]:
-    Source: 'src/alu.rs', lines 105:0-110:1
+    Source: 'src/alu.rs', lines 113:0-118:1
     Visibility: public -/
 def alu.eval_forth_if_offset (x : Std.U64) (len : Std.U8) : RustM Std.U8 := do
   let mask ← alu.eval_sign_mask x
@@ -137,7 +143,7 @@ def alu.eval_forth_if_offset (x : Std.U64) (len : Std.U8) : RustM Std.U8 := do
   ok (UScalar.cast .U8 i1)
 
 /-- [variant_core::alu::eval_lt_if_offset]:
-    Source: 'src/alu.rs', lines 115:0-117:1
+    Source: 'src/alu.rs', lines 123:0-125:1
     Visibility: public -/
 def alu.eval_lt_if_offset
   (a : Std.U64) (b : Std.U64) (len : Std.U8) : RustM Std.U8 := do
@@ -145,7 +151,7 @@ def alu.eval_lt_if_offset
   alu.eval_forth_if_offset i len
 
 /-- [variant_core::alu::eval_lt_until_offset]:
-    Source: 'src/alu.rs', lines 122:0-124:1
+    Source: 'src/alu.rs', lines 130:0-132:1
     Visibility: public -/
 def alu.eval_lt_until_offset
   (a : Std.U64) (b : Std.U64) (rel : Std.U8) : RustM Std.U8 := do
@@ -153,7 +159,7 @@ def alu.eval_lt_until_offset
   alu.eval_until_offset i rel
 
 /-- [variant_core::alu::eval_lt_not_until_offset]:
-    Source: 'src/alu.rs', lines 130:0-136:1
+    Source: 'src/alu.rs', lines 138:0-144:1
     Visibility: public -/
 def alu.eval_lt_not_until_offset
   (a : Std.U64) (b : Std.U64) (rel : Std.U8) : RustM Std.U8 := do
@@ -167,7 +173,7 @@ def alu.eval_lt_not_until_offset
   ok (UScalar.cast .U8 i2)
 
 /-- [variant_core::alu::eval_lt_imm_if_offset]:
-    Source: 'src/alu.rs', lines 141:0-143:1
+    Source: 'src/alu.rs', lines 149:0-151:1
     Visibility: public -/
 def alu.eval_lt_imm_if_offset
   (a : Std.U64) (imm : Std.U8) (len : Std.U8) : RustM Std.U8 := do
@@ -176,7 +182,7 @@ def alu.eval_lt_imm_if_offset
   alu.eval_forth_if_offset i1 len
 
 /-- [variant_core::alu::eval_gt_imm_if_offset]:
-    Source: 'src/alu.rs', lines 149:0-151:1
+    Source: 'src/alu.rs', lines 157:0-159:1
     Visibility: public -/
 def alu.eval_gt_imm_if_offset
   (a : Std.U64) (imm : Std.U8) (len : Std.U8) : RustM Std.U8 := do
@@ -185,7 +191,7 @@ def alu.eval_gt_imm_if_offset
   alu.eval_forth_if_offset i1 len
 
 /-- [variant_core::alu::eval_lt_imm_until_offset]:
-    Source: 'src/alu.rs', lines 157:0-159:1
+    Source: 'src/alu.rs', lines 165:0-167:1
     Visibility: public -/
 def alu.eval_lt_imm_until_offset
   (a : Std.U64) (imm : Std.U8) (rel : Std.U8) : RustM Std.U8 := do
@@ -194,7 +200,7 @@ def alu.eval_lt_imm_until_offset
   alu.eval_until_offset i1 rel
 
 /-- [variant_core::alu::eval_gt_imm_until_offset]:
-    Source: 'src/alu.rs', lines 165:0-167:1
+    Source: 'src/alu.rs', lines 173:0-175:1
     Visibility: public -/
 def alu.eval_gt_imm_until_offset
   (a : Std.U64) (imm : Std.U8) (rel : Std.U8) : RustM Std.U8 := do
@@ -203,7 +209,7 @@ def alu.eval_gt_imm_until_offset
   alu.eval_until_offset i1 rel
 
 /-- [variant_core::alu::eval_countdown_a_guest]:
-    Source: 'src/alu.rs', lines 173:0-178:1
+    Source: 'src/alu.rs', lines 181:0-186:1
     Visibility: public -/
 def alu.eval_countdown_a_guest (cnt : Std.U8) : RustM (Std.U8 × Bool) := do
   let i ← lift (UScalar.cast .U64 cnt)
@@ -213,7 +219,7 @@ def alu.eval_countdown_a_guest (cnt : Std.U8) : RustM (Std.U8 × Bool) := do
   ok (stored, i1 < 0#i64)
 
 /-- [variant_core::alu::eval_countdown_a_jit]:
-    Source: 'src/alu.rs', lines 184:0-188:1
+    Source: 'src/alu.rs', lines 192:0-196:1
     Visibility: public -/
 def alu.eval_countdown_a_jit
   (cnt : Std.U8) : RustM (Std.U8 × Bool × Std.U64) := do
@@ -224,7 +230,7 @@ def alu.eval_countdown_a_jit
   ok (i2, i1 < 0#i64, rsi)
 
 /-- [variant_core::alu::eval_countdown_b_guest]:
-    Source: 'src/alu.rs', lines 194:0-200:1
+    Source: 'src/alu.rs', lines 202:0-208:1
     Visibility: public -/
 def alu.eval_countdown_b_guest (cnt : Std.U8) : RustM (Std.U8 × Bool) := do
   let i ← lift (UScalar.cast .U64 cnt)
@@ -235,7 +241,7 @@ def alu.eval_countdown_b_guest (cnt : Std.U8) : RustM (Std.U8 × Bool) := do
   ok (stored, i1 < 0#i64)
 
 /-- [variant_core::alu::eval_countdown_b_jit]:
-    Source: 'src/alu.rs', lines 205:0-209:1
+    Source: 'src/alu.rs', lines 213:0-217:1
     Visibility: public -/
 def alu.eval_countdown_b_jit
   (cnt : Std.U8) : RustM (Std.U8 × Bool × Std.U64) := do
@@ -888,143 +894,153 @@ def guard.after_fast_call_tos_in_rbp
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_UDIVMOD : Std.U64 := 29#u64
 
+/-- [variant_core::PRIM_LOAD32]
+    Source: 'src/lib.rs', lines 38:0-38:32
+    Visibility: public -/
+@[global_simps, irreducible] def PRIM_LOAD32 : Std.U64 := 30#u64
+
+/-- [variant_core::PRIM_STORE32]
+    Source: 'src/lib.rs', lines 39:0-39:33
+    Visibility: public -/
+@[global_simps, irreducible] def PRIM_STORE32 : Std.U64 := 31#u64
+
 /-- [variant_core::PRIM_LIMIT]
-    Source: 'src/lib.rs', lines 39:0-39:31
+    Source: 'src/lib.rs', lines 41:0-41:31
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_LIMIT : Std.U64 := 32#u64
 
 /-- [variant_core::NUM_REGS]
-    Source: 'src/lib.rs', lines 40:0-40:31
+    Source: 'src/lib.rs', lines 42:0-42:31
     Visibility: public -/
 @[global_simps, irreducible] def NUM_REGS : Std.Usize := 16#usize
 
 /-- [variant_core::HW_REG_COUNT]
-    Source: 'src/lib.rs', lines 41:0-41:34
+    Source: 'src/lib.rs', lines 43:0-43:34
     Visibility: public -/
 @[global_simps, irreducible] def HW_REG_COUNT : Std.Usize := 4#usize
 
 /-- [variant_core::REG_INDEX_MASK]
-    Source: 'src/lib.rs', lines 42:0-42:36
+    Source: 'src/lib.rs', lines 44:0-44:36
     Visibility: public -/
 @[global_simps, irreducible] def REG_INDEX_MASK : Std.U8 := 15#u8
 
 /-- [variant_core::VEC_F64_ADD]
-    Source: 'src/lib.rs', lines 45:0-45:31
+    Source: 'src/lib.rs', lines 47:0-47:31
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F64_ADD : Std.U64 := 0#u64
 
 /-- [variant_core::VEC_F64_MUL]
-    Source: 'src/lib.rs', lines 46:0-46:31
+    Source: 'src/lib.rs', lines 48:0-48:31
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F64_MUL : Std.U64 := 1#u64
 
 /-- [variant_core::VEC_F64_AXPY]
-    Source: 'src/lib.rs', lines 47:0-47:32
+    Source: 'src/lib.rs', lines 49:0-49:32
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F64_AXPY : Std.U64 := 2#u64
 
 /-- [variant_core::VEC_F64_DOT]
-    Source: 'src/lib.rs', lines 48:0-48:31
+    Source: 'src/lib.rs', lines 50:0-50:31
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F64_DOT : Std.U64 := 3#u64
 
 /-- [variant_core::VEC_F64_SCALE]
-    Source: 'src/lib.rs', lines 49:0-49:33
+    Source: 'src/lib.rs', lines 51:0-51:33
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F64_SCALE : Std.U64 := 4#u64
 
 /-- [variant_core::VEC_F64_RELU]
-    Source: 'src/lib.rs', lines 50:0-50:32
+    Source: 'src/lib.rs', lines 52:0-52:32
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F64_RELU : Std.U64 := 5#u64
 
 /-- [variant_core::VEC_F64_GEMM]
-    Source: 'src/lib.rs', lines 51:0-51:32
+    Source: 'src/lib.rs', lines 53:0-53:32
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F64_GEMM : Std.U64 := 6#u64
 
 /-- [variant_core::VEC_F32_AXPY]
-    Source: 'src/lib.rs', lines 52:0-52:32
+    Source: 'src/lib.rs', lines 54:0-54:32
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F32_AXPY : Std.U64 := 7#u64
 
 /-- [variant_core::VEC_F32_DOT]
-    Source: 'src/lib.rs', lines 53:0-53:31
+    Source: 'src/lib.rs', lines 55:0-55:31
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F32_DOT : Std.U64 := 8#u64
 
 /-- [variant_core::VEC_F32_GEMM]
-    Source: 'src/lib.rs', lines 54:0-54:32
+    Source: 'src/lib.rs', lines 56:0-56:32
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F32_GEMM : Std.U64 := 9#u64
 
 /-- [variant_core::VEC_F64_EXP]
-    Source: 'src/lib.rs', lines 55:0-55:32
+    Source: 'src/lib.rs', lines 57:0-57:32
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F64_EXP : Std.U64 := 10#u64
 
 /-- [variant_core::VEC_F64_RSQRT]
-    Source: 'src/lib.rs', lines 56:0-56:34
+    Source: 'src/lib.rs', lines 58:0-58:34
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F64_RSQRT : Std.U64 := 11#u64
 
 /-- [variant_core::VEC_F32_ADD]
-    Source: 'src/lib.rs', lines 57:0-57:32
+    Source: 'src/lib.rs', lines 59:0-59:32
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F32_ADD : Std.U64 := 12#u64
 
 /-- [variant_core::VEC_F32_MUL]
-    Source: 'src/lib.rs', lines 58:0-58:32
+    Source: 'src/lib.rs', lines 60:0-60:32
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F32_MUL : Std.U64 := 13#u64
 
 /-- [variant_core::VEC_F32_SCALE]
-    Source: 'src/lib.rs', lines 59:0-59:34
+    Source: 'src/lib.rs', lines 61:0-61:34
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F32_SCALE : Std.U64 := 14#u64
 
 /-- [variant_core::VEC_F32_RELU]
-    Source: 'src/lib.rs', lines 60:0-60:33
+    Source: 'src/lib.rs', lines 62:0-62:33
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F32_RELU : Std.U64 := 15#u64
 
 /-- [variant_core::VEC_F32_EXP]
-    Source: 'src/lib.rs', lines 61:0-61:32
+    Source: 'src/lib.rs', lines 63:0-63:32
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F32_EXP : Std.U64 := 16#u64
 
 /-- [variant_core::VEC_F32_RSQRT]
-    Source: 'src/lib.rs', lines 62:0-62:34
+    Source: 'src/lib.rs', lines 64:0-64:34
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F32_RSQRT : Std.U64 := 17#u64
 
 /-- [variant_core::VEC_OP_COUNT]
-    Source: 'src/lib.rs', lines 63:0-63:33
+    Source: 'src/lib.rs', lines 65:0-65:33
     Visibility: public -/
 @[global_simps, irreducible] def VEC_OP_COUNT : Std.U64 := 18#u64
 
 /-- [variant_core::VEC_MODE_MASK]
-    Source: 'src/lib.rs', lines 64:0-64:36
+    Source: 'src/lib.rs', lines 66:0-66:36
     Visibility: public -/
 @[global_simps, irreducible] def VEC_MODE_MASK : Std.U64 := 31#u64
 
 /-- [variant_core::VEC_FLAG_ZERO_C]
-    Source: 'src/lib.rs', lines 65:0-65:38
+    Source: 'src/lib.rs', lines 67:0-67:38
     Visibility: public -/
 @[global_simps, irreducible] def VEC_FLAG_ZERO_C : Std.U64 := 32#u64
 
 /-- [variant_core::VEC_FLAG_TRANS_A]
-    Source: 'src/lib.rs', lines 66:0-66:39
+    Source: 'src/lib.rs', lines 68:0-68:39
     Visibility: public -/
 @[global_simps, irreducible] def VEC_FLAG_TRANS_A : Std.U64 := 64#u64
 
 /-- [variant_core::VEC_FLAG_TRANS_B]
-    Source: 'src/lib.rs', lines 67:0-67:39
+    Source: 'src/lib.rs', lines 69:0-69:39
     Visibility: public -/
 @[global_simps, irreducible] def VEC_FLAG_TRANS_B : Std.U64 := 128#u64
 
 /-- [variant_core::VEC_GEMM_FLAGS_MASK]
-    Source: 'src/lib.rs', lines 68:0-68:91
+    Source: 'src/lib.rs', lines 70:0-70:91
     Visibility: public -/
 @[global_simps, irreducible]
 def VEC_GEMM_FLAGS_MASK : Std.U64 :=
@@ -1032,24 +1048,24 @@ def VEC_GEMM_FLAGS_MASK : Std.U64 :=
   i ||| VEC_FLAG_TRANS_B
 
 /-- [variant_core::VEC_F64_GEMM_SET]
-    Source: 'src/lib.rs', lines 69:0-69:65
+    Source: 'src/lib.rs', lines 71:0-71:65
     Visibility: public -/
 @[global_simps, irreducible]
 def VEC_F64_GEMM_SET : Std.U64 := VEC_F64_GEMM ||| VEC_FLAG_ZERO_C
 
 /-- [variant_core::VEC_F32_GEMM_SET]
-    Source: 'src/lib.rs', lines 70:0-70:65
+    Source: 'src/lib.rs', lines 72:0-72:65
     Visibility: public -/
 @[global_simps, irreducible]
 def VEC_F32_GEMM_SET : Std.U64 := VEC_F32_GEMM ||| VEC_FLAG_ZERO_C
 
 /-- [variant_core::DEFAULT_OPS]
-    Source: 'src/lib.rs', lines 72:0-104:2
+    Source: 'src/lib.rs', lines 74:0-108:2
     Visibility: public -/
 @[global_simps, irreducible]
 def DEFAULT_OPS : RustM (Slice (Std.U8 × Std.U64)) :=
   core.array.Array.as_slice
-    (Array.make 31#usize [
+    (Array.make 33#usize [
       (0#u8, PRIM_NOP), (46#u8, PRIM_NOP), (35#u8, PRIM_LIT8), (45#u8,
       PRIM_SUB), (94#u8, PRIM_XOR), (38#u8, PRIM_AND), (62#u8, PRIM_SHIFT),
       (64#u8, PRIM_LOAD8), (33#u8, PRIM_STORE8), (91#u8, PRIM_LOAD64), (93#u8,
@@ -1059,11 +1075,11 @@ def DEFAULT_OPS : RustM (Slice (Std.U8 × Std.U64)) :=
       (126#u8, PRIM_SYS), (107#u8, PRIM_HOOK), (114#u8, PRIM_REG_GET), (119#u8,
       PRIM_REG_PUT), (111#u8, PRIM_OVER), (113#u8, PRIM_POKE), (116#u8,
       PRIM_TO_R), (102#u8, PRIM_FROM_R), (86#u8, PRIM_VEC), (42#u8, PRIM_MUL),
-      (47#u8, PRIM_UDIVMOD)
+      (47#u8, PRIM_UDIVMOD), (124#u8, PRIM_LOAD32), (61#u8, PRIM_STORE32)
       ])
 
 /-- [variant_core::is_primitive_entry]:
-    Source: 'src/lib.rs', lines 109:0-111:1
+    Source: 'src/lib.rs', lines 113:0-115:1
     Visibility: public -/
 def is_primitive_entry (ivt_entry : Std.U64) : RustM Bool := do
   ok (ivt_entry < PRIM_LIMIT)

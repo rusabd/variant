@@ -19,16 +19,11 @@
 \macro f32_abs ( L {{0x7fffffff}} and )               // ( x -- |x| )
 \macro f64_get ( # 3 shl add ld64 )                   // ( base idx -- f64 )
 \macro f64_set ( # 3 shl add st64 )                   // ( val base idx -- )
-\macro f32_get ( # 2 shl add ld64 L {{0xffffffff}} and ) // ( base idx -- f32 )
+\macro f32_get ( # 2 shl add ld32 )                   // ( base idx -- f32 )
 
 // ( val addr -- ) : store 32-bit little-endian value without touching adjacent 4 bytes
-\word st32_le (
-  over # 255 and over st8
-  over # 8 shr # 255 and over # 1 add st8
-  over # 16 shr # 255 and over # 2 add st8
-  swap # 24 shr # 255 and swap # 3 add st8
-)
-\macro f32_set ( # 2 shl add st32_le )                // ( val base idx -- )
+\word st32_le ( st32 )
+\macro f32_set ( # 2 shl add st32 )                   // ( val base idx -- )
 
 // Unary 3-arg `( src dst len -- )` shorthands (insert dummy `b = 0` automatically)
 \macro vrelu_u  ( tor # 0 swap fromr vrelu )
@@ -94,7 +89,7 @@
   heap
   heap # 16 add ld64
   sdot
-  heap ld64 L {{0xffffffff}} and
+  heap ld32
 )
 
 // ( alpha_f64 src dst len -- ) : dst[i] = alpha * src[i]

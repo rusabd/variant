@@ -2076,3 +2076,94 @@ fn test_unlimited_procs_large_words_long_branches_and_include_once_jit_parity() 
     // big_loops_proc(5) -> (5+4+3+2+1 = 15) + 4*10 = 55
     assert_eq!(s_jit, vec![4, 720, 222, 111, 55]);
 }
+
+#[test]
+fn test_load32_store32_and_f32_get_exact_page_boundary_guard_page() {
+    // Regression test for the page-exact `f32_get` `PROT_NONE` guard-page crash:
+    // `L {{4096}} # 3 ~` allocates exactly 1 page (1024 `f32` elements) with a trailing
+    // `4096`B `PROT_NONE` guard page immediately at `buf + 4096`.
+    // The old `f32_get` (`# 2 shl add ld64 L {{0xffffffff}} and`) executed an 8-byte load at
+    // `buf + 4092`, crossing into `[4096..4100)` (`SIGSEGV`).
+    // Native 4-byte `PRIM_LOAD32` (`|`) and `PRIM_STORE32` (`=`) stay strictly inside `[4092..4096)`,
+    // zero-extend 32-bit reads, preserve adjacent bytes on unaligned stores, and match across
+    // `run_fast`, `run_slow`, and `JitEngine` (including hw-pinned `r0`, memory `r8`, and `heap` peepholes).
+    let src = r#"
+        \include("linalg.var")
+
+        // Inlinable leaf (< 16 ops) exercising `ld32` / `st32`
+        \word copy_u32_leaf (
+            // ( src dst -- )
+            swap ld32 swap st32
+        )
+
+        // Allocate exact 4096B page right against PROT_NONE guard page!
+        L {{4096}} # 3 ~ w 0
+
+        // 1. Write & read last f32 element (index 1023 -> byte offset 4092..4096)
+        \f32(-42.5) r 0 L {{1023}} f32_set
+        r 0 L {{1023}} f32_get
+
+        // 2. Truncate 64-bit value with upper garbage via `r i =` and zero-extend via `r i |` (both r0 & r8)
+        r 0 L {{4092}} add w 1
+        r 0 L {{4088}} add w 8
+        L {{0xdeadbeefcafebabe}} r 1 =
+        L {{0xfeedface12345678}} r 8 =
+        r 1 |
+        r 8 |
+
+        // 3. Unaligned 32-bit store/load at `buf + 3` must NOT clobber surrounding sentinel bytes!
+        L {{0xaaaaaaaa55555555}} r 0 st64
+        L {{0x11223344}} r 0 # 3 add st32
+        r 0 # 2 add ld8
+        r 0 # 3 add ld32
+        r 0 # 7 add ld8
+
+        // 4. `heap` + `heap # off +` 32-bit peepholes + leaf copy
+        L {{0x9999999987654321}} heap =
+        heap |
+        r 8 heap # 36 add copy_u32_leaf
+        heap # 36 add |
+
+        // Free exact 4096B page (`( ptr size -- ) # 4 ~`)
+        r 0 L {{4096}} # 4 ~
+        ;
+    "#;
+
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let code = assemble_str(src, Some(&base)).expect("assemble load32/store32 guard-page test");
+
+    let run = |mode: u8| -> Vec<u64> {
+        let mut vm = Vm::new();
+        if mode == 1 {
+            vm.step_limit = Some(10_000_000); // forces `run_slow`
+        }
+        let entry = vm.load_chunk(&code).expect("load");
+        let res = if mode == 2 {
+            let mut jit = JitEngine::new(&mut vm);
+            jit.run(&mut vm, entry)
+        } else {
+            vm.run_from(entry)
+        };
+        assert!(
+            matches!(res, HaltReason::Returned(_)),
+            "mode {mode} failed: {:?}",
+            res
+        );
+        vm.stack_slice().to_vec()
+    };
+
+    let s_fast = run(0);
+    let s_slow = run(1);
+    let s_jit = run(2);
+    assert_eq!(s_fast, s_slow, "interp fast vs slow mismatch");
+    assert_eq!(s_fast, s_jit, "interp vs jit mismatch");
+
+    assert_eq!(s_jit[0], (-42.5f32).to_bits() as u64);
+    assert_eq!(s_jit[1], 0xcafe_babeu64);
+    assert_eq!(s_jit[2], 0x1234_5678u64);
+    assert_eq!(s_jit[3], 0x55u64); // byte 2 untouched
+    assert_eq!(s_jit[4], 0x1122_3344u64); // unaligned u32 at +3..+7
+    assert_eq!(s_jit[5], 0xaau64); // byte 7 untouched
+    assert_eq!(s_jit[6], 0x8765_4321u64);
+    assert_eq!(s_jit[7], 0x1234_5678u64);
+}

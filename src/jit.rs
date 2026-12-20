@@ -8,10 +8,10 @@ use crate::sys::{TrapOutcome, alloc_rw, alloc_rwx, dispatch_trap, free_rw};
 use crate::vec_ops::{VEC_F64_ADD_RELU_FUSED, exec_vec_op};
 use crate::vm::{
     HaltReason, PRIM_AND, PRIM_CTX, PRIM_DROP, PRIM_DUP, PRIM_FROM_R, PRIM_HERE, PRIM_HOOK,
-    PRIM_JUMP, PRIM_LIMIT, PRIM_LIT8, PRIM_LOAD8, PRIM_LOAD64, PRIM_MUL, PRIM_MUTATE, PRIM_NOP,
-    PRIM_OVER, PRIM_POKE, PRIM_REG_GET, PRIM_REG_PUT, PRIM_RET, PRIM_SHIFT, PRIM_STORE8,
-    PRIM_STORE64, PRIM_SUB, PRIM_SWAP, PRIM_SYS, PRIM_TO_R, PRIM_UDIVMOD, PRIM_VEC, PRIM_VIRAL,
-    PRIM_XOR, REG_INDEX_MASK, Vm, VmCtx, viral_copy_xor,
+    PRIM_JUMP, PRIM_LIMIT, PRIM_LIT8, PRIM_LOAD8, PRIM_LOAD32, PRIM_LOAD64, PRIM_MUL, PRIM_MUTATE,
+    PRIM_NOP, PRIM_OVER, PRIM_POKE, PRIM_REG_GET, PRIM_REG_PUT, PRIM_RET, PRIM_SHIFT, PRIM_STORE8,
+    PRIM_STORE32, PRIM_STORE64, PRIM_SUB, PRIM_SWAP, PRIM_SYS, PRIM_TO_R, PRIM_UDIVMOD, PRIM_VEC,
+    PRIM_VIRAL, PRIM_XOR, REG_INDEX_MASK, Vm, VmCtx, viral_copy_xor,
 };
 use variant_core::{
     VEC_F64_ADD, VEC_F64_AXPY, VEC_F64_DOT, VEC_F64_MUL, VEC_F64_RELU, VEC_F64_SCALE,
@@ -1087,7 +1087,8 @@ impl JitEngine {
                 match entry {
                     PRIM_NOP | PRIM_SUB | PRIM_XOR | PRIM_AND | PRIM_SHIFT | PRIM_MUL
                     | PRIM_UDIVMOD | PRIM_DUP | PRIM_SWAP | PRIM_DROP | PRIM_OVER
-                    | PRIM_LOAD64 | PRIM_LOAD8 | PRIM_STORE64 | PRIM_STORE8 => ip += 1,
+                    | PRIM_LOAD64 | PRIM_LOAD32 | PRIM_LOAD8 | PRIM_STORE64 | PRIM_STORE32
+                    | PRIM_STORE8 => ip += 1,
                     PRIM_LIT8 | PRIM_REG_GET | PRIM_REG_PUT => ip += 2,
                     _ => return false,
                 }
@@ -1141,11 +1142,11 @@ impl JitEngine {
                         cur -= 1;
                         ip += 1;
                     }
-                    PRIM_LOAD8 | PRIM_LOAD64 => {
+                    PRIM_LOAD8 | PRIM_LOAD32 | PRIM_LOAD64 => {
                         min_d = min_d.min(cur - 1);
                         ip += 1;
                     }
-                    PRIM_STORE8 | PRIM_STORE64 => {
+                    PRIM_STORE8 | PRIM_STORE32 | PRIM_STORE64 => {
                         min_d = min_d.min(cur - 2);
                         cur -= 2;
                         ip += 1;
@@ -1354,11 +1355,11 @@ impl JitEngine {
                             d -= 1;
                             ip += 1;
                         }
-                        PRIM_LOAD8 | PRIM_LOAD64 => {
+                        PRIM_LOAD8 | PRIM_LOAD32 | PRIM_LOAD64 => {
                             min_d = min_d.min(d - 1);
                             ip += 1;
                         }
-                        PRIM_STORE8 | PRIM_STORE64 => {
+                        PRIM_STORE8 | PRIM_STORE32 | PRIM_STORE64 => {
                             min_d = min_d.min(d - 2);
                             d -= 2;
                             ip += 1;
@@ -4227,6 +4228,21 @@ impl JitEngine {
                         cur_ip += 3;
                         continue;
                     }
+                    if e2 == PRIM_LOAD32 {
+                        self.mark_all_bytes(cur_ip, 3);
+                        st.flush_tos(&mut e);
+                        if is_hw_pinned_reg(idx) {
+                            e.mov_r32_mem(RBP, HW_REGS[idx as usize], 0);
+                        } else {
+                            e.mov_r64_mem(RAX, R12, reg_ctx_offset(idx) as i32);
+                            e.mov_r32_mem(RBP, RAX, 0);
+                        }
+                        e.add_r64_imm8(R13, 8);
+                        st.tos_in_rbp = true;
+                        st.known_depth += 1;
+                        cur_ip += 3;
+                        continue;
+                    }
                     if e2 == PRIM_LOAD64 {
                         self.mark_all_bytes(cur_ip, 3);
                         st.flush_tos(&mut e);
@@ -4258,6 +4274,26 @@ impl JitEngine {
                         } else {
                             e.mov_r64_mem(RDX, R12, reg_ctx_offset(idx) as i32);
                             e.mov_mem8_r8(RDX, 0, RCX);
+                        }
+                        cur_ip += 3;
+                        continue;
+                    }
+                    if e2 == PRIM_STORE32 {
+                        self.mark_all_bytes(cur_ip, 3);
+                        self.ensure_depth(&mut e, &mut st, 1);
+                        if st.tos_in_rbp {
+                            e.mov_r64_r64(RCX, RBP);
+                            st.tos_in_rbp = false;
+                        } else {
+                            e.mov_r64_mem(RCX, R13, 0);
+                        }
+                        e.sub_r64_imm8(R13, 8);
+                        st.known_depth -= 1;
+                        if is_hw_pinned_reg(idx) {
+                            e.mov_mem32_r32(HW_REGS[idx as usize], 0, RCX);
+                        } else {
+                            e.mov_r64_mem(RDX, R12, reg_ctx_offset(idx) as i32);
+                            e.mov_mem32_r32(RDX, 0, RCX);
                         }
                         cur_ip += 3;
                         continue;
@@ -6317,6 +6353,31 @@ impl JitEngine {
                         // Peek ahead for `hp [`, `hp ]`, `hp # <off> + [`, `hp # <off> + ]`, `hp # <off> + @`, `hp # <off> + !`, `hp # <off> +`
                         let b1 = unsafe { *((cur_ip + 1) as *const u8) };
                         let e1 = vm.ctx.ivt[b1 as usize];
+                        if e1 == PRIM_LOAD32 {
+                            self.mark_opcode_byte(cur_ip + 1);
+                            st.flush_tos(&mut e);
+                            e.mov_r32_mem(RBP, R15, 0);
+                            e.add_r64_imm8(R13, 8);
+                            st.tos_in_rbp = true;
+                            st.known_depth += 1;
+                            cur_ip += 2;
+                            continue;
+                        }
+                        if e1 == PRIM_STORE32 {
+                            self.mark_opcode_byte(cur_ip + 1);
+                            self.ensure_depth(&mut e, &mut st, 1);
+                            if st.tos_in_rbp {
+                                e.mov_r64_r64(RCX, RBP);
+                                st.tos_in_rbp = false;
+                            } else {
+                                e.mov_r64_mem(RCX, R13, 0);
+                            }
+                            e.sub_r64_imm8(R13, 8);
+                            st.known_depth -= 1;
+                            e.mov_mem32_r32(R15, 0, RCX);
+                            cur_ip += 2;
+                            continue;
+                        }
                         if e1 == PRIM_LOAD64 {
                             self.mark_opcode_byte(cur_ip + 1);
                             st.flush_tos(&mut e);
@@ -6438,6 +6499,39 @@ impl JitEngine {
                                     e.sub_r64_imm8(R13, 8);
                                     st.known_depth -= 1;
                                     self.emit_heap_store64_fast(&mut e, &mut st, off_val, cur_ip + 5);
+                                    cur_ip += 5;
+                                    continue;
+                                }
+                                if e4 == PRIM_LOAD32 {
+                                    self.mark_opcode_byte(cur_ip + 1);
+                                    self.is_live_operand(off_addr);
+                                    self.mark_opcode_byte(cur_ip + 3);
+                                    self.mark_all_bytes(e3, 6);
+                                    self.mark_opcode_byte(cur_ip + 4);
+                                    st.flush_tos(&mut e);
+                                    e.mov_r32_mem(RBP, R15, off_val);
+                                    e.add_r64_imm8(R13, 8);
+                                    st.tos_in_rbp = true;
+                                    st.known_depth += 1;
+                                    cur_ip += 5;
+                                    continue;
+                                }
+                                if e4 == PRIM_STORE32 {
+                                    self.mark_opcode_byte(cur_ip + 1);
+                                    self.is_live_operand(off_addr);
+                                    self.mark_opcode_byte(cur_ip + 3);
+                                    self.mark_all_bytes(e3, 6);
+                                    self.mark_opcode_byte(cur_ip + 4);
+                                    self.ensure_depth(&mut e, &mut st, 1);
+                                    if st.tos_in_rbp {
+                                        e.mov_r64_r64(RCX, RBP);
+                                        st.tos_in_rbp = false;
+                                    } else {
+                                        e.mov_r64_mem(RCX, R13, 0);
+                                    }
+                                    e.sub_r64_imm8(R13, 8);
+                                    st.known_depth -= 1;
+                                    e.mov_mem32_r32(R15, off_val, RCX);
                                     cur_ip += 5;
                                     continue;
                                 }
@@ -6727,6 +6821,35 @@ impl JitEngine {
                                     }
                                 }
                                 // 4e. `hp # <off> + @` (1-insn `movzx ebp, BYTE PTR [r15+off]`, plus `dup # 0 gt while` fusion!)
+                                if e4 == PRIM_LOAD32 {
+                                    self.mark_all_bytes(cur_ip, 5);
+                                    self.operand_addrs.insert(off_addr);
+                                    self.mark_all_bytes(e3, 6);
+                                    st.flush_tos(&mut e);
+                                    e.mov_r32_mem(RBP, R15, off_val);
+                                    e.add_r64_imm8(R13, 8);
+                                    st.tos_in_rbp = true;
+                                    st.known_depth += 1;
+                                    cur_ip += 5;
+                                    continue;
+                                }
+                                if e4 == PRIM_STORE32 {
+                                    self.mark_all_bytes(cur_ip, 5);
+                                    self.operand_addrs.insert(off_addr);
+                                    self.mark_all_bytes(e3, 6);
+                                    self.ensure_depth(&mut e, &mut st, 1);
+                                    if st.tos_in_rbp {
+                                        e.mov_r64_r64(RCX, RBP);
+                                        st.tos_in_rbp = false;
+                                    } else {
+                                        e.mov_r64_mem(RCX, R13, 0);
+                                    }
+                                    e.sub_r64_imm8(R13, 8);
+                                    st.known_depth -= 1;
+                                    e.mov_mem32_r32(R15, off_val, RCX);
+                                    cur_ip += 5;
+                                    continue;
+                                }
                                 if e4 == PRIM_LOAD8 {
                                     // Check `hp # <off> + @ d # 0 gt (if|while)` (e.g. fannkuch `A_PERM ld8 dup # 0 gt while`)!
                                     if vm.ctx.ivt[unsafe { *((cur_ip + 5) as *const u8) } as usize]
@@ -7077,7 +7200,7 @@ impl JitEngine {
                 }
             }
             // Use caller_next_ip for store invalidation resume inside inlined leaves!
-            let op_ip = if entry == PRIM_STORE8 || entry == PRIM_STORE64 {
+            let op_ip = if entry == PRIM_STORE8 || entry == PRIM_STORE32 || entry == PRIM_STORE64 {
                 caller_next_ip - 1
             } else {
                 ip
@@ -7386,6 +7509,7 @@ impl JitEngine {
         match (width, imm8) {
             (1, Some(v)) => e.mov_mem8_imm8(addr_reg, 0, v),
             (1, None) => e.mov_mem8_r8(addr_reg, 0, RCX),
+            (4, None) => e.mov_mem32_r32(addr_reg, 0, RCX),
             (8, None) => e.mov_mem_r64(addr_reg, 0, RCX),
             _ => unreachable!(),
         }
@@ -7886,6 +8010,18 @@ impl JitEngine {
                 st.tos_in_rbp = true;
                 false
             }
+            PRIM_LOAD32 => {
+                self.ensure_depth(e, st, 1);
+                if st.tos_in_rbp {
+                    e.mov_r64_r64(RAX, RBP);
+                } else {
+                    e.mov_r64_mem(RAX, R13, 0);
+                }
+                self.emit_ctx_load_sync(e, st, RAX);
+                e.mov_r32_mem(RBP, RAX, 0);
+                st.tos_in_rbp = true;
+                false
+            }
             PRIM_LOAD64 => {
                 self.ensure_depth(e, st, 1);
                 if st.tos_in_rbp {
@@ -7910,6 +8046,20 @@ impl JitEngine {
                 e.sub_r64_imm8(R13, 16);
                 st.known_depth -= 2;
                 self.emit_unified_store(e, st, RDX, 1, None, cur_ip + 1, false);
+                false
+            }
+            PRIM_STORE32 => {
+                self.ensure_depth(e, st, 2);
+                if st.tos_in_rbp {
+                    e.mov_r64_r64(RDX, RBP);
+                    st.tos_in_rbp = false;
+                } else {
+                    e.mov_r64_mem(RDX, R13, 0);
+                }
+                e.mov_r64_mem(RCX, R13, -8);
+                e.sub_r64_imm8(R13, 16);
+                st.known_depth -= 2;
+                self.emit_unified_store(e, st, RDX, 4, None, cur_ip + 1, false);
                 false
             }
             PRIM_STORE64 => {
@@ -9284,6 +9434,12 @@ impl Emitter {
         self.u32(imm);
     }
 
+    fn mov_r32_mem(&mut self, dst: u8, base: u8, disp: i32) {
+        self.rex(false, dst, 0, base);
+        self.u8(0x8B);
+        self.emit_modrm_disp(dst, base, disp);
+    }
+
     fn mov_r64_mem(&mut self, dst: u8, base: u8, disp: i32) {
         self.rex(true, dst, 0, base);
         self.u8(0x8B);
@@ -9308,6 +9464,12 @@ impl Emitter {
         self.u8(0x83);
         self.emit_modrm_disp(5, base, disp);
         self.u8(imm as u8);
+    }
+
+    fn mov_mem32_r32(&mut self, base: u8, disp: i32, src: u8) {
+        self.rex(false, src, 0, base);
+        self.u8(0x89);
+        self.emit_modrm_disp(src, base, disp);
     }
 
     fn mov_mem_r64(&mut self, base: u8, disp: i32, src: u8) {

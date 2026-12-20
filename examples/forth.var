@@ -22,6 +22,8 @@
 \macro not   ( # 0 # 1 - ^ )
 \macro ld8   ( @ )
 \macro st8   ( ! )
+\macro ld32  ( | )
+\macro st32  ( = )
 \macro ld64  ( [ )
 \macro st64  ( ] )
 \macro ctx   ( % )

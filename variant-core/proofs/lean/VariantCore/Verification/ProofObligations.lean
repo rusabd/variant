@@ -1325,4 +1325,39 @@ theorem eval_udivmod_euclidean_spec (a b : Std.U64) :
       rw [BitVec.lt_def, BitVec.toNat_umod]
       exact Nat.mod_lt abv.toNat hpos
 
+/-! ## 14. Core 32-Bit Load/Store (`PRIM_LOAD32 = 30`, `PRIM_STORE32 = 31`) Semantics -/
+
+/-- `PRIM_LOAD32` (`|`, 30) and `PRIM_STORE32` (`=`, 31) claim the final two built-in
+    VM primitive slots strictly below `PRIM_LIMIT = 32`. -/
+theorem prim_load32_store32_are_primitives :
+    is_primitive_entry PRIM_LOAD32 = ok true ∧
+    is_primitive_entry PRIM_STORE32 = ok true := by
+  unfold is_primitive_entry PRIM_LOAD32 PRIM_STORE32 PRIM_LIMIT
+  constructor <;> (apply congrArg ok; decide)
+
+/-- `eval_u32_zero_ext` models 32-bit store truncation (`=`) composed with 32-bit zero-extending
+    load (`|` / x86-64 `mov ebp, [rax]`): it agrees bit-for-bit with `(val.bv.setWidth 32).zeroExtend 64`,
+    bounds the result strictly below `2^32`, and is idempotent. -/
+theorem eval_u32_zero_ext_idempotent_bounds_spec (val : Std.U64) :
+    alu.eval_u32_zero_ext val = ok (⟨(val.bv.setWidth 32).zeroExtend 64⟩ : Std.U64) ∧
+    ((val.bv.setWidth 32).zeroExtend 64).toNat < 2 ^ 32 ∧
+    (do
+      let x ← alu.eval_u32_zero_ext val
+      alu.eval_u32_zero_ext x) = alu.eval_u32_zero_ext val := by
+  cases val with | mk vbv =>
+  dsimp only [UScalarTy.numBits] at vbv
+  simp only [alu.eval_u32_zero_ext, bind_ok]
+  refine ⟨?_, ?_, ?_⟩
+  · apply congrArg ok
+    apply uscalar_ext
+    change vbv &&& 4294967295#64 = (vbv.setWidth 32).zeroExtend 64
+    bv_decide
+  · have hlt : (vbv.setWidth 32).zeroExtend 64 < 4294967296#64 := by bv_decide
+    rw [BitVec.lt_def] at hlt
+    exact hlt
+  · apply congrArg ok
+    apply uscalar_ext
+    change (vbv &&& 4294967295#64) &&& 4294967295#64 = vbv &&& 4294967295#64
+    bv_decide
+
 end VariantCore.Verification
