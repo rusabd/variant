@@ -14,7 +14,7 @@
   begin
     r 2 r 1 lt
   while
-    op # 144 add ld64  r 0 r 2 # 2 shl add  st32_le
+    op # 144 add ld64  r 0 r 2 # 2 shl add  st32
     r 2 # 1 add w 2
   repeat
 )
@@ -29,10 +29,10 @@
 
 \proc optim_init_f32 (
   mp # 88 add ld64 dup # 2 shl op # 152 add st64
-  op # 152 add ld64 # 64 add # 3 ~ dup op        st64 over szero
-  op # 152 add ld64 # 64 add # 3 ~ dup op # 8  add st64 over szero
-  op # 152 add ld64 # 64 add # 3 ~ op # 16 add st64
-  op # 152 add ld64 # 64 add # 3 ~ op # 24 add st64
+  op # 152 add ld64 # 3 ~ dup op        st64 over szero
+  op # 152 add ld64 # 3 ~ dup op # 8  add st64 over szero
+  op # 152 add ld64 # 3 ~ op # 16 add st64
+  op # 152 add ld64 # 3 ~ op # 24 add st64
   op # 152 add ld64 # 64 add # 3 ~ dup op # 32 add st64 over \f32(1.0) fill_const_f32
   op # 152 add ld64 # 64 add # 3 ~ dup op # 136 add st64 swap \f32(1e-16) fill_const_f32
 

@@ -379,36 +379,11 @@ j {->vec_hooks1b}
   tor over fromr vexp
 )
 
-// --- Kernel 3: Vectorized Causal Softmax Forward & Backward on `[T, T]` ---
-// Pin hot inner max-scan loop variables to hardware registers `r0..r3` (`R8..R11` in JIT)!
-
-\macro f64_ukey63_r3 (
-  dup # 63 shr r 3 and r 3 add # 1 add xor # 1 shr r 3 and
-)
-
-\word causal_sm_max_loop (
-  begin
-    r 0 r 1 lt
-  while
-    r 0 ld64 dup f64_ukey63_r3
-    dup r 2 gt if w 2 w 6 else drop drop then
-    r 0 # 8 add w 0
-  repeat
-)
-
-\macro causal_sm_max (
-  r 0 s0_set  r 1 s1_set  r 2 s2_set  r 3 s3_set
-  L {{0x7fffffffffffffff}} w 3
-  r 1 ld64 dup w 6 f64_ukey63_r3 w 2
-  s1_get # 8 add w 0
-  s1_get s3_get # 3 shl add w 1
-  causal_sm_max_loop
-  s0_get w 0  s1_get w 1  s2_get w 2  s3_get w 3
-)
+// --- Kernel 3: Vectorized Causal Softmax Forward & Backward on `[T, T]` (inline AVX2 `vmax`/`vsum` + `vexp`) ---
 
 \word causal_sm_sub_row (
   r 0 # 1 add w 3
-  causal_sm_max
+  r 1 r 3 vmax_val w 6
   r 1 r 2 r 3 vcopy
   r 6 f64_neg  wp # 224 add ld64  r 2  r 3 vaxpy_s
   r 1 r 8 add w 1
@@ -422,7 +397,7 @@ j {->vec_hooks1b}
   else
     drop
   then
-  r 2  wp # 224 add ld64  r 3 vdot_val frcp
+  r 2 r 3 vsum_val frcp
   r 2  dup  r 3 vscale_s
   r 2 r 8 add w 2
 )
@@ -528,7 +503,7 @@ j {->vec_hooks1b}
 )
 
 \word ce_sub_max_row (
-  r 5 w 3 causal_sm_max
+  r 1 r 5 vmax_val w 6
   r 6 f64_neg  wp # 224 add ld64  r 1  r 5 vaxpy_s
   r 1 r 8 add w 1
 )
@@ -540,7 +515,7 @@ j {->vec_hooks1b}
 )
 
 \word ce_one_row (
-  r 1  wp # 224 add ld64  r 5 vdot_val w 7
+  r 1 r 5 vsum_val w 7
   r 2 r 0 # 1 shl add ld16 w 3
   r 1 r 3 # 3 shl add ld64 r 7 fdiv
   dup \f64(1e-30) f64_lt if drop \f64(1e-30) then

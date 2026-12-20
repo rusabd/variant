@@ -11,40 +11,8 @@
 \proc ap ( hp L {{1024}} add )
 \proc wp ( hp L {{1280}} add )
 
-\macro ld32f ( ld64 L {{0xffffffff}} and )
 \macro f32_one ( \f32(1.0) )
-
-// --- Exact IEEE-754 `f32 <-> f64` Scalar Bit Conversions (preserve `r0..r15`) ---
-
-// `( b32 -- b64 )`
-\proc f32_to_f64 (
-  L {{0xffffffff}} and
-  dup # 23 shr # 255 and
-  dup # 1 lt if
-    drop # 31 shr # 63 shl ;
-  then
-  L {{896}} add # 52 shl
-  swap dup # 31 shr # 63 shl
-  swap L {{0x7fffff}} and # 29 shl
-  add add
-)
-
-// `( b64 -- b32 )`
-\proc f64_to_f32 (
-  dup # 63 shr # 1 and # 31 shl s5_set
-  dup # 52 shr L {{0x7ff}} and L {{896}} sub
-  dup # 1 lt if
-    drop drop s5_get ;
-  then
-  swap L {{0x000fffffffffffff}} and L {{0x10000000}} add # 29 shr
-  dup L {{0x800000}} eq64 if
-    drop # 0 swap # 1 add swap
-  then
-  over # 254 gt if
-    drop drop s5_get L {{0x7f7fffff}} add ;
-  then
-  swap # 23 shl add s5_get add
-)
+// `ld32` (`|`), `st32` (`=`), `f32_to_f64`, `f64_to_f32`, `smax_val`, `ssum_val` come from `linalg.var`.
 
 // --- RoPE Table Precomputation in `f32` (`rope_cos[MAX_T, HD]`, `rope_sin[MAX_T, HD]`) ---
 
@@ -78,7 +46,7 @@
   begin
     r 2 r 1 lt
   while
-    f32_one r 0 r 2 # 2 shl add st32_le
+    f32_one r 0 r 2 # 2 shl add st32
     r 2 # 1 add w 2
   repeat
 )
@@ -91,14 +59,14 @@
     r 2 r 1 lt
   while
     rng_f64_normal wp ld64 fmul f64_to_f32
-    r 0 r 2 # 2 shl add st32_le
+    r 0 r 2 # 2 shl add st32
     r 2 # 1 add w 2
   repeat
 )
 
-// --- Dynamic `f32` Model Allocator (+64B padding before guard page for fast `ld32f`) ---
+// --- Dynamic `f32` Model Allocator (exact 4-byte `ld32`/`st32`, trailing `PROT_NONE` guard pages) ---
 
-\macro alloc_f32_bytes ( # 64 add # 3 ~ )
+\macro alloc_f32_bytes ( # 3 ~ )
 
 \proc model_alloc_acts_f32 (
   mp # 8 add ld64 mp # 72 add ld64 mul mp # 16 add ld64 mul # 2 shl wp st64
@@ -266,7 +234,7 @@
 
 \proc rmsnorm_fwd_row_f32 (
   r 0 dup r 6 sdot_val f32_to_f64 mp # 136 add ld64 fmul \f64(1e-5) fadd frsqrt f64_to_f32
-  dup r 3 st32_le
+  dup r 3 st32
   r 0 r 2 r 6 sscale_s
   r 2 r 1 r 4 r 6 smul
   r 0 r 7 add w 0
@@ -357,28 +325,7 @@
   repeat
 )
 
-// --- Kernel 3: Vectorized Causal Softmax Forward (`f32`, single-pass AVX2 `sexp`) ---
-// Pin hot inner max-scan loop variables to hardware registers `r0..r3` (`R8..R11` in JIT)!
-
-\macro f32_ukey_r3 (
-  dup # 31 shr r 3 mul L {{0x80000000}} add xor
-)
-
-\proc causal_sm_max_f32 (
-  r 0 s0_set  r 1 s1_set  r 2 s2_set  r 3 s3_set
-  L {{0x7fffffff}} w 3
-  r 1 ld32f dup w 6 f32_ukey_r3 w 2
-  s1_get # 4 add w 0
-  s1_get s3_get # 2 shl add w 1
-  begin
-    r 0 r 1 lt
-  while
-    r 0 ld32f dup f32_ukey_r3
-    dup r 2 gt if w 2 w 6 else drop drop then
-    r 0 # 4 add w 0
-  repeat
-  s0_get w 0  s1_get w 1  s2_get w 2  s3_get w 3
-)
+// --- Kernel 3: Vectorized Causal Softmax Forward (`f32`, inline AVX2 `smax`/`ssum` + `sexp`) ---
 
 \proc causal_softmax_fwd_f32 (
   dup wp # 40 add st64 w 2  w 1
@@ -388,7 +335,7 @@
     r 0 r 5 lt
   while
     r 0 # 1 add w 3
-    causal_sm_max_f32
+    r 1 r 3 smax_val w 6
     r 1 r 2 r 3 scopy
     r 6 f32_neg  wp # 224 add ld64  r 2  r 3 saxpy_s
     r 1 r 8 add w 1
@@ -408,7 +355,7 @@
     else
       drop
     then
-    r 2  wp # 224 add ld64  r 3 sdot_val f32_to_f64 frcp f64_to_f32
+    r 2 r 3 ssum_val f32_to_f64 frcp f64_to_f32
     r 2  dup  r 3 sscale_s
     r 2 r 8 add w 2
     r 0 # 1 add w 0
@@ -491,7 +438,7 @@
   begin
     r 0 mp # 64 add ld64 lt
   while
-    r 5 w 3 causal_sm_max_f32
+    r 1 r 5 smax_val w 6
     r 6 f32_neg  wp # 224 add ld64  r 1  r 5 saxpy_s
     r 1 r 8 add w 1
     r 0 # 1 add w 0
@@ -506,14 +453,14 @@
   begin
     r 0 mp # 64 add ld64 lt
   while
-    r 1  wp # 224 add ld64  r 5 sdot_val f32_to_f64 w 7
+    r 1 r 5 ssum_val f32_to_f64 w 7
     r 2 r 0 # 1 shl add ld16 w 3
-    r 1 r 3 # 2 shl add ld32f f32_to_f64 r 7 fdiv
+    r 1 r 3 # 2 shl add ld32 f32_to_f64 r 7 fdiv
     dup \f64(1e-30) f64_lt if drop \f64(1e-30) then
     fln wp # 64 add ld64 swap fsub wp # 64 add st64
 
     mp # 152 add ld64 r 7 fdiv f64_to_f32  r 1  dup  r 5 sscale_s
-    r 1 r 3 # 2 shl add dup ld32f f32_to_f64 mp # 152 add ld64 fsub f64_to_f32 swap st32_le
+    r 1 r 3 # 2 shl add dup ld32 f32_to_f64 mp # 152 add ld64 fsub f64_to_f32 swap st32
     r 1 r 8 add w 1
     r 0 # 1 add w 0
   repeat

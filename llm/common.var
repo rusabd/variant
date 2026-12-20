@@ -58,8 +58,7 @@ j {->u16_hooks}
   $ # {$ - 1 - fn_st16} - # 'g' k
 \macro ld16 ( e )
 \macro st16 ( g )
-\macro ld32 ( dup ld16 swap # 2 add ld16 # 16 shl add )
-\macro st32 ( over L {{0xffff}} and over st16 swap # 16 shr L {{0xffff}} and swap # 2 add st16 )
+// `ld32` (`|`) and `st32` (`=`) are 1-byte native core primitives defined in `forth.var`.
 
 // --- 64-bit Integer Multiply & Unsigned Division (1-byte native core `*` and `/`) ---
 

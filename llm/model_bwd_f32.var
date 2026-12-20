@@ -11,7 +11,7 @@
   r 0 r 1 r 8 r 6 smul
   r 8 r 2 r 6 sdot_val f32_to_f64 mp # 136 add ld64 fmul f64_neg f64_to_f32
   r 2 r 8 r 6 saxpy_s
-  r 3 ld32f r 8 dup r 6 sscale_s
+  r 3 ld32 r 8 dup r 6 sscale_s
   r 4 r 8 r 4 r 6 sadd
   r 0 r 7 add w 0
   r 2 r 7 add w 2

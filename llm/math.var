@@ -37,23 +37,15 @@ j {->math_hooks1}
 
 j {->math_hooks2}
 :fn_flt  f64_key swap f64_key swap slt64 ;
-:fn_itof L {{0x4338000000000000}} add \f64(6755399441055744.0) J ;
 :math_hooks2
   $ # {$ - 1 - fn_flt}  - # 'M' k
-  $ # {$ - 1 - fn_itof} - # 'N' k
 
 \macro fadd       ( I )
 \macro fsub       ( J )
 \macro fmul       ( K )
 \macro f64_lt     ( M )
 \macro f64_gt     ( swap f64_lt )
-\macro i64_to_f64 ( N )
-
-// ( x_f64 -- k_i64_nearest )
-\macro f64_round_i64 (
-  \f64(6755399441055744.0) fadd
-  L {{0x4338000000000000}} sub
-)
+// Full-range IEEE-754 `i64_to_f64`, `f64_round_i64`, and `u64_to_f64_u01` come from `linalg.var`.
 
 // --- Tier 1: Full 53-Bit Reciprocal, Division, Inverse Sqrt & Sqrt (1-byte hooks 'E','O','P','Q','R') ---
 
@@ -217,8 +209,7 @@ j {->alg_hooks2}
 
 // ( -- u_f64 ) : Exact IEEE-754 Uniform(0, 1) strictly in `[2^-52, 1 - 2^-52]` (safe for `fln` & CDF `< 1.0`!)
 \macro rng_f64_u01 (
-  rng_u64 # 12 shr L {{0xffffffffffffe}} and # 1 add
-  L {{0x3ff0000000000000}} add f1 fsub
+  rng_u64 u64_to_f64_u01
 )
 
 // ( -- z_f64 ) : Standard Normal N(0, 1) via exact Box-Muller transform
