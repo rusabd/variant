@@ -1,0 +1,127 @@
+// llm/sampler_f32.var — Temperature + Top-K Autoregressive Sampler for `f32` Llama (`model_f32.var`)
+//
+// Assumes `model_f32.var` and `bpe_print_tok` are defined before this file.
+// Uses `heap + 1856 .. 1991` (`sb + 0 .. 135`) for sampling state.
+
+\proc sb ( hp L {{1856}} add )
+
+\proc topk_pick_one_f32 (
+  # 0 w 2
+  \f64(-1e30) w 3
+  # 0 w 4
+  begin
+    r 4 r 1 lt
+  while
+    r 0 r 4 # 3 shl add ld64
+    dup r 3 f64_gt if w 3  r 4 w 2 else drop then
+    r 4 # 1 add w 4
+  repeat
+  \f64(-1e30) r 0 r 2 # 3 shl add st64
+)
+
+\proc sample_next_token_f32 (
+  // `( logits_f64_row temp_f64 top_k -- tok_id )`
+  sb w 10
+  r 10 # 40 add st64
+  r 10 # 32 add st64
+  mp # 184 add ld64 dup w 0
+  dup L {{20480}} add r 10 # 56 add st64
+  L {{28672}} add r 10 # 64 add st64
+  r 0  mp ld64 dup w 1 vcopy
+
+  # 0 w 5
+  begin
+    r 5 r 10 # 40 add ld64 lt
+  while
+    topk_pick_one_f32
+    r 2  r 10 # 56 add ld64 r 5 # 3 shl add  st64
+    r 3  r 10 # 64 add ld64 r 5 # 3 shl add  st64
+    r 5 # 1 add w 5
+  repeat
+
+  r 10 # 32 add ld64 \f64(0.01) f64_lt if r 10 # 56 add ld64 ld64 ; then
+  r 10 # 40 add ld64 # 2 lt if r 10 # 56 add ld64 ld64 ; then
+
+  r 10 # 32 add ld64 frcp w 6
+  r 10 # 64 add ld64 ld64 w 7
+  # 0 w 8  # 0 w 5
+  begin
+    r 5 r 10 # 40 add ld64 lt
+  while
+    r 10 # 64 add ld64 r 5 # 3 shl add
+    dup ld64 r 7 fsub r 6 fmul fexp
+    dup rot st64
+    r 8 fadd w 8
+    r 5 # 1 add w 5
+  repeat
+
+  sb w 10
+  rng_f64_u01 r 8 fmul w 9
+  # 0 w 8  # 0 w 5
+  r 10 # 56 add ld64 r 10 # 40 add ld64 # 1 sub # 3 shl add ld64 w 2
+  begin
+    r 5 r 10 # 40 add ld64 lt
+  while
+    r 8  r 10 # 64 add ld64 r 5 # 3 shl add ld64  fadd w 8
+    r 9 r 8 f64_gt not if
+      r 10 # 56 add ld64 r 5 # 3 shl add ld64 w 2
+      r 10 # 40 add ld64 w 5
+    else
+      r 5 # 1 add w 5
+    then
+  repeat
+  r 2
+)
+
+\proc gen_window_setup_f32 (
+  sb w 10
+  r 10 # 80 add ld64 dup mp # 80 add ld64 gt if
+    drop mp # 80 add ld64 dup r 10 # 128 add st64 w 3
+    r 10 # 80 add ld64 r 3 sub # 1 shl r 10 # 72 add ld64 add w 4 ;
+  then
+  dup r 10 # 128 add st64 w 3
+  r 10 # 72 add ld64 w 4
+)
+
+\proc gen_append_tok_f32 (
+  sb w 10
+  r 10 # 72 add ld64  r 10 # 80 add ld64 # 1 shl add  st16
+  r 10 # 80 add ld64 # 1 add r 10 # 80 add st64
+)
+
+\proc generate_stream_f32 (
+  sb # 104 add st64
+  sb # 96  add st64
+  sb # 88  add st64
+  sb # 80  add st64
+  sb # 72  add st64
+  mp # 48 add ld64 sb # 112 add st64
+  mp # 56 add ld64 sb # 120 add st64
+
+  # 0 sb # 48 add st64
+  begin
+    sb # 48 add ld64 sb # 88 add ld64 lt
+  while
+    gen_window_setup_f32
+    # 1 r 3 model_set_batch_seq
+    r 4 # 0 model_forward_f32 drop
+    sb w 10
+    mp # 224 add ld64  r 10 # 128 add ld64 # 1 sub mp ld64 mul # 2 shl add w 0
+    mp # 184 add ld64 L {{65536}} add dup w 1
+    # 0 w 2
+    begin
+      r 2 mp ld64 lt
+    while
+      r 0 r 2 # 2 shl add ld32f f32_to_f64
+      r 1 r 2 # 3 shl add st64
+      r 2 # 1 add w 2
+    repeat
+    r 10 # 96 add ld64  r 10 # 104 add ld64  sample_next_token_f32
+    dup bpe_print_tok
+    gen_append_tok_f32
+    sb # 48 add ld64 # 1 add sb # 48 add st64
+  repeat
+
+  sb # 112 add ld64  sb # 120 add ld64  model_set_batch_seq
+  sb # 80 add ld64
+)

@@ -27,49 +27,8 @@
 )
 \macro bpe_print_tok ( bpe_decode_tok print_str )
 
-// Autoregressive Top-K Sampler over `f32` final-row logits (converts `V` logits to `f64` scratch)
-\include_once("sampler.var")
-
-\proc generate_stream_f32 (
-  sb w 10
-  r 10 # 104 add st64
-  r 10 # 96  add st64
-  r 10 # 88  add st64
-  r 10 # 80  add st64
-  r 10 # 72  add st64
-  mp # 48 add ld64 r 10 # 112 add st64
-  mp # 56 add ld64 r 10 # 120 add st64
-
-  # 0 w 11
-  begin
-    r 11 sb # 88 add ld64 lt
-  while
-    r 11 tor
-    gen_window_setup
-    # 1 r 3 model_set_batch_seq
-    r 4 # 0 model_forward_f32 drop
-    sb w 10
-    // Convert `f32` row `T-1` of `mp+224` (`V` floats) into `mp+184` (`f64` scratch) for `sample_next_token`
-    mp # 224 add ld64  r 10 # 128 add ld64 # 1 sub mp ld64 mul # 2 shl add w 0
-    mp # 184 add ld64 L {{65536}} add dup w 1
-    # 0 w 2
-    begin
-      r 2 mp ld64 lt
-    while
-      r 0 r 2 # 2 shl add ld32f f32_to_f64
-      r 1 r 2 # 3 shl add st64
-      r 2 # 1 add w 2
-    repeat
-    r 10 # 96 add ld64  r 10 # 104 add ld64  sample_next_token
-    dup gen_append_tok
-    bpe_print_tok
-    fromr # 1 add w 11
-  repeat
-
-  sb w 10
-  r 10 # 112 add ld64  r 10 # 120 add ld64  model_set_batch_seq
-  sb # 80 add ld64
-)
+// Autoregressive Top-K Sampler over `f32` final-row logits
+\include_once("sampler_f32.var")
 
 \proc trp ( hp L {{2048}} add )
 

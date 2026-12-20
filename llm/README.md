@@ -35,31 +35,33 @@ An end-to-end Large Language Model training and inference pipeline implemented *
 | `llm/model_bwd_f32.var` | 158 | Single-precision (`f32`) analytic backward pass (`sgemm_set_nt`, `sgemm_tn`, zero matrix transposes) |
 | `llm/optim_f32.var` | 152 | Single-precision (`f32`) 16-core vectorized AdamW (`srsqrt_u`) & `"VARLLM32"` checkpoint I/O |
 | `llm/gradcheck_f32.var` | 88 | Exhaustive `1,160`-parameter `f32` analytic vs. central finite-difference gradient verifier (`max_err < 1e-4`) |
-| `llm/train_f32.var` | 248 | 16-core `f32` training loop (`3,672,320` params, `B=8, T=256`, **`4,993–5,043 tok/s`**, half tensor memory) |
-| `llm/generate.var` | 104 | Standalone BPE prompt encoder + autoregressive Simple English Wikipedia article generator (`stdin` or 4-prompt showcase) |
+| `llm/sampler_f32.var` | 118 | Temperature + Top-K causal autoregressive token sampler for `f32` logits |
+| `llm/train_f32.var` | 208 | 16-core `f32` training loop (`3,672,320` params, `B=8, T=256`, **`4,973–5,043 tok/s`**, `7m 18s` / 1,000 steps) |
+| `llm/generate_f32.var` | 91 | Standalone `f32` BPE prompt encoder + autoregressive Wikipedia generator (`ckpt_f32_best.bin`) |
+| `llm/generate.var` | 104 | Standalone `f64` BPE prompt encoder + autoregressive Wikipedia generator (`ckpt_best.bin`) |
 
 ---
 
-## Training Results (16 Pinned Xeon E5-2699 v3 Cores, `21m16s`)
+## Training Results (16 Pinned Xeon E5-2699 v3 Cores: `7m 18s` in `f32` vs `21m 16s` Baseline)
 
 Configuration: `N_PARAMS = 3,672,320` (`VOCAB = 2048`, `LAYERS = 4`, `D_MODEL = 256`, `N_HEADS = 4`, `D_FF = 1024`, `BATCH = 8`, `SEQ_LEN = 256` = `2,048` tokens/step), `1,000` steps (`2,048,000` tokens), `max_lr = 2.0e-3 -> 2.0e-4`, `warmup = 50` steps, `weight_decay = 0.1`, `grad_clip = 1.0`. Sustained throughput on 16 pinned Xeon E5-2699 v3 cores (`taskset -c 0-15`):
-- **Baseline (`f64`, pre-upgrade)**: `1,665–1,719 tokens/sec` (`1.19 s/step`, `919 MB` RSS)
+- **Baseline (`f64`, pre-upgrade)**: `1,665–1,719 tokens/sec` (`21m 16s` total wall time, `919 MB` RSS, `85 MiB` checkpoint)
 - **Upgraded `f64` (`llm/train.var`)**: **`4,528–4,644 tokens/sec`** (`0.44 s/step`, **`2.63×–2.70×` speedup**)
-- **Upgraded `f32` (`llm/train_f32.var`)**: **`4,993–5,043 tokens/sec`** (`0.40 s/step`, **`2.90×–2.93×` speedup**, `606 MB` RSS incl. `245 MiB` dataset)
+- **Upgraded `f32` (`llm/train_f32.var`)**: **`4,973–5,043 tokens/sec`** pure training / **`4,753 tokens/sec`** net incl. 10 evals + 20 checkpoints + 10 live samples (**`7m 18s` (`437.55s`) total wall time — `2.92×` faster**, `606 MB` RSS, `43 MiB` checkpoint)
 
-| Step | Tokens Seen | Val Loss | Val Perplexity | Notes |
-|---:|---:|---:|---:|---|
-| 0 | 0 | `7.6475` | `2095.37` | Random initialization (`ln(2048) = 7.6246`) |
-| 100 | 204,800 | `5.7091` | `301.59` | Post-warmup (`lr = 0.0020`) |
-| 200 | 409,600 | `5.2830` | `196.95` | Word morphology & punctuation emerge |
-| 300 | 614,400 | `5.1022` | `164.38` | Dates, headings & Markdown sections emerge |
-| 400 | 819,200 | `4.9075` | `135.30` | `== References ==` & bullet structure |
-| 500 | 1,024,000 | `4.7227` | `112.47` | Mid-training cosine decay (`lr = 0.0012`) |
-| 600 | 1,228,800 | `4.6149` | `100.97` | Train batch losses reach `3.37` (`ppl = 29.1`) |
-| 700 | 1,433,600 | `4.4992` | `89.95` | Multi-sentence encyclopedic clauses |
-| 800 | 1,638,400 | `4.4216` | `83.23` | Biographical `(born ...)` templates |
-| 900 | 1,843,200 | `4.3716` | `79.17` | Fine cosine tail (`lr = 0.0002`) |
-| **1000** | **2,048,000** | **`4.3450`** | **`77.09`** | **27.2x validation perplexity reduction** |
+| Step | Tokens Seen | `f32` Val Loss (`f64` Baseline) | `f32` Val Perplexity | Elapsed (`f32`) | Notes |
+|---:|---:|---:|---:|---:|---|
+| 0 | 0 | `7.6475` (`7.6475`) | `2095.37` | `0s` | Random initialization (`ln(2048) = 7.6246`) |
+| 100 | 204,800 | `5.7091` (`5.7091`) | `301.59` | `40s` | Post-warmup (`lr = 0.0020`) |
+| 200 | 409,600 | `5.2867` (`5.2830`) | `197.69` | `83s` | Word morphology & punctuation emerge |
+| 300 | 614,400 | `5.0984` (`5.1022`) | `163.76` | `126s` | Dates, headings & Markdown sections emerge |
+| 400 | 819,200 | `4.9013` (`4.9075`) | `134.47` | `169s` | `== References ==` & bullet structure |
+| 500 | 1,024,000 | `4.7286` (`4.7227`) | `113.14` | `212s` | Mid-training cosine decay (`lr = 0.0012`) |
+| 600 | 1,228,800 | `4.6176` (`4.6149`) | `101.26` | `256s` | Train batch losses reach `3.36` (`ppl = 28.8`) |
+| 700 | 1,433,600 | `4.4944` (`4.4992`) | `89.51` | `299s` | Multi-sentence encyclopedic clauses |
+| 800 | 1,638,400 | `4.4271` (`4.4216`) | `83.69` | `342s` | Biographical `(born ...)` templates |
+| 900 | 1,843,200 | `4.3737` (`4.3716`) | `79.34` | `387s` | Fine cosine tail (`lr = 0.0002`) |
+| **1000** | **2,048,000** | **`4.3410`** (`4.3450`) | **`76.78`** | **`430s`** | **27.3x validation perplexity reduction** |
 
 ### Sample Generations from `ckpt_best.bin` (Step 1000)
 
@@ -123,6 +125,6 @@ mostly written by You Booron, was gake old by Edit the Neser River.
 
 6. **Generate Wikipedia articles (4-prompt showcase or custom prompt via `stdin`)**:
    ```bash
-   ./target/release/variant run llm/generate.var --jit < /dev/null
-   printf "# Albert Einstein\n\nAlbert Einstein was " | ./target/release/variant run llm/generate.var --jit
+   ./target/release/variant run llm/generate_f32.var --jit < /dev/null
+   printf "# Albert Einstein\n\nAlbert Einstein was " | ./target/release/variant run llm/generate_f32.var --jit
    ```

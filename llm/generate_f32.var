@@ -1,0 +1,89 @@
+// llm/generate_f32.var — Pure-Variant Single-Precision (`f32`) Autoregressive Wikipedia Generator
+//
+// Loads `llm/data/bpe_vocab.bin` and `llm/checkpoints/ckpt_f32_best.bin` (or `ckpt_f32_latest.bin`),
+// reads a custom prompt from `stdin` if piped (or runs a 4-prompt Simple English Wikipedia
+// showcase when `stdin` is empty / `/dev/null`), and streams BPE-decoded completions live.
+
+\include_once("model_f32.var")
+\include_once("bpe_common.var")
+\include_once("optim_f32.var")
+\include_once("sampler_f32.var")
+
+\proc gnp ( hp L {{2048}} add )
+
+\proc encode_prompt_str_f32 (
+  sb # 16 add st64
+  over add sb # 8 add st64
+  sb st64
+  # 0 sb # 24 add st64
+  begin
+    sb ld64 sb # 8 add ld64 lt
+  while
+    sb ld64  sb # 8 add ld64  next_bpe_chunk
+    rot sb st64
+    bpe_encode_chunk
+    w 6 w 7
+    sb # 16 add ld64  sb # 24 add ld64 # 1 shl add  w 5
+    # 0 w 2
+    begin
+      r 2 r 6 lt
+    while
+      r 7 r 2 # 3 shl add ld64  r 5 r 2 # 1 shl add  st16
+      r 2 # 1 add w 2
+    repeat
+    sb # 24 add ld64 r 6 add sb # 24 add st64
+  repeat
+  sb # 24 add ld64
+)
+
+\proc run_prompt_gen_f32 (
+  gnp # 24 add st64
+  S {gp1e - gp1s} :gp1s "============================================================\n" :gp1e print_str
+  over over print_str
+  gnp ld64 encode_prompt_str_f32
+  gnp ld64 swap  gnp # 24 add ld64  \f64(0.60)  # 25  generate_stream_f32 drop
+  print_nl print_nl
+)
+
+L {{2048}} mp        st64
+# 4        mp # 8  add st64
+L {{256}}  mp # 16 add st64
+# 4        mp # 24 add st64
+# 64       mp # 32 add st64
+L {{1024}} mp # 40 add st64
+# 1        mp # 48 add st64
+L {{256}}  mp # 56 add st64
+
+bpe_load_vocab
+model_alloc_f32
+# 0 op st64
+
+S {cb_e - cb_s} :cb_s "llm/checkpoints/ckpt_f32_best.bin\0" :cb_e drop ckpt_load_f32 not if
+  S {cl_e - cl_s} :cl_s "llm/checkpoints/ckpt_f32_latest.bin\0" :cl_e drop ckpt_load_f32 not if
+    S {ce_e - ce_s} :ce_s "error: no f32 checkpoint found in llm/checkpoints/\n" :ce_e print_str
+    # 1 # 0 ~
+  then
+then
+
+clock_ms L {{0x9e3779b97f4a7c15}} xor rng_seed
+
+S {ld1e - ld1s} :ld1s "[generate-f32] loaded f32 checkpoint step=" :ld1e print_str
+op # 40 add ld64 print_i64
+S {ld2e - ld2s} :ld2s " best_val_loss=" :ld2e print_str
+op # 128 add ld64 print_f64
+S {ld3e - ld3s} :ld3s " (temp=0.60, top_k=25)\n\n" :ld3e print_str
+
+L {{4096}} # 3 ~ gnp        st64
+L {{1024}} # 3 ~ gnp # 8 add st64
+
+# 0  gnp # 8 add ld64  L {{512}}  # 1 ~
+dup gnp # 16 add st64
+# 0 gt if
+  gnp # 8 add ld64  gnp # 16 add ld64  L {{180}}  run_prompt_gen_f32
+lelse
+  S {p1e - p1s} :p1s "# April\n\nApril is " :p1e L {{150}} run_prompt_gen_f32
+  S {p2e - p2s} :p2s "# Computer\n\nA computer is " :p2e L {{150}} run_prompt_gen_f32
+  S {p3e - p3s} :p3s "# Solar System\n\nThe Solar System " :p3e L {{150}} run_prompt_gen_f32
+  S {p4e - p4s} :p4s "# Water\n\nWater is " :p4e L {{150}} run_prompt_gen_f32
+then
+;
