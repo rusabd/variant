@@ -186,6 +186,60 @@ pub fn two_ptr_swap_guard(
         && interval_disjoint(lo, hi + 1, code_base, code_size)
 }
 
+/// Subroutine return-stack ABI used by `variant::jit`:
+/// - `GuestSynced`: caller pushes return IP onto both guest `rstack` (`R14`) and hardware `RSP`.
+/// - `FastNativeOnly`: pure-return `fast_block` (`fast_ret == true`); caller executes a raw
+///   1-instruction native `call` (pushing return address only onto `RSP`, leaving guest `R14` untouched).
+#[cfg_attr(not(hax), derive(Debug))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CallAbi {
+    GuestSynced,
+    FastNativeOnly,
+}
+
+/// Exit classifications emitted inside a compiled JIT block body:
+/// - `NativeRet`: stays on hardware `RSP` (`ret`, `ret 8`, or inlined jump to `done_pos`).
+/// - `TerminalUnderflow`: halts VM immediately (`EXIT_UNDERFLOW`); never resumes guest `PRIM_RET`.
+/// - `TrampolineResume`: unwinds `RSP = tramp_rsp` via `epilogue_ptr` and resumes execution in the
+///   dispatcher (`EXIT_CONTINUE`, `EXIT_PATCH_J`, `EXIT_PATCH_JMP_STATIC`, `EXIT_INVALIDATE`,
+///   `ColdStub::PatchJmp` / `RetEmpty` / `RetSlow`, or `PRIM_SYS` halt/trap).
+#[cfg_attr(not(hax), derive(Debug))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BlockExitKind {
+    NativeRet,
+    TerminalUnderflow,
+    TrampolineResume,
+}
+
+/// Guest `rstack` (`R14`) frame depth remaining after entering a subroutine with `abi`
+/// (from `caller_rstack_depth`) and taking a `TrampolineResume` exit that resets `RSP = tramp_rsp`.
+#[inline(always)]
+pub fn rstack_depth_after_trampoline_unwind(abi: CallAbi, caller_rstack_depth: u64) -> u64 {
+    match abi {
+        CallAbi::GuestSynced => caller_rstack_depth.wrapping_add(1),
+        CallAbi::FastNativeOnly => caller_rstack_depth,
+    }
+}
+
+/// Returns `true` iff `exit` is safe to emit inside a `CallAbi::FastNativeOnly` (`fast_ret`) block.
+/// `TrampolineResume` is forbidden because unwinding `RSP = tramp_rsp` discards the native `call`
+/// return frame without a backing guest `R14` frame.
+#[inline(always)]
+pub fn is_valid_fast_block_exit(exit: BlockExitKind) -> bool {
+    match exit {
+        BlockExitKind::NativeRet | BlockExitKind::TerminalUnderflow => true,
+        BlockExitKind::TrampolineResume => false,
+    }
+}
+
+/// Unified `compile_block_body` safety gate for `fast_ret` blocks (`CallAbi::FastNativeOnly`):
+/// returns `true` iff the block emitted zero inline trampoline-resume exits (`has_tramp_exit`)
+/// and zero non-underflow cold stubs (`PatchJmp`, `RetEmpty`, `RetSlow`).
+#[inline(always)]
+pub fn can_compile_fast_block(has_tramp_exit: bool, has_non_underflow_cold_stub: bool) -> bool {
+    !has_tramp_exit && !has_non_underflow_cold_stub
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

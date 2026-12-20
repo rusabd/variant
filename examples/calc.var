@@ -1,0 +1,326 @@
+// Arithmetic Expression Parser & Evaluator in Variant (`examples/calc.var`)
+//
+// Grammar (64-bit signed two's-complement integers, recursive descent):
+//   expr   := term   ( ('+' | '-') term   )*
+//   term   := factor ( ('*' | '/') factor )*
+//   factor := '+' factor | '-' factor | '(' expr ')' | NUMBER
+//
+// Reads infix expressions line-by-line from stdin (interactive or piped) and
+// prints each 64-bit signed result (or `error: syntax error` / `error: division by zero`).
+//
+// Register convention:
+//   r0 : cur   (current input byte pointer)
+//   r1 : end   (end of current line span)
+//   r2 : err   (0 = ok, 1 = syntax error, 2 = division by zero)
+//   r3..r9  : leaf scratch (64-bit mul/div, number scan, decimal formatter)
+//   r10..r14: top-level stdin line-buffer state
+
+\include("forth.var")
+
+// Byte equality (exact for all values in 0..=i64::MAX): (a ^ b) == 0  -> -1, else 0
+\macro byte_eq ( xor # 1 lt )
+\macro advance ( r 0 # 1 add w 0 )
+
+// ( x -- mask ) : -1 for ALL non-zero 64-bit integers (including i64::MIN), 0 for 0
+\word nonzero (
+  dup # 63 shr swap neg # 63 shr
+  over over and xor xor
+)
+
+// --- Lexer helpers ---
+
+\word is_ws (
+  dup # 32 byte_eq if drop # 0 # 1 sub ; then
+  dup # 9  byte_eq if drop # 0 # 1 sub ; then
+  # 13 byte_eq
+)
+
+\word skip_ws (
+  begin
+    # 0
+    r 0 r 1 lt if
+      drop r 0 ld8 is_ws
+    then
+  while
+    advance
+  repeat
+)
+
+// Skips spaces/tabs/CR; returns next token byte (1..255), or 0 on EOF / active error.
+// Maps an embedded NUL byte ('\0') to 1 so it triggers a syntax error instead of fake EOF.
+\word peek_tok (
+  skip_ws
+  # 0
+  r 2 # 1 lt if
+    r 0 r 1 lt if
+      drop r 0 ld8
+      dup # 1 lt if drop # 1 then
+    then
+  then
+)
+
+\word is_digit (
+  dup # 48 lt not swap # 58 lt and
+)
+
+// --- 64-bit signed integer multiply & truncating divide ---
+
+// ( a b -- a*b ) : 64-bit two's-complement wrapping multiply
+\word imul64 (
+  w 4 w 3
+  # 0 w 5
+  L {{0x7fffffffffffffff}} w 6
+  begin
+    r 4 nonzero
+  while
+    r 4 # 1 and # 1 byte_eq if
+      r 5 r 3 add w 5
+    then
+    r 3 # 1 shl w 3
+    r 4 # 1 shr r 6 and w 4
+  repeat
+  r 5
+)
+
+\word udiv_step (
+  r 8 # 1 sub w 8
+  r 3 # 63 shr # 1 and
+  r 3 # 1 shl w 3
+  r 6 # 1 shl add w 6
+  r 5 # 1 shl w 5
+  r 6 r 9 xor r 4 r 9 xor lt not if
+    r 6 r 4 sub w 6
+    r 5 # 1 add w 5
+  then
+)
+
+// Unsigned 64-bit division core: r3 = dividend, r4 = divisor (>0) -> r5 = quot, r6 = rem
+\word udiv_core (
+  # 0 w 5
+  # 0 w 6
+  # 64 w 8
+  L {{0x8000000000000000}} w 9
+  begin
+    r 8 # 0 gt
+  while
+    udiv_step
+  repeat
+)
+
+\word idiv_abs_args (
+  r 3 r 4 xor # 63 shr w 7
+  r 3 # 0 lt if r 3 neg w 3 then
+  r 4 # 0 lt if r 4 neg w 4 then
+  udiv_core
+  r 7 if r 5 neg else r 5 then
+)
+
+// ( a b -- a/b ) : 64-bit signed division truncating toward zero; sets err=2 if b==0
+\word idiv64 (
+  w 4 w 3
+  r 4 nonzero not if
+    r 2 # 1 lt if # 2 w 2 then
+    # 0 ;
+  then
+  idiv_abs_args
+)
+
+// --- Recursive-descent parser ---
+
+// Forward declarations (re-hooked to the full definitions below)
+\word parse_expr ( ; )
+\word parse_factor ( ; )
+
+\word scan_digits (
+  # 0 w 3
+  begin
+    # 0
+    r 0 r 1 lt if
+      drop r 0 ld8 is_digit
+    then
+  while
+    r 3 # 3 shl r 3 # 1 shl add
+    r 0 ld8 # 48 sub add w 3
+    advance
+  repeat
+  r 3
+)
+
+// ( -- u64 ) : scan [0-9]+; sets err=1 if no leading digit
+\word parse_num (
+  skip_ws
+  # 0
+  r 0 r 1 lt if
+    drop r 0 ld8 is_digit
+  then
+  not if
+    r 2 # 1 lt if # 1 w 2 then
+    # 0 ;
+  then
+  scan_digits
+)
+
+// '(' already consumed: parse inner expr and require matching ')'
+\word parse_paren (
+  parse_expr
+  peek_tok # ')' byte_eq if
+    advance
+  else
+    r 2 # 1 lt if # 1 w 2 then
+  then
+)
+
+\word parse_factor (
+  peek_tok
+  dup # '-' byte_eq if drop advance parse_factor neg ; then
+  dup # '+' byte_eq if drop advance parse_factor ; then
+  # '(' byte_eq     if advance parse_paren ; then
+  parse_num
+)
+
+\word is_term_op (
+  dup # '*' byte_eq if drop # 0 # 1 sub ; then
+  # '/' byte_eq
+)
+
+\word parse_term (
+  parse_factor
+  begin
+    peek_tok is_term_op
+  while
+    r 0 ld8 advance
+    # '*' byte_eq if
+      parse_factor imul64
+    else
+      parse_factor idiv64
+    then
+  repeat
+)
+
+\word is_expr_op (
+  dup # '+' byte_eq if drop # 0 # 1 sub ; then
+  # '-' byte_eq
+)
+
+\word parse_expr (
+  parse_term
+  begin
+    peek_tok is_expr_op
+  while
+    r 0 ld8 advance
+    # '+' byte_eq if
+      parse_term add
+    else
+      parse_term sub
+    then
+  repeat
+)
+
+// ( start end -- val err ) : evaluate an expression byte span
+\word eval_span (
+  w 1 w 0
+  # 0 w 2
+  parse_expr
+  peek_tok # 1 lt not if
+    r 2 # 1 lt if # 1 w 2 then
+  then
+  r 2
+)
+
+// --- Output helpers (scratch at heap + 64..128) ---
+
+\word fmt_digits (
+  r 3 nonzero not if
+    r 15 # 1 sub w 15
+    # 48 r 15 st8
+  else
+    begin
+      r 3 nonzero
+    while
+      # 10 w 4
+      udiv_core
+      r 5 w 3
+      r 15 # 1 sub w 15
+      r 6 # 48 add r 15 st8
+    repeat
+  then
+)
+
+\word print_i64 (
+  dup # 0 lt w 7
+  r 7 if neg then w 3
+  heap # 127 add w 15
+  # 10 r 15 st8
+  fmt_digits
+  r 7 if
+    r 15 # 1 sub w 15
+    # '-' r 15 st8
+  then
+  # 1 r 15 heap # 128 add r 15 sub # 2 ~ drop
+)
+
+\word print_err (
+  # 2 byte_eq if
+    # 1 S {e1_end - e1} :e1 "error: division by zero\n" :e1_end # 2 ~ drop
+  else
+    # 1 S {e2_end - e2} :e2 "error: syntax error\n" :e2_end # 2 ~ drop
+  then
+)
+
+// Evaluate line [r11 .. r12) if non-blank and print result or error
+\word handle_line (
+  r 11 w 0 r 12 w 1
+  skip_ws
+  r 0 r 1 lt if
+    r 0 r 1 eval_span
+    dup # 1 lt if
+      drop print_i64
+    else
+      swap drop print_err
+    then
+  then
+)
+
+// --- Streaming stdin line reader (buffer at heap + 256, 64 KiB) ---
+//   r10 : buf base (heap + 256)
+//   r11 : current line start
+//   r12 : scan cursor
+//   r13 : valid end (buf + fill)
+//   r14 : bytes remaining / bytes read
+
+\word drain_complete_lines (
+  r 10 w 11
+  r 10 w 12
+  begin
+    r 12 r 13 lt
+  while
+    r 12 ld8 # 10 byte_eq if
+      handle_line
+      r 12 # 1 add w 11
+    then
+    r 12 # 1 add w 12
+  repeat
+  r 13 r 11 sub w 14
+  r 14 # 0 gt if
+    r 11 r 10 r 14 # 0 v
+  then
+  r 10 r 14 add w 13
+)
+
+// Entry point: stream lines from stdin (fd = 0) until EOF
+heap L {{256}} add w 10
+r 10 w 13
+begin
+  # 0 r 13 L {{4096}} # 1 ~ w 14
+  r 14 # 0 gt
+while
+  r 13 r 14 add w 13
+  drain_complete_lines
+repeat
+// Flush trailing unterminated final line (if any) on EOF
+r 13 r 10 gt if
+  r 10 w 11
+  r 13 w 12
+  handle_line
+then
+;

@@ -1327,3 +1327,161 @@ fn test_multithreaded_level1_vec_ops_parity() {
     // Verify f32 saxpy+sdot exact value: b32 = 0.25 + 2.0*0.5 = 1.25; dot(0.5, 1.25) * 100003 = 62501.875
     assert_eq!(f32::from_bits(s_jit_16t[1] as u32), 62501.875f32);
 }
+
+#[test]
+fn test_arithmetic_expression_parser_interp_and_jit() {
+    let bin = env!("CARGO_BIN_EXE_variant");
+    let calc_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/calc.var");
+    let input = "\
+2 + 3 * 4
+(2 + 3) * 4
+100 - 30 - 15 + 5
+20 / 5 * 2
+-5 * -7 + 100 / 3
+-100 / 3
+100 / -3
+-100 / -3
+---(3 + 4) * +(2 - -5)
+(((1 + 2) * (3 + 4)) - ((5 - 6) * (7 + 8)))
+0 * 999999999
+-9223372036854775808
+-9223372036854775808 / 2
+9223372036854775807 - 9223372036854775806
+
+   \t  
+10 / 0
+1 + (2 * 3) / (4 - 4)
+2 + * 3
+(1 + 2
+1 + 2)
+()
+42 abc";
+
+    let expected = "\
+14
+20
+60
+8
+68
+-33
+-33
+33
+-49
+36
+0
+-9223372036854775808
+-4611686018427387904
+1
+error: division by zero
+error: division by zero
+error: syntax error
+error: syntax error
+error: syntax error
+error: syntax error
+error: syntax error
+";
+
+    for use_jit in [false, true] {
+        let mut cmd = Command::new(bin);
+        cmd.arg("run").arg(&calc_path);
+        if use_jit {
+            cmd.arg("--jit");
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn calc.var");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("wait calc.var");
+        assert!(
+            out.status.success(),
+            "calc.var failed (jit={use_jit}): {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(stdout, expected, "calc.var output mismatch (jit={use_jit})");
+    }
+}
+
+#[test]
+fn test_jit_fast_block_standalone_if_while_until_and_early_ret_parity() {
+    // Regression torture test for pure-return `fast_blocks` (both inlined <=112B and non-inlined >112B)
+    // using standalone `if`/`else`/`then`, standalone `while`/`repeat`, standalone `until`, and early `;`
+    // inside `if ... ; then` where the condition comes from a predicate word (not adjacent `lt`/`gt`).
+    let src = r#"
+        \include("forth.var")
+
+        \word is_even_flag (
+            # 1 and # 1 lt
+        )
+
+        \word is_stop_flag (
+            # 1 lt
+        )
+
+        // Small inlinable fast_block with early `;` inside standalone `if`
+        \word classify_small (
+            dup is_stop_flag if drop # 99 ; then
+            is_even_flag if # 10 else # 20 then
+        )
+
+        // Larger (>112B) non-inlined fast_block exercising standalone `while` and standalone `until`
+        \word accum_mixed (
+            w 0
+            # 0 w 1
+            // Standalone `while` driven by predicate word
+            begin
+                r 0 is_stop_flag not
+            while
+                r 0 classify_small r 1 add w 1
+                r 0 # 1 sub w 0
+            repeat
+            // Standalone `until` driven by predicate word
+            # 5 w 2
+            begin
+                r 1 r 2 add w 1
+                r 2 # 1 sub w 2
+                r 2 is_stop_flag
+            until
+            // Extra arithmetic padding so bytecode_size > 112 (forces non-inlined `call fast_native`)
+            r 1 # 1 add # 1 sub # 2 add # 2 sub # 3 add # 3 sub
+            # 4 add # 4 sub # 5 add # 5 sub # 6 add # 6 sub
+            classify_small r 1 add
+        )
+
+        # 0 classify_small
+        # 6 accum_mixed
+        # 7 accum_mixed
+        ;
+    "#;
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let code = assemble_str(src, Some(&base)).expect("assemble fast_block control-flow test");
+
+    let run = |use_jit: bool| -> Vec<u64> {
+        let mut vm = Vm::new();
+        let entry = vm.load_chunk(&code).expect("load");
+        let res = if use_jit {
+            let mut jit = JitEngine::new(&mut vm);
+            jit.run(&mut vm, entry)
+        } else {
+            vm.run_from(entry)
+        };
+        assert!(matches!(res, HaltReason::Returned(_)), "unexpected halt: {:?}", res);
+        vm.stack_slice().to_vec()
+    };
+
+    let s_interp = run(false);
+    let s_jit = run(true);
+    assert_eq!(s_interp, s_jit, "fast_block standalone if/while/until mismatch");
+    // #0 classify_small = 99
+    // #6 accum_mixed: (6->10, 5->20, 4->10, 3->20, 2->10, 1->20 => 90) + (5+4+3+2+1=15 => 105) + classify_small(105)=20 => 125
+    // #7 accum_mixed: (7->20 + 90 = 110) + 15 = 125; classify_small(125)=20 => 145
+    assert_eq!(s_jit, vec![99, 125, 145]);
+}

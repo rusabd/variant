@@ -35,6 +35,23 @@ inductive guard.StoreKind where
 | Viral : guard.StoreKind
 | Hook : guard.StoreKind
 
+/-- [variant_core::guard::CallAbi]
+    Source: 'src/guard.rs', lines 195:0-198:1
+    Visibility: public -/
+@[discriminant isize]
+inductive guard.CallAbi where
+| GuestSynced : guard.CallAbi
+| FastNativeOnly : guard.CallAbi
+
+/-- [variant_core::guard::BlockExitKind]
+    Source: 'src/guard.rs', lines 208:0-212:1
+    Visibility: public -/
+@[discriminant isize]
+inductive guard.BlockExitKind where
+| NativeRet : guard.BlockExitKind
+| TerminalUnderflow : guard.BlockExitKind
+| TrampolineResume : guard.BlockExitKind
+
 /-- [variant_core::semantics::StackOp]
     Source: 'src/semantics.rs', lines 45:0-54:1
     Visibility: public -/

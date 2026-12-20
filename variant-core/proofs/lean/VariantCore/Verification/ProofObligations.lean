@@ -1210,4 +1210,40 @@ theorem vec_elem_bytes_valid_spec (op : Std.U64) :
         · simp [h25.mpr hc25]
         · simp [mt h9.mp hc9, mt h22.mp hc22, mt h25.mp hc25, hc9, hc22, hc25]
 
+/-! ## 12. Pure-Return `fast_block` Calling-Convention & Trampoline-Exit Gate -/
+
+/-- Under `CallAbi.GuestSynced`, unwinding `RSP = tramp_rsp` via a trampoline exit preserves
+    `d + 1` guest `rstack` (`R14`) frames, whereas under `CallAbi.FastNativeOnly` (`fast_ret`)
+    guest `R14` remains at `d` (losing the callee's return frame). -/
+theorem fast_native_trampoline_unwind_loses_frame (d : Std.U64) (hd : d.val + 1 < 2 ^ 64) :
+    (∃ g : Std.U64,
+      guard.rstack_depth_after_trampoline_unwind guard.CallAbi.GuestSynced d = ok g ∧
+      g.val = d.val + 1) ∧
+    guard.rstack_depth_after_trampoline_unwind guard.CallAbi.FastNativeOnly d = ok d := by
+  constructor
+  · simp only [guard.rstack_depth_after_trampoline_unwind, wrapping_add_u64_eq]
+    refine ⟨_, rfl, ?_⟩
+    change (d.bv + U64.bv 1#u64).toNat = d.val + 1
+    rw [BitVec.toNat_add]
+    have h1 : (U64.bv 1#u64).toNat = 1 := by decide
+    rw [h1]
+    exact Nat.mod_eq_of_lt hd
+  · rfl
+
+/-- Only `NativeRet` and `TerminalUnderflow` are valid exits inside a `FastNativeOnly` block;
+    `TrampolineResume` is rejected. -/
+theorem fast_block_valid_exit_forbids_trampoline_resume (exit : guard.BlockExitKind) :
+    guard.is_valid_fast_block_exit exit = ok true ↔
+      exit ≠ guard.BlockExitKind.TrampolineResume := by
+  cases exit <;> simp [guard.is_valid_fast_block_exit]
+
+/-- Soundness of the unified `can_compile_fast_block` gate used by `src/jit.rs`:
+    `can_compile_fast_block` succeeds if and only if the compiled body emitted zero inline
+    trampoline-resume exits (`has_tramp_exit = false`) and zero non-underflow cold stubs
+    (`has_non_underflow_cold_stub = false`). -/
+theorem can_compile_fast_block_sound (has_tramp_exit has_non_underflow_cold_stub : Bool) :
+    guard.can_compile_fast_block has_tramp_exit has_non_underflow_cold_stub = ok true ↔
+      (has_tramp_exit = false ∧ has_non_underflow_cold_stub = false) := by
+  cases has_tramp_exit <;> cases has_non_underflow_cold_stub <;> simp [guard.can_compile_fast_block]
+
 end VariantCore.Verification

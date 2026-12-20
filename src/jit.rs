@@ -17,8 +17,8 @@ use variant_core::{
     VEC_F64_ADD, VEC_F64_AXPY, VEC_F64_DOT, VEC_F64_MUL, VEC_F64_RELU, VEC_F64_SCALE,
 };
 use variant_core::guard::{
-    MAX_HOIST_SPAN, StoreKind, VMCTX_REGS_OFFSET, VMCTX_SIZE, is_guard_free_heap_store,
-    is_hw_pinned_reg, reg_ctx_offset, store_requires_smc_guard,
+    MAX_HOIST_SPAN, StoreKind, VMCTX_REGS_OFFSET, VMCTX_SIZE, can_compile_fast_block,
+    is_guard_free_heap_store, is_hw_pinned_reg, reg_ctx_offset, store_requires_smc_guard,
 };
 
 const RET_CACHE_SIZE: usize = 4096;
@@ -318,6 +318,9 @@ struct BlockState {
     /// Self-recursive fast entry guest IP and native address (when `fast_ret == true`).
     fast_self_ip: u64,
     fast_self_native: u64,
+    /// Set whenever any inline trampoline-resume exit (`EXIT_CONTINUE`, `EXIT_PATCH_J`,
+    /// `EXIT_INVALIDATE`, or `PRIM_SYS` exit) is emitted in this block body.
+    has_tramp_exit: bool,
 }
 
 impl BlockState {
@@ -336,6 +339,7 @@ impl BlockState {
             fast_tos_in_rbp: false,
             fast_self_ip: 0,
             fast_self_native: 0,
+            has_tramp_exit: false,
         }
     }
 
@@ -5298,13 +5302,19 @@ impl JitEngine {
                                 e.mov_r64_imm64(RDX, target_addr);
                                 e.mov_mem8_r8(RDX, 0, RCX);
                                 if !self.live_operands.contains(&target_addr) {
-                                    self.emit_store_invalidation_check(&mut e, RDX, 1, next_ip);
+                                    self.emit_store_invalidation_check(
+                                        &mut e,
+                                        &mut st,
+                                        RDX,
+                                        1,
+                                        next_ip,
+                                    );
                                 }
                             } else {
                                 e.movzx_r64_mem8_abs(RAX, imm_addr);
                                 e.movzx_r64_mem8_abs(RDX, imm2_addr);
                                 e.sub_r64_r64(RAX, RDX);
-                                self.emit_mutate_body(&mut e, next_ip, false);
+                                self.emit_mutate_body(&mut e, &mut st, next_ip, false);
                             }
                             cur_ip = next_ip;
                             continue;
@@ -5409,6 +5419,7 @@ impl JitEngine {
 
                                 let term = self.emit_jump_with_rel_in_rax(
                                     &mut e,
+                                    &mut st,
                                     fallthrough_ip,
                                     initial_rel == 0,
                                 );
@@ -5439,11 +5450,17 @@ impl JitEngine {
                             e.mov_r64_imm64(RDX, target_addr);
                             e.mov_mem8_r8(RDX, 0, RCX);
                             if !self.live_operands.contains(&target_addr) {
-                                self.emit_store_invalidation_check(&mut e, RDX, 1, next_ip);
+                                self.emit_store_invalidation_check(
+                                    &mut e,
+                                    &mut st,
+                                    RDX,
+                                    1,
+                                    next_ip,
+                                );
                             }
                         } else {
                             e.movzx_r64_mem8_abs(RAX, imm_addr);
-                            self.emit_mutate_body(&mut e, next_ip, false);
+                            self.emit_mutate_body(&mut e, &mut st, next_ip, false);
                         }
                         cur_ip = next_ip;
                         continue;
@@ -5688,7 +5705,8 @@ impl JitEngine {
                         e.movzx_r64_mem8_abs(RCX, len_addr);
                         e.and_r64_r64(RAX, RCX);
                     }
-                    let term = self.emit_jump_with_rel_in_rax(&mut e, fallthrough_ip, true);
+                    let term =
+                        self.emit_jump_with_rel_in_rax(&mut e, &mut st, fallthrough_ip, true);
                     st.known_depth = 0;
                     cur_ip = fallthrough_ip;
                     if term {
@@ -6604,6 +6622,7 @@ impl JitEngine {
                                 e.patch_rel32(jp, done_pos);
                             }
                             st.cold.extend(callee_st.cold);
+                            st.has_tramp_exit |= callee_st.has_tramp_exit;
                             st.tos_in_rbp = callee_info.tos_in_rbp_out;
                             st.known_depth = (st.known_depth + callee_info.net_delta).max(0);
                             cur_ip = next_ip;
@@ -6680,7 +6699,7 @@ impl JitEngine {
                 return (e, st, false);
             }
             st.flush_tos(&mut e);
-            self.emit_exit_continue(&mut e, cur_ip);
+            self.emit_exit_continue(&mut e, &mut st, cur_ip);
         }
 
         // Flush any forward intra-block jumps whose target wasn't reached inline
@@ -6698,13 +6717,14 @@ impl JitEngine {
             }
         }
 
-        // Safety gate: a `fast_ret` block must NEVER emit an external `PatchJmp` (which could exit to Rust mid-call).
-        if st.fast_ret
-            && st
-                .cold
-                .iter()
-                .any(|c| matches!(c, ColdStub::PatchJmp { .. }))
-        {
+        // Formally verified safety gate (`can_compile_fast_block` in `variant-core`):
+        // a `fast_ret` block (`CallAbi::FastNativeOnly`) has no guest `R14` return frame, so it
+        // must NEVER emit any inline trampoline-resume exit or non-underflow cold stub.
+        let has_non_underflow_cold_stub = st
+            .cold
+            .iter()
+            .any(|c| !matches!(c, ColdStub::Underflow { .. }));
+        if st.fast_ret && !can_compile_fast_block(st.has_tramp_exit, has_non_underflow_cold_stub) {
             return (e, st, false);
         }
 
@@ -7360,12 +7380,25 @@ impl JitEngine {
             }
             e.sub_r64_imm8(R13, 8);
             st.known_depth = 0;
+            let skip_ip = fallthrough_ip + len as u64;
             e.not_r64(RAX);
             e.and_r64_imm32(RAX, len as i32);
-            e.mov_r64_imm64(RDX, rel_addr);
-            e.mov_mem8_r8(RDX, 0, RAX);
-            let term = self.emit_jump_with_rel_in_rax(e, fallthrough_ip, true);
-            return Some((fallthrough_ip, term));
+            let j_enter = e.jz_rel32_placeholder();
+            if !st.fast_ret {
+                e.cmp_r64_imm32(RAX, len as i32);
+                let j_skip = e.je_rel32_placeholder();
+                st.fwd_patches.entry(skip_ip).or_default().push(j_skip);
+                // Rare partial-mask fallback (non-boolean mask in non-fast blocks)
+                e.mov_r64_imm64(RDX, rel_addr);
+                e.mov_mem8_r8(RDX, 0, RAX);
+                let _ = self.emit_jump_with_rel_in_rax(e, st, fallthrough_ip, false);
+            } else {
+                let j_skip = e.jmp_rel32_placeholder();
+                st.fwd_patches.entry(skip_ip).or_default().push(j_skip);
+            }
+            let enter_pos = e.pos;
+            e.patch_rel32(j_enter, enter_pos);
+            return Some((fallthrough_ip, false));
         }
 
         // 6. Standalone `until`: `# 255 ^ # <rel> & # 1 m j <rel_addr>` (11 bytes)
@@ -7387,22 +7420,26 @@ impl JitEngine {
             e.xor_r64_imm32(RAX, 255);
             e.and_r64_imm32(RAX, rel_u8 as i32);
             let j_exit = e.jz_rel32_placeholder();
-            e.cmp_r64_imm32(RAX, rel_u8 as i32);
-            if let Some(&hdr_pos) = st.clean_entries.get(&loop_ip) {
-                e.je_rel32_to(hdr_pos);
-            } else if let Some(&target_native) =
-                (!st.fast_ret).then(|| self.blocks.get(&loop_ip)).flatten()
-            {
-                e.je_abs_rel32(target_native);
+            if !st.fast_ret {
+                e.cmp_r64_imm32(RAX, rel_u8 as i32);
+                if let Some(&hdr_pos) = st.clean_entries.get(&loop_ip) {
+                    e.je_rel32_to(hdr_pos);
+                } else if let Some(&target_native) = self.blocks.get(&loop_ip) {
+                    e.je_abs_rel32(target_native);
+                } else {
+                    let j_not_full = e.jne_rel32_placeholder();
+                    self.emit_patchable_jmp(e, st, loop_ip);
+                    let not_full_pos = e.pos;
+                    e.patch_rel32(j_not_full, not_full_pos);
+                }
+                // Rare partial-mask fallback (non-boolean tos, non-fast blocks): exact dynamic dispatch
+                e.mov_r64_imm64(RDX, rel_addr);
+                e.mov_mem8_r8(RDX, 0, RAX);
+                e.movsx_r64_r8(RAX, RAX);
+                let _ = self.emit_jump_with_rel_in_rax(e, st, fallthrough_ip, false);
             } else {
-                let j_not_full = e.jne_rel32_placeholder();
                 self.emit_patchable_jmp(e, st, loop_ip);
-                let not_full_pos = e.pos;
-                e.patch_rel32(j_not_full, not_full_pos);
             }
-            // Rare partial-mask fallback (non-boolean tos): exact dynamic dispatch
-            e.movsx_r64_r8(RAX, RAX);
-            let _ = self.emit_jump_with_rel_in_rax(e, fallthrough_ip, false);
             let exit_pos = e.pos;
             e.patch_rel32(j_exit, exit_pos);
             return Some((fallthrough_ip, false));
@@ -7434,9 +7471,11 @@ impl JitEngine {
     fn emit_jump_with_rel_in_rax(
         &self,
         e: &mut Emitter,
+        st: &mut BlockState,
         fallthrough_ip: u64,
         allow_fallthrough: bool,
     ) -> bool {
+        st.has_tramp_exit = true;
         e.test_r32_r32(RAX, RAX);
         let j_zero = e.jz_rel32_placeholder();
 
@@ -7468,7 +7507,7 @@ impl JitEngine {
         if allow_fallthrough {
             false
         } else {
-            self.emit_exit_continue(e, fallthrough_ip);
+            self.emit_exit_continue(e, st, fallthrough_ip);
             true
         }
     }
@@ -7650,7 +7689,7 @@ impl JitEngine {
                 e.mov_r64_mem(RCX, R13, -8);
                 e.sub_r64_imm8(R13, 16);
                 st.known_depth -= 2;
-                self.emit_mutate_body(e, cur_ip + 1, false);
+                self.emit_mutate_body(e, st, cur_ip + 1, false);
                 false
             }
             PRIM_VIRAL => {
@@ -7746,7 +7785,7 @@ impl JitEngine {
                 st.known_depth = 0;
                 e.test_r64_r64(RAX, RAX);
                 let j_ok = e.jz_rel32_placeholder();
-                self.emit_exit_invalidate(e, cur_ip + 1);
+                self.emit_exit_invalidate(e, st, cur_ip + 1);
 
                 let ok_pos = e.pos;
                 e.patch_rel32(j_fast_done1, ok_pos);
@@ -7794,7 +7833,7 @@ impl JitEngine {
                     st.flush_tos(e);
                     st.known_depth = 0;
                     e.movsx_r64_mem8_abs(RAX, rel_addr);
-                    self.emit_jump_with_rel_in_rax(e, fallthrough_ip, initial_rel == 0)
+                    self.emit_jump_with_rel_in_rax(e, st, fallthrough_ip, initial_rel == 0)
                 }
             }
             PRIM_RET => {
@@ -7857,6 +7896,7 @@ impl JitEngine {
                 e.mov_r64_mem(R14, R12, 0);
                 e.mov_r64_mem(R13, R12, 8);
                 st.known_depth = 0;
+                st.has_tramp_exit = true;
                 e.test_r64_r64(RAX, RAX);
                 let j_cont = e.jz_rel32_placeholder();
                 e.jmp_abs_rel32(self.epilogue_ptr as u64);
@@ -7881,7 +7921,7 @@ impl JitEngine {
                 e.lea_r64_mem(RAX, R12, 64);
                 e.add_r64_r64(RAX, RCX);
                 e.mov_mem_r64(RAX, 0, RDX);
-                self.emit_exit_invalidate(e, cur_ip + 1);
+                self.emit_exit_invalidate(e, st, cur_ip + 1);
                 true
             }
             PRIM_REG_GET => {
@@ -7933,7 +7973,7 @@ impl JitEngine {
                 e.sub_r64_imm8(R13, 16);
                 st.known_depth -= 2;
                 e.mov_mem8_r8(RDX, 0, RCX);
-                self.emit_store_invalidation_check(e, RDX, 1, cur_ip + 1);
+                self.emit_store_invalidation_check(e, st, RDX, 1, cur_ip + 1);
                 false
             }
             PRIM_TO_R => {
@@ -7988,11 +8028,11 @@ impl JitEngine {
         }
     }
 
-    fn emit_mutate_body(&self, e: &mut Emitter, next_ip: u64, _unused: bool) {
+    fn emit_mutate_body(&self, e: &mut Emitter, st: &mut BlockState, next_ip: u64, _unused: bool) {
         e.mov_r64_imm64(RDX, next_ip);
         e.add_r64_r64(RDX, RAX);
         e.mov_mem8_r8(RDX, 0, RCX);
-        self.emit_store_invalidation_check(e, RDX, 1, next_ip);
+        self.emit_store_invalidation_check(e, st, RDX, 1, next_ip);
     }
 
     /// Compact inline range guard (~32 bytes instead of ~350 bytes of inline `bt` loops!).
@@ -8001,6 +8041,7 @@ impl JitEngine {
     fn emit_store_invalidation_check(
         &self,
         e: &mut Emitter,
+        st: &mut BlockState,
         addr_reg: u8,
         width: usize,
         next_ip: u64,
@@ -8035,7 +8076,7 @@ impl JitEngine {
         e.test_r64_r64(RAX, RAX);
         let j_ok = e.jz_rel32_placeholder();
         // Record mutated address (helper already wrote exit_write_addr) and invalidate!
-        self.emit_exit_invalidate(e, next_ip);
+        self.emit_exit_invalidate(e, st, next_ip);
 
         let done_pos = e.pos;
         e.patch_rel32(j_done, done_pos);
@@ -8070,7 +8111,8 @@ impl JitEngine {
         }
     }
 
-    fn emit_exit_continue(&self, e: &mut Emitter, next_ip: u64) {
+    fn emit_exit_continue(&self, e: &mut Emitter, st: &mut BlockState, next_ip: u64) {
+        st.has_tramp_exit = true;
         e.mov_r64_imm64(RAX, next_ip);
         e.mov_mem_r64(RBX, offset_of!(JitRuntime, exit_ip) as i32, RAX);
         e.mov_mem_imm32(
@@ -8081,7 +8123,8 @@ impl JitEngine {
         e.jmp_abs_rel32(self.epilogue_ptr as u64);
     }
 
-    fn emit_exit_invalidate(&self, e: &mut Emitter, next_ip: u64) {
+    fn emit_exit_invalidate(&self, e: &mut Emitter, st: &mut BlockState, next_ip: u64) {
+        st.has_tramp_exit = true;
         e.mov_r64_imm64(RAX, next_ip);
         e.mov_mem_r64(RBX, offset_of!(JitRuntime, exit_ip) as i32, RAX);
         e.mov_mem_imm32(

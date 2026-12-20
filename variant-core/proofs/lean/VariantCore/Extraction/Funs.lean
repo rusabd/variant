@@ -522,6 +522,153 @@ def guard.two_ptr_swap_guard
       else ok false
     else ok false
 
+/-- [variant_core::guard::{impl core::clone::Clone for variant_core::guard::CallAbi}::clone]:
+    Source: 'src/guard.rs', lines 194:9-194:14
+    Visibility: public -/
+def guard.CallAbi.Insts.CoreCloneClone.clone
+  (self : guard.CallAbi) : RustM guard.CallAbi := do
+  ok self
+
+/-- Trait implementation: [variant_core::guard::{impl core::clone::Clone for variant_core::guard::CallAbi}]
+    Source: 'src/guard.rs', lines 194:9-194:14 -/
+@[reducible]
+impl_def guard.CallAbi.Insts.CoreCloneClone : core.clone.Clone guard.CallAbi
+  := {
+  clone := guard.CallAbi.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    guard.CallAbi.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [variant_core::guard::{impl core::marker::Copy for variant_core::guard::CallAbi}]
+    Source: 'src/guard.rs', lines 194:16-194:20 -/
+@[reducible]
+def guard.CallAbi.Insts.CoreMarkerCopy : core.marker.Copy guard.CallAbi := {
+  cloneCloneInst := guard.CallAbi.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [variant_core::guard::{impl core::marker::StructuralPartialEq for variant_core::guard::CallAbi}]
+    Source: 'src/guard.rs', lines 194:22-194:31 -/
+@[reducible]
+def guard.CallAbi.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq guard.CallAbi := {
+}
+
+/-- [variant_core::guard::{impl core::cmp::PartialEq<variant_core::guard::CallAbi> for variant_core::guard::CallAbi}::eq]:
+    Source: 'src/guard.rs', lines 194:22-194:31
+    Visibility: public -/
+def guard.CallAbi.Insts.CoreCmpPartialEqCallAbi.eq
+  (self : guard.CallAbi) (other : guard.CallAbi) : RustM Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [variant_core::guard::{impl core::cmp::PartialEq<variant_core::guard::CallAbi> for variant_core::guard::CallAbi}]
+    Source: 'src/guard.rs', lines 194:22-194:31 -/
+@[reducible]
+impl_def guard.CallAbi.Insts.CoreCmpPartialEqCallAbi : core.cmp.PartialEq
+  guard.CallAbi guard.CallAbi := {
+  eq := guard.CallAbi.Insts.CoreCmpPartialEqCallAbi.eq
+  ne := core.cmp.PartialEq.ne.default
+    guard.CallAbi.Insts.CoreCmpPartialEqCallAbi
+}
+
+/-- Trait implementation: [variant_core::guard::{impl core::cmp::Eq for variant_core::guard::CallAbi}]
+    Source: 'src/guard.rs', lines 194:33-194:35 -/
+@[reducible]
+impl_def guard.CallAbi.Insts.CoreCmpEq : core.cmp.Eq guard.CallAbi := {
+  PartialEqInst := guard.CallAbi.Insts.CoreCmpPartialEqCallAbi
+}
+
+/-- [variant_core::guard::{impl core::clone::Clone for variant_core::guard::BlockExitKind}::clone]:
+    Source: 'src/guard.rs', lines 207:9-207:14
+    Visibility: public -/
+def guard.BlockExitKind.Insts.CoreCloneClone.clone
+  (self : guard.BlockExitKind) : RustM guard.BlockExitKind := do
+  ok self
+
+/-- Trait implementation: [variant_core::guard::{impl core::clone::Clone for variant_core::guard::BlockExitKind}]
+    Source: 'src/guard.rs', lines 207:9-207:14 -/
+@[reducible]
+impl_def guard.BlockExitKind.Insts.CoreCloneClone : core.clone.Clone
+  guard.BlockExitKind := {
+  clone := guard.BlockExitKind.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    guard.BlockExitKind.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [variant_core::guard::{impl core::marker::Copy for variant_core::guard::BlockExitKind}]
+    Source: 'src/guard.rs', lines 207:16-207:20 -/
+@[reducible]
+def guard.BlockExitKind.Insts.CoreMarkerCopy : core.marker.Copy
+  guard.BlockExitKind := {
+  cloneCloneInst := guard.BlockExitKind.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [variant_core::guard::{impl core::marker::StructuralPartialEq for variant_core::guard::BlockExitKind}]
+    Source: 'src/guard.rs', lines 207:22-207:31 -/
+@[reducible]
+def guard.BlockExitKind.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq guard.BlockExitKind := {
+}
+
+/-- [variant_core::guard::{impl core::cmp::PartialEq<variant_core::guard::BlockExitKind> for variant_core::guard::BlockExitKind}::eq]:
+    Source: 'src/guard.rs', lines 207:22-207:31
+    Visibility: public -/
+def guard.BlockExitKind.Insts.CoreCmpPartialEqBlockExitKind.eq
+  (self : guard.BlockExitKind) (other : guard.BlockExitKind) : RustM Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [variant_core::guard::{impl core::cmp::PartialEq<variant_core::guard::BlockExitKind> for variant_core::guard::BlockExitKind}]
+    Source: 'src/guard.rs', lines 207:22-207:31 -/
+@[reducible]
+impl_def guard.BlockExitKind.Insts.CoreCmpPartialEqBlockExitKind :
+  core.cmp.PartialEq guard.BlockExitKind guard.BlockExitKind := {
+  eq := guard.BlockExitKind.Insts.CoreCmpPartialEqBlockExitKind.eq
+  ne := core.cmp.PartialEq.ne.default
+    guard.BlockExitKind.Insts.CoreCmpPartialEqBlockExitKind
+}
+
+/-- Trait implementation: [variant_core::guard::{impl core::cmp::Eq for variant_core::guard::BlockExitKind}]
+    Source: 'src/guard.rs', lines 207:33-207:35 -/
+@[reducible]
+impl_def guard.BlockExitKind.Insts.CoreCmpEq : core.cmp.Eq guard.BlockExitKind
+  := {
+  PartialEqInst := guard.BlockExitKind.Insts.CoreCmpPartialEqBlockExitKind
+}
+
+/-- [variant_core::guard::rstack_depth_after_trampoline_unwind]:
+    Source: 'src/guard.rs', lines 217:0-222:1
+    Visibility: public -/
+def guard.rstack_depth_after_trampoline_unwind
+  (abi : guard.CallAbi) (caller_rstack_depth : Std.U64) : RustM Std.U64 := do
+  match abi with
+  | guard.CallAbi.GuestSynced =>
+    core.num.U64.wrapping_add caller_rstack_depth 1#u64
+  | guard.CallAbi.FastNativeOnly => ok caller_rstack_depth
+
+/-- [variant_core::guard::is_valid_fast_block_exit]:
+    Source: 'src/guard.rs', lines 228:0-233:1
+    Visibility: public -/
+def guard.is_valid_fast_block_exit
+  (exit : guard.BlockExitKind) : RustM Bool := do
+  match exit with
+  | guard.BlockExitKind.NativeRet => ok true
+  | guard.BlockExitKind.TerminalUnderflow => ok true
+  | guard.BlockExitKind.TrampolineResume => ok false
+
+/-- [variant_core::guard::can_compile_fast_block]:
+    Source: 'src/guard.rs', lines 239:0-241:1
+    Visibility: public -/
+def guard.can_compile_fast_block
+  (has_tramp_exit : Bool) (has_non_underflow_cold_stub : Bool) :
+  RustM Bool
+  := do
+  if has_tramp_exit
+  then ok false
+  else ok (¬ has_non_underflow_cold_stub)
+
 /-- [variant_core::PRIM_NOP]
     Source: 'src/lib.rs', lines 8:0-8:28
     Visibility: public -/
