@@ -1190,12 +1190,12 @@ theorem vec_elem_bytes_valid_spec (op : Std.U64) :
               · by_cases hc8 : op = 8#u64
                 · simp [hc8]
                 · by_cases hc20 : op = 20#u64
-                  · simp [hc5, hc10, hc11, hc18, hc19, hb6, hc7, hc8, hc20]
+                  · simp [hc20]
                   · by_cases hc21 : op = 21#u64
-                    · simp [hc5, hc10, hc11, hc18, hc19, hb6, hc7, hc8, hc20, hc21]
+                    · simp [hc21]
                     · by_cases hc12 : op ≥ 12#u64
                       · by_cases hc17 : op ≤ 17#u64
-                        · simp [hc5, hc10, hc11, hc18, hc19, hb6, hc7, hc8, hc20, hc21, hc12, hc17]
+                        · simp [hc5, hc10, hc11, hc18, hc19, hb6, hc7, hc8, hc12, hc17]
                         · by_cases hb9 : (op &&& 18446744073709551391#u64) = 9#u64
                           · simp [hc5, hc10, hc11, hc18, hc19, hc7, hc8, hc20, hc21, hc12, hc17, hb9]
                           · simp [hc5, hc10, hc11, hc18, hc19, hb6, hc7, hc8, hc20, hc21, hc12, hc17, hb9]

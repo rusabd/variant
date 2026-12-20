@@ -4,7 +4,7 @@ Full specification: [designs/language-spec.md](file:///home/ubuntu/dev/variant/d
 
 ---
 
-## 1. Core 30 Single-Byte Primitives
+## 1. Core 32 Single-Byte Primitives
 
 All stack cells and registers are 64-bit (`u64` / `i64` / raw host pointers). Stack notation: `( before -- after )`.
 
@@ -35,10 +35,12 @@ All stack cells and registers are 64-bit (`u64` / `i64` / raw host pointers). St
 ### Raw Memory & VM Context
 | Op | ID | Name | Stack Effect | Semantics |
 |:--:|---:|---|---|---|
-| `@` | `6` | **Load8** | `( addr -- u8 )` | Raw byte load `*(u8*)addr` |
-| `!` | `7` | **Store8** | `( val addr -- )` | Pure data byte store `*(u8*)addr = val` (non-aliasing, zero JIT guards) |
-| `[` | `8` | **Load64** | `( addr -- u64 )` | Unaligned 64-bit load `*(u64*)addr` |
-| `]` | `9` | **Store64** | `( val addr -- )` | Pure data unaligned 64-bit store `*(u64*)addr = val` (non-aliasing, zero JIT guards) |
+| `@` | `6` | **Load8** | `( addr -- u8 )` | Raw byte load `*(u8*)addr` (`ld8`) |
+| `!` | `7` | **Store8** | `( val addr -- )` | Pure data byte store `*(u8*)addr = val` (`st8`, non-aliasing, zero JIT guards) |
+| `\|` | `30` | **Load32** | `( addr -- u32 )` | Unaligned 32-bit zero-extending load `*(u32*)addr as u64` (`ld32`) |
+| `=` | `31` | **Store32** | `( val addr -- )` | Pure data unaligned 32-bit store `*(u32*)addr = val as u32` (`st32`, zero JIT guards) |
+| `[` | `8` | **Load64** | `( addr -- u64 )` | Unaligned 64-bit load `*(u64*)addr` (`ld64`) |
+| `]` | `9` | **Store64** | `( val addr -- )` | Pure data unaligned 64-bit store `*(u64*)addr = val` (`st64`, non-aliasing, zero JIT guards) |
 | `$` | `10` | **Here** | `( -- ip )` | Push runtime `ip` (address of byte immediately after `$`) |
 | `%` | `11` | **Ctx** | `( -- ctx )` | Push `&mut VmCtx` (`+0` `rp`, `+8` `sp`, `+32` `code_base`, `+40` `heap_base`, `+48` `heap_size`, `+64` `ivt[256]`) |
 
@@ -86,6 +88,8 @@ Stack signature: `( a b dst len_or_dims # <op> V )` (or shorthand macros from [f
 | `5` / `15` | `vrelu` / `srelu` | `f64` / `f32` | `dst[0..len] = max(0.0, a[i])` (`b` unused: pass `# 0`, or `vrelu_u` / `srelu_u`) |
 | `10` / `16` | `vexp` / `sexp` | `f64` / `f32` | `dst[0..len] = exp(a[i])` (single-pass AVX2+FMA Cody-Waite; `vexp_u` / `sexp_u`) |
 | `11` / `17` | `vrsqrt` / `srsqrt` | `f64` / `f32` | `dst[0..len] = 1 / sqrt(a[i])` (`vrsqrtps` + Newton-Raphson FMA; `vrsqrt_u` / `srsqrt_u`) |
+| `18` / `20` | `vsum` / `ssum` | `f64` / `f32` | `*dst = sum(a[0..len])` (`0.0` if `len == 0`; `vsum_val` / `ssum_val` return bits on stack) |
+| `19` / `21` | `vmax` / `smax` | `f64` / `f32` | `*dst = max(a[0..len])` (`-inf` if `len == 0`; `vmax_val` / `smax_val` return bits on stack) |
 | `6` / `38` | `dgemm` / `dgemm_set` | `f64` | `C += op(A) * op(B)` (`6`) or `C = op(A) * op(B)` (`38`, `ZERO_C=0x20`); `+0x40` `TRANS_A`, `+0x80` `TRANS_B` (`_tn`/`_nt`/`_tt`) |
 | `9` / `41` | `sgemm` / `sgemm_set` | `f32` | `C += op(A) * op(B)` (`9`) or `C = op(A) * op(B)` (`41`, `ZERO_C=0x20`); `+0x40` `TRANS_A`, `+0x80` `TRANS_B` (`_tn`/`_nt`/`_tt`) |
 
@@ -121,8 +125,8 @@ Stack signature: `( a b dst len_or_dims # <op> V )` (or shorthand macros from [f
 ```text
 \include("examples/linalg.var")   // includes forth.var -> std.var
 
-// Readable aliases: dup swap drop over tor fromr add sub xor and shl shr neg not
-//                   ld8 st8 ld64 st64 ctx heap ret hook poke lt gt
+// Readable aliases: dup swap drop over tor fromr add sub mul udiv umod udivmod xor and shl shr neg not
+//                   ld8 st8 ld32 st32 ld64 st64 ctx heap ret hook poke lt gt
 // 64-bit & string literals:  L {{1000000}}    S {end - s} :s "hi\n" :end
 
 // Structured control flow (Forth booleans: -1 = true, 0 = false):
@@ -135,11 +139,12 @@ then
 begin  r 0 # 100 lt  while  r 0 # 1 add w 0  repeat
 begin  r 0 # 1 sub dup w 0 # 1 lt  until
 
-// Vector & matrix helpers (linalg.var):
-//   vx vy vx_len vdot_val            -> ( -- f64_bits )
-//   \f64(2.5) vx vy vx_len vaxpy_s   -> vy += 2.5 * vx
-//   A vx vy A_rows A_cols dgemv_set  -> vy = A * vx
-//   A B C M N K dgemm_set_mnk        -> C  = A * B
+// Vector, matrix & IEEE-754 scalar helpers (linalg.var):
+//   vx vy vx_len vdot_val            -> ( -- f64_bits )   (also sdot_val, vsum_val, vmax_val, ssum_val, smax_val)
+//   \f64(2.5) vx vy vx_len vaxpy_s   -> vy += 2.5 * vx    (also saxpy_s, vscale_s, sscale_s)
+//   A vx vy A_rows A_cols dgemv_set  -> vy = A * vx       (also sgemv_set)
+//   A B C M N K dgemm_set_mnk        -> C  = A * B        (also sgemm_set_mnk, _tn, _nt, _tt)
+//   f32_to_f64 / f64_to_f32 / i64_to_f64 / f64_round_i64 / u64_to_f64_u01
 ```
 
 ### Raw Self-Modifying Idioms (Core ISA Only, Zero Includes)

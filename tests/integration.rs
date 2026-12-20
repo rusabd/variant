@@ -2471,3 +2471,173 @@ fn test_inline_jit_f32_and_reduction_avx2_all_tail_lengths_and_reg_preservation(
         );
     }
 }
+
+#[test]
+fn test_linalg_ieee754_scalar_conversions_full_range_and_u01_bounds() {
+    let src = r#"
+        \include("linalg.var")
+        // Dispatcher in r0:
+        //   0 -> u64_to_f64_u01(r1)
+        //   1 -> f32_to_f64(r1)
+        //   2 -> f64_to_f32(r1)
+        //   3 -> i64_to_f64(r1)
+        //   4 -> f64_round_i64(r1)
+        r 0 # 0 xor # 1 sub # 63 shr if r 1 u64_to_f64_u01 ; then
+        r 0 # 1 xor # 1 sub # 63 shr if r 1 f32_to_f64 ; then
+        r 0 # 2 xor # 1 sub # 63 shr if r 1 f64_to_f32 ; then
+        r 0 # 3 xor # 1 sub # 63 shr if r 1 i64_to_f64 ; then
+        r 1 f64_round_i64 ;
+    "#;
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let code = assemble_str(src, Some(&base)).expect("assemble ieee754 scalar conversions");
+
+    let eval_both = |op: u64, arg: u64| -> u64 {
+        let mut out = [0u64; 2];
+        for (idx, use_jit) in [false, true].into_iter().enumerate() {
+            let mut vm = Vm::new();
+            let entry = vm.load_chunk(&code).expect("load");
+            for r in 0..16 {
+                vm.ctx.regs[r] = 0xA5A5_0000_0000_0000u64 | (r as u64);
+            }
+            vm.ctx.regs[0] = op;
+            vm.ctx.regs[1] = arg;
+            let res = if use_jit {
+                let mut jit = JitEngine::new(&mut vm);
+                jit.run(&mut vm, entry)
+            } else {
+                vm.run_from(entry)
+            };
+            assert!(matches!(res, HaltReason::Returned(_)));
+            // Verify ALL r0..r15 registers were preserved!
+            assert_eq!(vm.ctx.regs[0], op);
+            assert_eq!(vm.ctx.regs[1], arg);
+            for r in 2..16 {
+                assert_eq!(vm.ctx.regs[r], 0xA5A5_0000_0000_0000u64 | (r as u64));
+            }
+            out[idx] = vm.stack_slice()[0];
+        }
+        assert_eq!(out[0], out[1], "interp vs jit mismatch for op={op} arg=0x{arg:x}");
+        out[1]
+    };
+
+    // 1. `u64_to_f64_u01`: strictly inside `(0.0, 1.0)` across all 64-bit extremes (no >= 2^51 overflow!)
+    for &u in &[
+        0u64,
+        1,
+        (1u64 << 51) - 1,
+        1u64 << 51,
+        1u64 << 52,
+        1u64 << 63,
+        0xDEAD_BEEF_CAFE_BABEu64,
+        u64::MAX - 1,
+        u64::MAX,
+    ] {
+        let v = f64::from_bits(eval_both(0, u));
+        assert!(v > 0.0 && v < 1.0, "u64_to_f64_u01(0x{u:x}) = {v} out of (0, 1)");
+    }
+    assert!(f64::from_bits(eval_both(0, 1u64 << 63)) >= 0.5);
+
+    // 2. `f32_to_f64` & `f64_to_f32`: normals, subnormals, +-0.0, +-inf, NaN, RNE rounding & overflow
+    let f32_samples: &[f32] = &[
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        3.1415927,
+        -42.125,
+        f32::MIN_POSITIVE,
+        f32::from_bits(1),        // smallest f32 subnormal (2^-149)
+        f32::from_bits(0x7fffff), // largest f32 subnormal
+        f32::MAX,
+        f32::MIN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    for &f in f32_samples {
+        let d_bits = eval_both(1, f.to_bits() as u64);
+        assert_eq!(d_bits, (f as f64).to_bits(), "f32_to_f64({f}) mismatch");
+        let back32 = eval_both(2, d_bits) as u32;
+        assert_eq!(back32, f.to_bits(), "f64_to_f32 round-trip({f}) mismatch");
+    }
+    assert!(f64::from_bits(eval_both(1, f32::NAN.to_bits() as u64)).is_nan());
+    assert!(f32::from_bits(eval_both(2, f64::NAN.to_bits()) as u32).is_nan());
+
+    let f64_to_f32_edges: &[f64] = &[
+        1.0 + (2.0f64).powi(-24),           // exact tie with even LSB -> 1.0f32
+        1.0 + 3.0 * (2.0f64).powi(-25),     // > tie -> 1.0 + 2^-23
+        1.0 + (2.0f64).powi(-23) + (2.0f64).powi(-24), // tie with odd LSB -> rounds up!
+        (f32::MAX as f64) * 1.0000001,      // mantissa carry overflow -> +inf
+        -(f32::MAX as f64) * 1.0000001,     // -> -inf
+        (2.0f64).powi(-150),                // subnormal tie with even 0 -> +0.0f32
+        -(2.0f64).powi(-150) * 1.01,        // > tie -> -2^-149
+        1e-300,                             // deep underflow -> +0.0f32
+        -1e-300,                            // deep underflow -> -0.0f32
+        1e300,                              // huge overflow -> +inf
+        -1e300,                             // huge overflow -> -inf
+    ];
+    for &d in f64_to_f32_edges {
+        let got = eval_both(2, d.to_bits()) as u32;
+        let want = (d as f32).to_bits();
+        assert_eq!(got, want, "f64_to_f32({d:e}) got 0x{got:08x} want 0x{want:08x}");
+    }
+
+    // 3. `i64_to_f64`: bit-exact across ALL i64 magnitudes (including >= 2^51, RNE ties, i64::MAX, i64::MIN!)
+    let i64_samples: &[i64] = &[
+        0,
+        1,
+        -1,
+        42,
+        -42,
+        (1i64 << 51) - 1,
+        -(1i64 << 51),
+        1i64 << 51,
+        (1i64 << 51) + 12345,
+        -(1i64 << 51) - 12345,
+        1i64 << 52,
+        (1i64 << 53) + 1, // RNE tie (even)
+        (1i64 << 53) + 2, // exact
+        (1i64 << 53) + 3, // RNE tie (odd -> +4)
+        -((1i64 << 53) + 3),
+        1i64 << 60,
+        -(1i64 << 60),
+        i64::MAX,
+        i64::MAX - 1,
+        i64::MIN + 1,
+        i64::MIN,
+    ];
+    for &x in i64_samples {
+        let got = eval_both(3, x as u64);
+        let want = (x as f64).to_bits();
+        assert_eq!(
+            got, want,
+            "i64_to_f64({x}) got {} (0x{got:016x}) want {} (0x{want:016x})",
+            f64::from_bits(got),
+            x as f64
+        );
+    }
+
+    // 4. `f64_round_i64`: RNE rounding + full finite range + saturation
+    let round_cases: &[(f64, i64)] = &[
+        (0.0, 0),
+        (-0.0, 0),
+        (2.5, 2),
+        (3.5, 4),
+        (-2.5, -2),
+        (-3.5, -4),
+        ((1i64 << 51) as f64 + 0.5, 1i64 << 51),
+        ((1i64 << 51) as f64 + 1.5, (1i64 << 51) + 2),
+        (-((1i64 << 51) as f64 + 1.5), -((1i64 << 51) + 2)),
+        ((1i64 << 60) as f64, 1i64 << 60),
+        (-((1i64 << 60) as f64), -(1i64 << 60)),
+        (i64::MIN as f64, i64::MIN),
+        (1e30, i64::MAX),
+        (-1e30, i64::MIN),
+        (f64::INFINITY, i64::MAX),
+        (f64::NEG_INFINITY, i64::MIN),
+        (f64::NAN, i64::MIN),
+    ];
+    for &(d, want) in round_cases {
+        let got = eval_both(4, d.to_bits()) as i64;
+        assert_eq!(got, want, "f64_round_i64({d}) got {got} want {want}");
+    }
+}
