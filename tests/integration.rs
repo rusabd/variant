@@ -1485,3 +1485,594 @@ fn test_jit_fast_block_standalone_if_while_until_and_early_ret_parity() {
     // #7 accum_mixed: (7->20 + 90 = 110) + 15 = 125; classify_small(125)=20 => 145
     assert_eq!(s_jit, vec![99, 125, 145]);
 }
+
+#[test]
+fn test_jit_nested_fast_block_else_and_zero_arg_getter_abi() {
+    // Regression test for:
+    // 1. 0-input 1-output `fast_block` (`tp`: `tos_in_rbp_in = false, tos_in_rbp_out = true`)
+    //    called via non-inlined `call fast_native` at `inline_depth == 2` across nested `else` blocks.
+    // 2. Non-terminal `dup # 0 gt if ... else drop then <more>` inside `fast_block` & top-level blocks.
+    let src = r#"
+        \include("forth.var")
+
+        \word tp_base ( heap L {{512}} add )
+
+        \word inner_scan (
+            begin
+                r 3 r 7 lt
+            while
+                r 6 r 3 # 3 shl add ld64
+                dup r 4 gt if w 4 r 3 w 5 else drop then
+                r 3 # 1 add w 3
+            repeat
+        )
+
+        \word mid_rescan (
+            # 0 w 4  # 0 w 5
+            tp_base # 64 add w 6
+            tp_base # 16 add ld64 w 7
+            # 0 w 3
+            inner_scan
+            r 4 tp_base st64
+            r 5 tp_base # 8 add st64
+        )
+
+        \word outer_check (
+            tp_base # 24 add
+            dup ld64 # 0 gt if # 0 swap st64 mid_rescan else drop then
+            tp_base ld64
+            dup # 0 gt if # 10 add else drop # 77 then
+            tp_base # 8 add ld64 add
+        )
+
+        \word top_driver (
+            # 0 w 2
+            # 0 w 8
+            begin
+                r 2 # 3 lt
+            while
+                outer_check r 8 add w 8
+                r 2 # 1 add w 2
+            repeat
+            r 8
+        )
+
+        // Populate tp_base[64..96] = [12, 45, 30, 9], len = 4, dirty = 1
+        # 4  tp_base # 16 add st64
+        # 1  tp_base # 24 add st64
+        # 12 tp_base # 64 add st64
+        # 45 tp_base # 72 add st64
+        # 30 tp_base # 80 add st64
+        # 9  tp_base # 88 add st64
+        top_driver
+        ;
+    "#;
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let code = assemble_str(src, Some(&base)).expect("assemble nested fast_block else test");
+
+    let run = |use_jit: bool| -> Vec<u64> {
+        let mut vm = Vm::new();
+        let entry = vm.load_chunk(&code).expect("load");
+        let res = if use_jit {
+            let mut jit = JitEngine::new(&mut vm);
+            jit.run(&mut vm, entry)
+        } else {
+            vm.run_from(entry)
+        };
+        assert!(matches!(res, HaltReason::Returned(_)), "unexpected halt: {:?}", res);
+        vm.stack_slice().to_vec()
+    };
+
+    let s_interp = run(false);
+    let s_jit = run(true);
+    assert_eq!(s_interp, s_jit, "nested fast_block else / 0-arg getter ABI mismatch");
+    // Iter 0: dirty=1 -> max=45 at idx=1 -> (45 + 10) + 1 = 56; dirty becomes 0
+    // Iter 1 & 2: dirty=0 -> keeps max=45, idx=1 -> 56 each -> 56 * 3 = 168
+    assert_eq!(s_jit, vec![168]);
+}
+
+#[test]
+fn test_branch_rel8_overflow_rejected_at_compile_time() {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let body_140_nops = ". ".repeat(140);
+
+    // 1. Oversized short `else` (> 127 bytes without `lelse`) must fail with a helpful diagnostic
+    let src_else = format!(
+        "\\include(\"forth.var\")\n# 1 # 0 gt if # 1 else {} # 2 then ;",
+        body_140_nops
+    );
+    let err_else = assemble_str(&src_else, Some(&base)).expect_err("oversized short else must fail");
+    assert!(
+        err_else.contains("exceeds 127-byte rel8") && err_else.contains("lelse"),
+        "unexpected error for oversized else: {err_else}"
+    );
+
+    // 2. Oversized `cnt_dec_until` (> 128 bytes) must fail cleanly at compile time
+    let src_cnt = format!(
+        "\\include(\"forth.var\")\nbegin {} # 3 cnt_dec_until ;",
+        body_140_nops
+    );
+    let err_cnt = assemble_str(&src_cnt, Some(&base)).expect_err("oversized cnt_dec_until must fail");
+    assert!(
+        err_cnt.contains("exceeds 128-byte rel8"),
+        "unexpected error for oversized cnt_dec_until: {err_cnt}"
+    );
+}
+
+#[test]
+fn test_gemm_trans_a_trans_b_all_modes_f64_f32_1t_16t_parity() {
+    // Non-tile-aligned dimensions large enough to exercise both 1-thread and 16-thread BLIS paths
+    // (`M * N * K = 131 * 277 * 263 = 9,543,481 >= 8,388,608`), edge micro-panels, and L1/L2 slabs!
+    let (m, n, k) = (131usize, 277usize, 263usize);
+    let packed_dims = (m as u64) | ((n as u64) << 20) | ((k as u64) << 40);
+
+    let a_nn: Vec<f64> = (0..m * k)
+        .map(|idx| ((idx * 17 + 5) % 97) as f64 * 0.03125 - 1.5)
+        .collect();
+    let mut a_tn = vec![0.0f64; k * m];
+    for i in 0..m {
+        for kk in 0..k {
+            a_tn[kk * m + i] = a_nn[i * k + kk];
+        }
+    }
+
+    let b_nn: Vec<f64> = (0..k * n)
+        .map(|idx| ((idx * 29 + 11) % 89) as f64 * 0.03125 - 1.25)
+        .collect();
+    let mut b_nt = vec![0.0f64; n * k];
+    for kk in 0..k {
+        for j in 0..n {
+            b_nt[j * k + kk] = b_nn[kk * n + j];
+        }
+    }
+
+    let c_init: Vec<f64> = (0..m * n)
+        .map(|idx| ((idx * 7 + 3) % 53) as f64 * 0.0625 - 1.0)
+        .collect();
+
+    // Reference C_prod = A * B
+    let mut c_prod = vec![0.0f64; m * n];
+    for i in 0..m {
+        for kk in 0..k {
+            let aik = a_nn[i * k + kk];
+            for j in 0..n {
+                c_prod[i * n + j] += aik * b_nn[kk * n + j];
+            }
+        }
+    }
+
+    for &threads in &["1", "16"] {
+        unsafe {
+            std::env::set_var("VARIANT_THREADS", threads);
+        }
+        for &trans_a in &[false, true] {
+            for &trans_b in &[false, true] {
+                for &zero_c in &[false, true] {
+                    let flags = (if zero_c { variant_core::VEC_FLAG_ZERO_C } else { 0 })
+                        | (if trans_a { variant_core::VEC_FLAG_TRANS_A } else { 0 })
+                        | (if trans_b { variant_core::VEC_FLAG_TRANS_B } else { 0 });
+
+                    // 1. f64 DGEMM
+                    let a64 = if trans_a { &a_tn } else { &a_nn };
+                    let b64 = if trans_b { &b_nt } else { &b_nn };
+                    let mut c64 = c_init.clone();
+                    unsafe {
+                        variant::vec_ops::exec_vec_op(
+                            a64.as_ptr() as u64,
+                            b64.as_ptr() as u64,
+                            c64.as_mut_ptr() as u64,
+                            packed_dims,
+                            variant_core::VEC_F64_GEMM | flags,
+                        );
+                    }
+                    for idx in 0..m * n {
+                        let exp = if zero_c {
+                            c_prod[idx]
+                        } else {
+                            c_init[idx] + c_prod[idx]
+                        };
+                        assert!(
+                            (c64[idx] - exp).abs() < 1e-11,
+                            "f64 GEMM mismatch (T={threads}, ta={trans_a}, tb={trans_b}, zc={zero_c}) at {idx}: got {} vs {}",
+                            c64[idx],
+                            exp
+                        );
+                    }
+
+                    // 2. f32 SGEMM
+                    let a32: Vec<f32> = a64.iter().map(|&v| v as f32).collect();
+                    let b32: Vec<f32> = b64.iter().map(|&v| v as f32).collect();
+                    let mut c32: Vec<f32> = c_init.iter().map(|&v| v as f32).collect();
+                    unsafe {
+                        variant::vec_ops::exec_vec_op(
+                            a32.as_ptr() as u64,
+                            b32.as_ptr() as u64,
+                            c32.as_mut_ptr() as u64,
+                            packed_dims,
+                            variant_core::VEC_F32_GEMM | flags,
+                        );
+                    }
+                    for idx in 0..m * n {
+                        let exp = if zero_c {
+                            c_prod[idx] as f32
+                        } else {
+                            (c_init[idx] + c_prod[idx]) as f32
+                        };
+                        assert!(
+                            (c32[idx] - exp).abs() < 1e-3,
+                            "f32 GEMM mismatch (T={threads}, ta={trans_a}, tb={trans_b}, zc={zero_c}) at {idx}: got {} vs {}",
+                            c32[idx],
+                            exp
+                        );
+                    }
+                }
+            }
+        }
+    }
+    unsafe {
+        std::env::remove_var("VARIANT_THREADS");
+    }
+
+    // 3. Also verify end-to-end `.var` macros (`dgemm_set_nt_mnk`, `dgemm_tn_mnk`, `sgemm_set_nt_mnk`) under interp & JIT
+    let src = r#"
+        \include("linalg.var")
+        // A = [[1, 2, 3], [4, 5, 6]] (2x3), B_T = [[1, 2, 3], [4, 5, 6]] (2x3) -> A * B_T^T = [[14, 32], [32, 77]]
+        \f64mat A ( 1.0 2.0 3.0 ; 4.0 5.0 6.0 )
+        \f64mat C ( 9.0 9.0 ; 9.0 9.0 )
+        A A C # 2 # 2 # 3 dgemm_set_nt_mnk
+        C # 0 f64_get
+        C # 1 f64_get
+        C # 2 f64_get
+        C # 3 f64_get
+        ;
+    "#;
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let code = assemble_str(src, Some(&base)).expect("assemble dgemm_set_nt_mnk");
+    for use_jit in [false, true] {
+        let mut vm = Vm::new();
+        let entry = vm.load_chunk(&code).expect("load");
+        let res = if use_jit {
+            let mut jit = JitEngine::new(&mut vm);
+            jit.run(&mut vm, entry)
+        } else {
+            vm.run_from(entry)
+        };
+        assert!(matches!(res, HaltReason::Returned(_)));
+        let vals: Vec<f64> = vm.stack_slice().iter().map(|&b| f64::from_bits(b)).collect();
+        assert_eq!(vals, vec![14.0, 32.0, 32.0, 77.0]);
+    }
+}
+
+#[test]
+fn test_core_mul_and_udivmod_interp_slow_and_jit_parity() {
+    // Test PRIM_MUL (`*`) and PRIM_UDIVMOD (`/`) across:
+    // - 64-bit wrapping overflow (`u64::MAX * u64::MAX`, SplitMix64 constants)
+    // - Normal unsigned division + remainder (`udivmod`, `udiv`, `umod`)
+    // - Total division by zero (`(a, 0) -> (0, a)` in interp, trace/slow interp, and JIT!)
+    // - Inlined leaves and pure-return `fast_blocks`
+    let src = r#"
+        \include("forth.var")
+
+        // Inlinable leaf helper (< 16 ops) using `mul` and `umod`
+        \word mix_leaf (
+            L {{0xbf58476d1ce4e5b9}} mul
+            L {{1000000007}} umod
+        )
+
+        // Pure-return fast_block loop using `mul`, `udivmod`, `udiv`, and `b == 0`
+        \word poly_div_acc (
+            w 0
+            # 1 w 1
+            begin
+                r 0 # 0 gt
+            while
+                r 1 # 131 mul r 0 add mix_leaf w 1
+                r 0 # 1 sub w 0
+            repeat
+            r 1
+        )
+
+        L {{0xffffffffffffffff}} L {{0xffffffffffffffff}} *
+        L {{12345678901234567890}} L {{987654321}} /
+        L {{1000000}} L {{256}} udiv
+        L {{1000000}} L {{256}} umod
+        L {{0xdeadbeefcafebabe}} # 0 /
+        # 25 poly_div_acc
+        ;
+    "#;
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let code = assemble_str(src, Some(&base)).expect("assemble mul/udivmod test");
+
+    let run = |mode: u8| -> Vec<u64> {
+        let mut vm = Vm::new();
+        if mode == 1 {
+            vm.step_limit = Some(10_000_000); // forces `run_slow` interpreter path!
+        }
+        let entry = vm.load_chunk(&code).expect("load");
+        let res = if mode == 2 {
+            let mut jit = JitEngine::new(&mut vm);
+            jit.run(&mut vm, entry)
+        } else {
+            vm.run_from(entry)
+        };
+        assert!(matches!(res, HaltReason::Returned(_)), "mode {mode} failed: {:?}", res);
+        vm.stack_slice().to_vec()
+    };
+
+    let s_fast = run(0);
+    let s_slow = run(1);
+    let s_jit = run(2);
+    assert_eq!(s_fast, s_slow, "interp fast vs slow mismatch");
+    assert_eq!(s_fast, s_jit, "interp vs jit mismatch");
+
+    assert_eq!(s_jit[0], u64::MAX.wrapping_mul(u64::MAX)); // 1
+    assert_eq!(s_jit[1], 12345678901234567890u64 / 987654321u64);
+    assert_eq!(s_jit[2], 12345678901234567890u64 % 987654321u64);
+    assert_eq!(s_jit[3], 1_000_000u64 / 256);
+    assert_eq!(s_jit[4], 1_000_000u64 % 256);
+    assert_eq!(s_jit[5], 0);
+    assert_eq!(s_jit[6], 0xdead_beef_cafe_babeu64);
+}
+
+#[test]
+fn test_f32_vec_suite_and_avx2_vexp_vrsqrt_accuracy_and_mt_parity() {
+    let n = 100_003usize; // >= 65,536 (exercises 16-core ParallelPool + vector tails!)
+
+    // 1. Test `vexp` & `vrsqrt` (`f64`) + `sadd`, `smul`, `sscale`, `srelu`, `sexp`, `srsqrt` (`f32`)
+    let x64: Vec<f64> = (0..n)
+        .map(|i| -40.0 + (i as f64 / n as f64) * 80.0)
+        .collect();
+    let pos64: Vec<f64> = (0..n)
+        .map(|i| 1e-5 + ((i * 37 + 13) % 10007) as f64 * 0.01)
+        .collect();
+
+    let a32: Vec<f32> = (0..n)
+        .map(|i| -20.0 + (i as f32 / n as f32) * 40.0)
+        .collect();
+    let b32: Vec<f32> = (0..n)
+        .map(|i| ((i * 19 + 7) % 1009) as f32 * 0.01 - 5.0)
+        .collect();
+    let pos32: Vec<f32> = (0..n)
+        .map(|i| 1e-5 + ((i * 41 + 3) % 9973) as f32 * 0.01)
+        .collect();
+
+    for &threads in &["1", "16"] {
+        unsafe {
+            std::env::set_var("VARIANT_THREADS", threads);
+        }
+        let mut out_exp64 = vec![0.0f64; n];
+        let mut out_rsqrt64 = vec![0.0f64; n];
+        let mut out_add32 = vec![0.0f32; n];
+        let mut out_mul32 = vec![0.0f32; n];
+        let mut out_scale32 = vec![0.0f32; n];
+        let mut out_relu32 = vec![0.0f32; n];
+        let mut out_exp32 = vec![0.0f32; n];
+        let mut out_rsqrt32 = vec![0.0f32; n];
+        let alpha32: f32 = 2.5;
+
+        unsafe {
+            variant::vec_ops::exec_vec_op(
+                x64.as_ptr() as u64,
+                0,
+                out_exp64.as_mut_ptr() as u64,
+                n as u64,
+                variant_core::VEC_F64_EXP,
+            );
+            variant::vec_ops::exec_vec_op(
+                pos64.as_ptr() as u64,
+                0,
+                out_rsqrt64.as_mut_ptr() as u64,
+                n as u64,
+                variant_core::VEC_F64_RSQRT,
+            );
+            variant::vec_ops::exec_vec_op(
+                a32.as_ptr() as u64,
+                b32.as_ptr() as u64,
+                out_add32.as_mut_ptr() as u64,
+                n as u64,
+                variant_core::VEC_F32_ADD,
+            );
+            variant::vec_ops::exec_vec_op(
+                a32.as_ptr() as u64,
+                b32.as_ptr() as u64,
+                out_mul32.as_mut_ptr() as u64,
+                n as u64,
+                variant_core::VEC_F32_MUL,
+            );
+            variant::vec_ops::exec_vec_op(
+                (&alpha32 as *const f32) as u64,
+                b32.as_ptr() as u64,
+                out_scale32.as_mut_ptr() as u64,
+                n as u64,
+                variant_core::VEC_F32_SCALE,
+            );
+            variant::vec_ops::exec_vec_op(
+                a32.as_ptr() as u64,
+                0,
+                out_relu32.as_mut_ptr() as u64,
+                n as u64,
+                variant_core::VEC_F32_RELU,
+            );
+            variant::vec_ops::exec_vec_op(
+                a32.as_ptr() as u64,
+                0,
+                out_exp32.as_mut_ptr() as u64,
+                n as u64,
+                variant_core::VEC_F32_EXP,
+            );
+            variant::vec_ops::exec_vec_op(
+                pos32.as_ptr() as u64,
+                0,
+                out_rsqrt32.as_mut_ptr() as u64,
+                n as u64,
+                variant_core::VEC_F32_RSQRT,
+            );
+        }
+
+        for i in (0..n).step_by(31) {
+            let e64 = x64[i].exp();
+            assert!(
+                (out_exp64[i] - e64).abs() <= 1e-13 * e64.max(1e-300),
+                "vexp f64 mismatch at {i}: got {} vs {}",
+                out_exp64[i],
+                e64
+            );
+            let r64 = 1.0 / pos64[i].sqrt();
+            assert!(
+                (out_rsqrt64[i] - r64).abs() <= 1e-14 * r64,
+                "vrsqrt f64 mismatch at {i}: got {} vs {}",
+                out_rsqrt64[i],
+                r64
+            );
+            assert_eq!(out_add32[i], a32[i] + b32[i]);
+            assert_eq!(out_mul32[i], a32[i] * b32[i]);
+            assert_eq!(out_scale32[i], alpha32 * b32[i]);
+            assert_eq!(out_relu32[i], a32[i].max(0.0));
+            let e32 = a32[i].exp();
+            assert!(
+                (out_exp32[i] - e32).abs() <= 5e-6 * e32.max(1e-38),
+                "sexp f32 mismatch at {i}: got {} vs {}",
+                out_exp32[i],
+                e32
+            );
+            let r32 = 1.0 / pos32[i].sqrt();
+            assert!(
+                (out_rsqrt32[i] - r32).abs() <= 2e-6 * r32,
+                "srsqrt f32 mismatch at {i}: got {} vs {}",
+                out_rsqrt32[i],
+                r32
+            );
+        }
+    }
+    unsafe {
+        std::env::remove_var("VARIANT_THREADS");
+    }
+
+    // 2. Also verify `.var` macros (`sadd`, `smul`, `srelu_u`, `sexp_u`, `srsqrt_u`, `f32_set`, `f32_get`)
+    let src = r#"
+        \include("linalg.var")
+        \f32vec A ( -2.0 0.0 1.0 4.0 )
+        \f32vec B (  3.0 4.0 3.0 5.0 )
+        \f32zeros C ( 4 )
+        \f32zeros D ( 4 )
+        A B C # 4 sadd
+        C D # 4 srelu_u
+        \f32(9.0) D # 0 f32_set
+        D D # 4 srsqrt_u
+        D # 0 f32_get
+        D # 1 f32_get
+        D # 2 f32_get
+        ;
+    "#;
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let code = assemble_str(src, Some(&base)).expect("assemble f32 linalg test");
+    for use_jit in [false, true] {
+        let mut vm = Vm::new();
+        let entry = vm.load_chunk(&code).expect("load");
+        let res = if use_jit {
+            let mut jit = JitEngine::new(&mut vm);
+            jit.run(&mut vm, entry)
+        } else {
+            vm.run_from(entry)
+        };
+        assert!(matches!(res, HaltReason::Returned(_)));
+        let vals: Vec<f32> = vm
+            .stack_slice()
+            .iter()
+            .map(|&b| f32::from_bits(b as u32))
+            .collect();
+        // A+B = [1, 4, 4, 9] -> relu = [1, 4, 4, 9] -> D[0]=9 -> rsqrt([9, 4, 4, 9]) = [1/3, 0.5, 0.5, ...]
+        assert!((vals[0] - (1.0f32 / 3.0)).abs() < 1e-6);
+        assert!((vals[1] - 0.5f32).abs() < 1e-6);
+        assert!((vals[2] - 0.5f32).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn test_unlimited_procs_large_words_long_branches_and_include_once_jit_parity() {
+    // 1. Define 180 distinct `\proc` subroutines (> 127 IVT limit!),
+    // 2. Exercise > 250-byte `\proc` AND `\word` bodies,
+    // 3. Exercise > 200-byte `if ... then`, `if ... lelse ... then`, `begin ... while ... repeat`, and `begin ... until`,
+    // 4. Exercise recursive `\proc` (`fact_proc`) and idempotent `\include_once("linalg.var")`!
+    let mut src = String::from(
+        "\\include_once(\"linalg.var\")\n\\include_once(\"linalg.var\")\n\\include_once(\"forth.var\")\n",
+    );
+    for idx in 0..180 {
+        src.push_str(&format!("\\proc p_inc_{idx} ( # 1 add )\n"));
+    }
+    let pad220 = ". ".repeat(220);
+    src.push_str(&format!(
+        r#"
+        // Recursive \proc
+        \proc fact_proc (
+            dup # 1 gt if
+                dup # 1 sub fact_proc mul
+            else
+                drop # 1
+            then
+        )
+
+        // > 300-byte \word body + > 200-byte `if ... lelse ... then`
+        \word big_word_branch (
+            # 10 gt if
+                {pad220}
+                # 111
+            lelse
+                {pad220}
+                # 222
+            then
+        )
+
+        // > 500-byte \proc body + > 220-byte `while ... repeat` and `begin ... until`
+        \proc big_loops_proc (
+            w 0
+            # 0 w 1
+            begin
+                r 0 # 0 gt
+            while
+                {pad220}
+                r 1 r 0 add w 1
+                r 0 # 1 sub w 0
+            repeat
+            # 4 w 2
+            begin
+                {pad220}
+                r 1 # 10 add w 1
+                r 2 # 1 sub w 2
+                r 2 # 1 lt
+            until
+            r 1
+        )
+
+        # 0 p_inc_0 p_inc_42 p_inc_127 p_inc_179
+        # 6 fact_proc
+        # 5 big_word_branch
+        # 25 big_word_branch
+        # 5 big_loops_proc
+        ;
+        "#
+    ));
+
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let code = assemble_str(&src, Some(&base)).expect("assemble 180 procs + long branches");
+
+    let run = |use_jit: bool| -> Vec<u64> {
+        let mut vm = Vm::new();
+        let entry = vm.load_chunk(&code).expect("load");
+        let res = if use_jit {
+            let mut jit = JitEngine::new(&mut vm);
+            jit.run(&mut vm, entry)
+        } else {
+            vm.run_from(entry)
+        };
+        assert!(matches!(res, HaltReason::Returned(_)), "halt (jit={use_jit}): {:?}", res);
+        vm.stack_slice().to_vec()
+    };
+
+    let s_interp = run(false);
+    let s_jit = run(true);
+    assert_eq!(s_interp, s_jit, "interp vs jit mismatch on procs & long branches");
+    // 4 inc calls -> 4; 6! -> 720; big_word_branch(5) -> 222; big_word_branch(25) -> 111;
+    // big_loops_proc(5) -> (5+4+3+2+1 = 15) + 4*10 = 55
+    assert_eq!(s_jit, vec![4, 720, 222, 111, 55]);
+}

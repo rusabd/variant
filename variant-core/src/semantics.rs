@@ -1,6 +1,6 @@
 /// Pure functional control-flow and JIT loop-unrolling semantics.
 
-use crate::alu::{eval_add_from_sub, eval_and, eval_shift, eval_sub, eval_xor};
+use crate::alu::{eval_add_from_sub, eval_and, eval_mul, eval_shift, eval_sub, eval_xor};
 
 /// Compute target IP for Variant's relative jump `j <rel: i8>`:
 /// `next_ip` is the address immediately after the 2-byte `j <rel>` instruction.
@@ -48,6 +48,7 @@ pub enum StackOp {
     Xor,
     And,
     Shift,
+    Mul,
     Dup,
     Swap,
     Drop,
@@ -61,6 +62,7 @@ pub fn eval_binary_op(op: StackOp, nos: u64, tos: u64) -> u64 {
         StackOp::Xor => eval_xor(nos, tos),
         StackOp::And => eval_and(nos, tos),
         StackOp::Shift => eval_shift(nos, tos as i64),
+        StackOp::Mul => eval_mul(nos, tos),
         _ => tos,
     }
 }

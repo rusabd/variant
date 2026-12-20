@@ -22,6 +22,24 @@ pub fn eval_and(a: u64, b: u64) -> u64 {
     a & b
 }
 
+/// Variant `*` (`PRIM_MUL = 28`) primitive: 64-bit wrapping multiplication (`a * b`).
+#[inline(always)]
+pub fn eval_mul(a: u64, b: u64) -> u64 {
+    a.wrapping_mul(b)
+}
+
+/// Variant `/` (`PRIM_UDIVMOD = 29`) primitive: total 64-bit unsigned division and remainder
+/// `( a b -- quot rem )`. Following RISC-V M-extension / Lean `BitVec` total division,
+/// `b == 0` yields `(0, a)` so `quot * b + rem == a` holds unconditionally for all `64`-bit inputs.
+#[inline(always)]
+pub fn eval_udivmod(a: u64, b: u64) -> (u64, u64) {
+    if b == 0 {
+        (0, a)
+    } else {
+        (a / b, a % b)
+    }
+}
+
 /// Variant `>` primitive: unified arithmetic-right / logical-left shift.
 ///
 /// - `n >= 0`: arithmetic right shift by `min(n, 63)`.
@@ -201,6 +219,14 @@ mod tests {
             for &b in samples {
                 assert_eq!(eval_add_from_sub(a, b), a.wrapping_add(b));
                 assert_eq!(eval_add_from_sub_imm(a, b, 7), a.wrapping_add(b).wrapping_sub(7));
+                assert_eq!(eval_mul(a, b), a.wrapping_mul(b));
+                let (q, r) = eval_udivmod(a, b);
+                assert_eq!(q.wrapping_mul(b).wrapping_add(r), a);
+                if b != 0 {
+                    assert!(r < b);
+                } else {
+                    assert_eq!((q, r), (0, a));
+                }
                 let is_neg = (a.wrapping_sub(b) as i64) < 0;
                 assert_eq!(eval_lt_if_offset(a, b, 42), if is_neg { 0 } else { 42 });
                 assert_eq!(eval_lt_until_offset(a, b, 239), if is_neg { 0 } else { 239 });

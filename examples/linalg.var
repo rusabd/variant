@@ -15,16 +15,47 @@
 // --- Scalar float bit ops & indexed accessors ---
 \macro f64_neg ( L {{0x8000000000000000}} xor )       // ( x -- -x )
 \macro f64_abs ( L {{0x7fffffffffffffff}} and )       // ( x -- |x| )
+\macro f32_neg ( L {{0x80000000}} xor )               // ( x -- -x )
+\macro f32_abs ( L {{0x7fffffff}} and )               // ( x -- |x| )
 \macro f64_get ( # 3 shl add ld64 )                   // ( base idx -- f64 )
 \macro f64_set ( # 3 shl add st64 )                   // ( val base idx -- )
 \macro f32_get ( # 2 shl add ld64 L {{0xffffffff}} and ) // ( base idx -- f32 )
 
+// ( val addr -- ) : store 32-bit little-endian value without touching adjacent 4 bytes
+\word st32_le (
+  over # 255 and over st8
+  over # 8 shr # 255 and over # 1 add st8
+  over # 16 shr # 255 and over # 2 add st8
+  swap # 24 shr # 255 and swap # 3 add st8
+)
+\macro f32_set ( # 2 shl add st32_le )                // ( val base idx -- )
+
+// Unary 3-arg `( src dst len -- )` shorthands (insert dummy `b = 0` automatically)
+\macro vrelu_u  ( tor # 0 swap fromr vrelu )
+\macro srelu_u  ( tor # 0 swap fromr srelu )
+\macro vexp_u   ( tor # 0 swap fromr vexp )
+\macro sexp_u   ( tor # 0 swap fromr sexp )
+\macro vrsqrt_u ( tor # 0 swap fromr vrsqrt )
+\macro srsqrt_u ( tor # 0 swap fromr srsqrt )
+
 // --- Dimension packing & GEMM / GEMV shorthand ---
-\macro pack_dims     ( # 40 shl swap # 20 shl add add ) // ( M N K -- packed )
-\macro dgemm_mnk     ( pack_dims dgemm )                // ( A B C M N K -- )   C += A * B
-\macro sgemm_mnk     ( pack_dims sgemm )                // ( A B C M N K -- )   C += A * B (f32)
-\macro dgemm_set_mnk ( pack_dims dgemm_set )            // ( A B C M N K -- )   C = A * B
-\macro sgemm_set_mnk ( pack_dims sgemm_set )            // ( A B C M N K -- )   C = A * B (f32)
+\macro pack_dims        ( # 40 shl swap # 20 shl add add ) // ( M N K -- packed )
+\macro dgemm_mnk        ( pack_dims dgemm )                // ( A B C M N K -- )   C += A * B
+\macro sgemm_mnk        ( pack_dims sgemm )                // ( A B C M N K -- )   C += A * B (f32)
+\macro dgemm_set_mnk    ( pack_dims dgemm_set )            // ( A B C M N K -- )   C = A * B
+\macro sgemm_set_mnk    ( pack_dims sgemm_set )            // ( A B C M N K -- )   C = A * B (f32)
+\macro dgemm_tn_mnk     ( pack_dims dgemm_tn )             // ( A B C M N K -- )   C += A^T * B
+\macro dgemm_nt_mnk     ( pack_dims dgemm_nt )             // ( A B C M N K -- )   C += A * B^T
+\macro dgemm_tt_mnk     ( pack_dims dgemm_tt )             // ( A B C M N K -- )   C += A^T * B^T
+\macro dgemm_set_tn_mnk ( pack_dims dgemm_set_tn )         // ( A B C M N K -- )   C = A^T * B
+\macro dgemm_set_nt_mnk ( pack_dims dgemm_set_nt )         // ( A B C M N K -- )   C = A * B^T
+\macro dgemm_set_tt_mnk ( pack_dims dgemm_set_tt )         // ( A B C M N K -- )   C = A^T * B^T
+\macro sgemm_tn_mnk     ( pack_dims sgemm_tn )             // ( A B C M N K -- )   C += A^T * B (f32)
+\macro sgemm_nt_mnk     ( pack_dims sgemm_nt )             // ( A B C M N K -- )   C += A * B^T (f32)
+\macro sgemm_tt_mnk     ( pack_dims sgemm_tt )             // ( A B C M N K -- )   C += A^T * B^T (f32)
+\macro sgemm_set_tn_mnk ( pack_dims sgemm_set_tn )         // ( A B C M N K -- )   C = A^T * B (f32)
+\macro sgemm_set_nt_mnk ( pack_dims sgemm_set_nt )         // ( A B C M N K -- )   C = A * B^T (f32)
+\macro sgemm_set_tt_mnk ( pack_dims sgemm_set_tt )         // ( A B C M N K -- )   C = A^T * B^T (f32)
 \macro dgemv         ( # 40 shl swap L {{0x100000}} add add dgemm )     // ( A x y M K -- ) y += A * x
 \macro sgemv         ( # 40 shl swap L {{0x100000}} add add sgemm )     // ( A x y M K -- ) y += A * x (f32)
 \macro dgemv_set     ( # 40 shl swap L {{0x100000}} add add dgemm_set ) // ( A x y M K -- ) y = A * x
@@ -106,6 +137,60 @@
   heap # 24 add ld64
   heap # 16 add ld64
   vaxpy
+)
+
+// ( ptr len -- ) : zero `len` f32 elements at `ptr` using AVX2 `sscale` with 0.0f32
+\word szero (
+  heap # 16 add st64
+  heap # 24 add st64
+  # 0 heap # 8 add st64
+  heap # 8 add
+  heap # 24 add ld64
+  dup
+  heap # 16 add ld64
+  sscale
+)
+
+// ( alpha_f32 src dst len -- ) : dst[i] = alpha * src[i] (f32)
+\word sscale_s (
+  heap # 16 add st64
+  heap # 24 add st64
+  heap # 32 add st64
+  heap st64
+  heap
+  heap # 32 add ld64
+  heap # 24 add ld64
+  heap # 16 add ld64
+  sscale
+)
+
+// ( alpha_f32 x y len -- ) : y[i] += alpha * x[i] (f32)
+\word saxpy_s (
+  heap # 16 add st64
+  heap # 24 add st64
+  heap # 32 add st64
+  heap st64
+  heap
+  heap # 32 add ld64
+  heap # 24 add ld64
+  heap # 16 add ld64
+  saxpy
+)
+
+// ( a b dst len -- ) : dst[i] = a[i] - b[i] (f32)
+\word ssub (
+  heap # 16 add st64
+  heap # 24 add st64
+  heap # 32 add st64
+  heap # 24 add ld64
+  heap # 16 add ld64
+  scopy
+  \f32(-1.0) heap st64
+  heap
+  heap # 32 add ld64
+  heap # 24 add ld64
+  heap # 16 add ld64
+  saxpy
 )
 
 // ( A x y M K -- ) : y = A * x (single-pass beta=0 overwrite via `dgemm_set`)

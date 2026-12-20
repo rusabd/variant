@@ -36,7 +36,7 @@ inductive guard.StoreKind where
 | Hook : guard.StoreKind
 
 /-- [variant_core::guard::CallAbi]
-    Source: 'src/guard.rs', lines 195:0-198:1
+    Source: 'src/guard.rs', lines 211:0-214:1
     Visibility: public -/
 @[discriminant isize]
 inductive guard.CallAbi where
@@ -44,7 +44,7 @@ inductive guard.CallAbi where
 | FastNativeOnly : guard.CallAbi
 
 /-- [variant_core::guard::BlockExitKind]
-    Source: 'src/guard.rs', lines 208:0-212:1
+    Source: 'src/guard.rs', lines 224:0-228:1
     Visibility: public -/
 @[discriminant isize]
 inductive guard.BlockExitKind where
@@ -53,7 +53,7 @@ inductive guard.BlockExitKind where
 | TrampolineResume : guard.BlockExitKind
 
 /-- [variant_core::semantics::StackOp]
-    Source: 'src/semantics.rs', lines 45:0-54:1
+    Source: 'src/semantics.rs', lines 45:0-55:1
     Visibility: public -/
 @[discriminant isize]
 inductive semantics.StackOp where
@@ -62,6 +62,7 @@ inductive semantics.StackOp where
 | Xor : semantics.StackOp
 | And : semantics.StackOp
 | Shift : semantics.StackOp
+| Mul : semantics.StackOp
 | Dup : semantics.StackOp
 | Swap : semantics.StackOp
 | Drop : semantics.StackOp

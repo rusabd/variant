@@ -10,6 +10,10 @@
 \macro drop  ( p )
 \macro add   ( + )
 \macro sub   ( - )
+\macro mul   ( * )
+\macro udivmod ( / )
+\macro udiv  ( / p )
+\macro umod  ( / x p )
 \macro xor   ( ^ )
 \macro and   ( & )
 \macro shl   ( < )
@@ -39,8 +43,28 @@
 \macro saxpy  ( # 7 V )
 \macro sdot   ( # 8 V )
 \macro sgemm  ( # 9 V )
-\macro dgemm_set ( # 22 V )
-\macro sgemm_set ( # 25 V )
+\macro vexp   ( # 10 V )
+\macro vrsqrt ( # 11 V )
+\macro sadd   ( # 12 V )
+\macro smul   ( # 13 V )
+\macro sscale ( # 14 V )
+\macro srelu  ( # 15 V )
+\macro sexp   ( # 16 V )
+\macro srsqrt ( # 17 V )
+\macro dgemm_set    ( # 38 V )
+\macro sgemm_set    ( # 41 V )
+\macro dgemm_tn     ( # 70 V )
+\macro dgemm_nt     ( # 134 V )
+\macro dgemm_tt     ( # 198 V )
+\macro dgemm_set_tn ( # 102 V )
+\macro dgemm_set_nt ( # 166 V )
+\macro dgemm_set_tt ( # 230 V )
+\macro sgemm_tn     ( # 73 V )
+\macro sgemm_nt     ( # 137 V )
+\macro sgemm_tt     ( # 201 V )
+\macro sgemm_set_tn ( # 105 V )
+\macro sgemm_set_nt ( # 169 V )
+\macro sgemm_set_tt ( # 233 V )
 
 // Forth-style signed comparisons: -1 = TRUE, 0 = FALSE
 \macro lt    ( - # 63 > )
@@ -52,12 +76,17 @@
 //   heap_base + 8  : out_ptr (heap_base + 64)
 //   heap_base + 64 : live output bytecode buffer
 // Hooks inside meta_vm:
-//   'C' : ( -- here )          current output offset
-//   'P' : ( val off -- )       patch output[off] = val
-//   'E' : ( val -- )           emit byte val to output[here++]
+//   'C' : ( -- here )             current output offset
+//   'P' : ( val off -- )          patch output[off] = val (raw byte 0..255)
+//   'Q' : ( val64 off -- )        patch output[off..off+8] = val64 (raw u64)
+//   'F' : ( len off -- )          patch checked forward rel8 (0..=127, else exit(127))
+//   'U' : ( len body_start -- )   patch 14B `if`/`while` header (rel8 if <=127, else `. . . ? 9 G {{len}}`)
+//   'E' : ( val -- )              emit byte val to output[here++]
+//   'W' : ( val64 -- )            emit 8-byte u64 val64 to output[here..here+8], here += 8
+//   'B' : ( rel -- )              emit checked backward rel8 (-128..=-1, else exit(128))
 \meta_run (
   \include("std.var")
-  j {->m_init}
+  j {->m_init1}
 
   :m_here
     % # 40 + [ [ ;
@@ -65,23 +94,58 @@
   :m_patch
     % # 40 + [ # 64 + + ! ;
 
+  :m_patch64
+    % # 40 + [ # 64 + + ] ;
+
+  :m_patch_fwd
+    o d # 63 > # 0 # 1 - ^ x # 128 - # 63 > & ? {->pf_ok} # 127 # 0 ~ :pf_ok P ;
+
   :m_emit
     C d # 1 + % # 40 + [ ] P ;
 
-  :m_init
-    $ # {$ - 1 - m_here} -  # 'C' H
-    $ # {$ - 1 - m_patch} - # 'P' H
-    $ # {$ - 1 - m_emit} -  # 'E' H
+  :m_emit64
+    C d # 8 + % # 40 + [ ] Q ;
+
+  :m_emit_bwd
+    d # 63 > o # 128 + # 63 > # 0 # 1 - ^ & ? {->pb_ok} # 128 # 0 ~ :pb_ok # 255 & E ;
+
+  :m_init1
+    $ # {$ - 1 - m_here} -      # 'C' H
+    $ # {$ - 1 - m_patch} -     # 'P' H
+    $ # {$ - 1 - m_patch64} -   # 'Q' H
+    $ # {$ - 1 - m_patch_fwd} - # 'F' H
+    $ # {$ - 1 - m_emit} -      # 'E' H
+    $ # {$ - 1 - m_emit64} -    # 'W' H
+    $ # {$ - 1 - m_emit_bwd} -  # 'B' H
+
+  j {->m_init2}
+
+  // ( len body_start -- ) : short rel8 if 0 <= len <= 127, else in-place 14B `. . . ? 9 G {{len}}`!
+  :m_upgrade_if
+    o # 128 - # 63 > ? {->ug_short}
+    w 0 w 1
+    # '.' r 0 # 14 - P
+    # '.' r 0 # 13 - P
+    # '.' r 0 # 12 - P
+    # '?' r 0 # 11 - P
+    # 9   r 0 # 10 - P
+    # 'G' r 0 # 9  - P
+    r 1   r 0 # 8  - Q ;
+  :ug_short
+    # 7 - P ;
+
+  :m_init2
+    $ # {$ - 1 - m_upgrade_if} - # 'U' H
 )
 
-// --- Structured self-modifying control flow (Forth IMMEDIATE words!) ---
+// --- Structured control flow (auto-upgrades >127B `if`/`while`/`repeat`/`until` to 64-bit `G`!) ---
 
 // `if`: runtime TOS is Forth bool (-1 = TRUE enter, 0 = FALSE skip).
-// Emits: `# 0 # 1 - ^ # <len> & # 1 m j 0` and pushes (patch_off, body_start) on meta stack.
+// Emits 14-byte short header (auto-rewritten in-place to `. . . ? 9 G {{len}}` if body > 127 bytes).
 \meta if (
   # '#' E # 0 E # '#' E # 1 E # '-' E # '^' E
   # '#' E
-  C            // patch_off (where body_len will be patched)
+  C            // patch_off (body_start - 7)
   # 0 E        // placeholder len
   # '&' E
   # '#' E # 1 E
@@ -90,16 +154,34 @@
   C            // body_start
 )
 
-// `else`: emits `j 0`, backpatches `if` to jump right after `j 0`, pushes (else_patch, else_start).
+// `else`: emits 2-byte `j 0` (use `lelse` if the `else` body itself exceeds 127 bytes),
+// backpatches outer `if` (supporting >127B `if`-bodies automatically!), pushes (else_patch, else_start).
 \meta else (
   # 'j' E # 0 E
-  C x - x P    // patch if_patch = here - if_body_start
-  C # 1 - C    // push (else_patch, else_body_start)
+  x p C o - x U
+  C # 1 - C
 )
 
-// `then`: backpatches `if` or `else` offset byte with `here - body_start`.
+// `lelse`: 64-bit far `else` (`G {{0}}`, 9 bytes) supporting arbitrarily large `if` AND `else` bodies!
+\meta lelse (
+  # 'G' E # 0 W
+  x p C o - x U
+  C # 8 - C
+)
+
+// `then`: dispatches on `kind = body_start - patch_off`:
+//   7 -> `if` (auto-upgrades >127B via `U`)
+//   8 -> `lelse` (patches 64-bit `Q`)
+//   1 -> `else` (checked <= 127B via `F`)
 \meta then (
-  C x - x P
+  w 2 w 3
+  r 2 r 3 - # 7 ^ # 1 - # 63 > # 0 # 1 - ^ ? {->th_not7}
+    C r 2 - r 2 U ;
+  :th_not7
+  r 2 r 3 - # 8 ^ # 1 - # 63 > # 0 # 1 - ^ ? {->th_not8}
+    C r 2 - r 3 Q ;
+  :th_not8
+  C r 2 - r 3 F
 )
 
 // `begin`: marks loop header by pushing `here` onto the compile-time stack.
@@ -108,12 +190,10 @@
 )
 
 // `while`: mid-loop condition test (Forth `begin <cond> while <body> repeat`).
-// Runtime TOS is Forth bool (-1 = TRUE continue into body, 0 = FALSE exit past repeat).
-// Identical bytecode to `if`; pushes (patch_off, body_start) above `loop_start` on meta stack.
 \meta while (
   # '#' E # 0 E # '#' E # 1 E # '-' E # '^' E
   # '#' E
-  C            // patch_off
+  C            // patch_off (body_start - 7)
   # 0 E        // placeholder len
   # '&' E
   # '#' E # 1 E
@@ -122,27 +202,34 @@
   C            // body_start
 )
 
-// `repeat`: emits static unconditional `j <rel8>` back to `begin` and backpatches `while`!
+// `repeat`: emits 2-byte `j <rel8>` when loop <= 128B & body <= 127B, else auto-upgrades to 9-byte `G` + 14B `U`!
 // Meta stack on entry: ( loop_start, patch_off, body_start )
 \meta repeat (
-  // Save patch_off and body_start in heap[16] and heap[24] (meta_vm scratch below out_buf at +64)
-  % # 40 + [ # 24 + ]          // heap[24] = body_start
-  % # 40 + [ # 16 + ]          // heap[16] = patch_off
-  // Top of meta stack is now `loop_start`! Emit `j <rel8>` where rel8 = loop_start - (here + 2)
-  # 'j' E
-  C # 1 + - # 255 & E          // rel8 = loop_start - (here_of_rel + 1)
-  // Backpatch `while`'s length byte with `here - body_start`
-  C % # 40 + [ # 24 + [ -      // len = here - body_start
-  % # 40 + [ # 16 + [ P        // output[patch_off] = len
+  w 2 p w 3
+  // Short iff `(C + 2 - loop_start) <= 128` AND `(C + 2 - body_start) <= 127`
+  C # 2 + r 3 - # 129 - # 63 >
+  C # 2 + r 2 - # 128 - # 63 > &
+  ? {->rep_short}
+    # 'G' E
+    r 3 C # 8 + - W
+    C r 2 - r 2 U ;
+  :rep_short
+    # 'j' E
+    r 3 C # 1 + - B
+    C r 2 - r 2 # 7 - F
 )
 
-// `until`: runtime TOS is exit mask (-1 = exit loop, 0 = keep looping).
-// Emits self-modifying back-edge `# 255 ^ # <rel8> & # 1 m j 0`.
+// `until`: emits 11-byte self-modifying `rel8` back-edge if <= 128B, else 11-byte `? 9 G {{rel64}}`!
 \meta until (
-  # '#' E # 255 E # '^' E
-  # '#' E
-  C # 7 + - # 255 & E
-  # '&' E # '#' E # 1 E # 'm' E # 'j' E # 0 E
+  w 3
+  C # 11 + r 3 - # 129 - # 63 > ? {->unt_short}
+    # '?' E # 9 E # 'G' E
+    r 3 C # 8 + - W ;
+  :unt_short
+    # '#' E # 255 E # '^' E
+    # '#' E
+    r 3 C # 7 + - B
+    # '&' E # '#' E # 1 E # 'm' E # 'j' E # 0 E
 )
 
 // `cnt_dec_until`: follows `# <N>` inside a `begin ... # <N> cnt_dec_until` loop.
@@ -157,6 +244,6 @@
   // Self-modifying back-edge to `begin`: `# 255 ^ # <rel8> & # 1 m j 0`
   # '#' E # 255 E # '^' E
   # '#' E
-  C # 7 + - # 255 & E
+  C # 7 + - B
   # '&' E # '#' E # 1 E # 'm' E # 'j' E # 0 E
 )

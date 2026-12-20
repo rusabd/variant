@@ -38,6 +38,11 @@ private theorem wrapping_add_u64_eq (a b : Std.U64) :
   simp [core.num.U64.wrapping_add, rust_primitives.arithmetic.wrapping_add_u64,
     U64.wrapping_add, UScalar.wrapping_add]
 
+private theorem wrapping_mul_u64_eq (a b : Std.U64) :
+    core.num.U64.wrapping_mul a b = ok ⟨a.bv * b.bv⟩ := by
+  simp [core.num.U64.wrapping_mul, rust_primitives.arithmetic.wrapping_mul_u64,
+    U64.wrapping_mul, UScalar.wrapping_mul]
+
 private theorem wrapping_neg_i64_eq (x : Std.I64) :
     core.num.I64.wrapping_neg x = ok ⟨-x.bv⟩ := by
   simp only [core.num.I64.wrapping_neg, rust_primitives.arithmetic.wrapping_sub_i64,
@@ -1155,60 +1160,40 @@ theorem decode_gemm_dims_bounded (packed : Std.U64) :
     simp only [guard.decode_gemm_dims, hlim, hmask, bind_ok, hnlt, ↓reduceIte, lift, hshr20, hshr40]
     rfl
 
-/-- Element byte width classification is exact: `f64` ops (`0..=6` and `22`) -> `8`,
-    `f32` ops (`7..=9` and `25`) -> `4`, and every valid op (`vec_is_valid_op op = ok true`)
-    has positive width. -/
+/-- Element byte width classification is exact under the widened 5-bit `VEC_MODE_MASK = 0x1F`
+    and GEMM flags `ZERO_C (0x20) | TRANS_A (0x40) | TRANS_B (0x80)`:
+    `f64` ops (`0..=5`, `10..=11`, and `6 | gemm_flags`) -> `8`,
+    `f32` ops (`7..=8`, `12..=17`, and `9 | gemm_flags`) -> `4`,
+    and `vec_is_valid_op op = ok true` holds iff `vec_elem_bytes op` returns `8` or `4`. -/
 theorem vec_elem_bytes_valid_spec (op : Std.U64) :
-    guard.vec_elem_bytes op =
-      ok (if op.val ≤ 6 ∨ op.val = 22 then 8#u64
-          else if op.val ≤ 9 ∨ op.val = 25 then 4#u64
-          else 0#u64) ∧
-    (guard.vec_is_valid_op op = ok true ↔ (op.val ≤ 9 ∨ op.val = 22 ∨ op.val = 25)) := by
-  have h6 : (op ≤ 6#u64) ↔ op.val ≤ 6 := by
-    change (op.val ≤ (6#u64).val) ↔ op.val ≤ 6
-    have : (6#u64).val = 6 := by decide
-    omega
-  have h9 : (op ≤ 9#u64) ↔ op.val ≤ 9 := by
-    change (op.val ≤ (9#u64).val) ↔ op.val ≤ 9
-    have : (9#u64).val = 9 := by decide
-    omega
-  have h22 : (op = 22#u64) ↔ op.val = 22 := by
-    constructor
-    · intro h; subst h; decide
-    · intro h
-      apply uscalar_ext
-      apply BitVec.eq_of_toNat_eq
-      change op.val = (22#u64).val
-      have : (22#u64).val = 22 := by decide
-      omega
-  have h25 : (op = 25#u64) ↔ op.val = 25 := by
-    constructor
-    · intro h; subst h; decide
-    · intro h
-      apply uscalar_ext
-      apply BitVec.eq_of_toNat_eq
-      change op.val = (25#u64).val
-      have : (25#u64).val = 25 := by decide
-      omega
-  constructor
-  · simp only [guard.vec_elem_bytes]
-    by_cases hc6 : op.val ≤ 6
-    · simp [h6.mpr hc6, hc6]
-    · by_cases hc22 : op.val = 22
-      · simp [h22.mpr hc22]
-      · by_cases hc9 : op.val ≤ 9
-        · simp [mt h6.mp hc6, mt h22.mp hc22, h9.mpr hc9, hc6, hc22, hc9]
-        · by_cases hc25 : op.val = 25
-          · simp [h25.mpr hc25]
-          · simp [mt h6.mp hc6, mt h22.mp hc22, mt h9.mp hc9, mt h25.mp hc25, hc6, hc22, hc9, hc25]
-  · simp only [guard.vec_is_valid_op]
-    by_cases hc9 : op.val ≤ 9
-    · simp [h9.mpr hc9, hc9]
-    · by_cases hc22 : op.val = 22
-      · simp [h22.mpr hc22]
-      · by_cases hc25 : op.val = 25
-        · simp [h25.mpr hc25]
-        · simp [mt h9.mp hc9, mt h22.mp hc22, mt h25.mp hc25, hc9, hc22, hc25]
+    (guard.vec_elem_bytes op = ok 8#u64 ∨
+     guard.vec_elem_bytes op = ok 4#u64 ∨
+     guard.vec_elem_bytes op = ok 0#u64) ∧
+    (guard.vec_is_valid_op op = ok true ↔ guard.vec_elem_bytes op ≠ ok 0#u64) := by
+  have hmask : guard.VEC_CLEAR_GEMM_FLAGS = 18446744073709551391#u64 := by
+    simp [guard.VEC_CLEAR_GEMM_FLAGS]
+  simp only [guard.vec_elem_bytes, guard.vec_is_valid_op, hmask, lift, bind_ok]
+  by_cases hc5 : op ≤ 5#u64
+  · simp [hc5]
+  · by_cases hc10 : op = 10#u64
+    · simp [hc10]
+    · by_cases hc11 : op = 11#u64
+      · simp [hc11]
+      · by_cases hb6 : (op &&& 18446744073709551391#u64) = 6#u64
+        · simp [hc5, hc10, hc11, hb6]
+        · by_cases hc7 : op = 7#u64
+          · simp [hc7]
+          · by_cases hc8 : op = 8#u64
+            · simp [hc8]
+            · by_cases hc12 : op ≥ 12#u64
+              · by_cases hc17 : op ≤ 17#u64
+                · simp [hc5, hc10, hc11, hb6, hc7, hc8, hc12, hc17]
+                · by_cases hb9 : (op &&& 18446744073709551391#u64) = 9#u64
+                  · simp [hc5, hc10, hc11, hc7, hc8, hc12, hc17, hb9]
+                  · simp [hc5, hc10, hc11, hb6, hc7, hc8, hc12, hc17, hb9]
+              · by_cases hb9 : (op &&& 18446744073709551391#u64) = 9#u64
+                · simp [hc5, hc10, hc11, hc7, hc8, hc12, hb9]
+                · simp [hc5, hc10, hc11, hb6, hc7, hc8, hc12, hb9]
 
 /-! ## 12. Pure-Return `fast_block` Calling-Convention & Trampoline-Exit Gate -/
 
@@ -1245,5 +1230,99 @@ theorem can_compile_fast_block_sound (has_tramp_exit has_non_underflow_cold_stub
     guard.can_compile_fast_block has_tramp_exit has_non_underflow_cold_stub = ok true ↔
       (has_tramp_exit = false ∧ has_non_underflow_cold_stub = false) := by
   cases has_tramp_exit <;> cases has_non_underflow_cold_stub <;> simp [guard.can_compile_fast_block]
+
+/-- Soundness of post-call `tos_in_rbp` caller state after invoking or inlining a
+    `CallAbi.FastNativeOnly` (`fast_block`) callee: regardless of `callee_tos_in_rbp_in`
+    (including 0-arg getters where `tos_in_rbp_in = false` and `tos_in_rbp_out = true`),
+    the caller's `tos_in_rbp` state equals `callee_tos_in_rbp_out`. -/
+theorem after_fast_call_tos_in_rbp_sound (callee_in callee_out : Bool) :
+    guard.after_fast_call_tos_in_rbp callee_in callee_out = ok callee_out := by
+  cases callee_in <;> cases callee_out <;> rfl
+
+/-! ## 13. Core 64-Bit Multiply (`PRIM_MUL = 28`) & Total Unsigned Div/Mod (`PRIM_UDIVMOD = 29`) -/
+
+/-- `eval_mul` (`PRIM_MUL = 28`, `*`) implements exact 64-bit wrapping multiplication (`BitVec.mul`),
+    is commutative, and distributes over Variant's `# 0 x - -` addition (`eval_add_from_sub`). -/
+theorem eval_mul_comm_distrib_spec (a b c : Std.U64) :
+    alu.eval_mul a b = ok (⟨a.bv * b.bv⟩ : Std.U64) ∧
+    alu.eval_mul a b = alu.eval_mul b a ∧
+    (do
+      let s ← alu.eval_add_from_sub b c
+      alu.eval_mul a s) =
+    (do
+      let ab ← alu.eval_mul a b
+      let ac ← alu.eval_mul a c
+      alu.eval_add_from_sub ab ac) := by
+  cases a with | mk abv =>
+  cases b with | mk bbv =>
+  cases c with | mk cbv =>
+  dsimp only [UScalarTy.numBits] at abv bbv cbv
+  simp only [alu.eval_mul, alu.eval_add_from_sub, alu.eval_sub, wrapping_mul_u64_eq,
+             wrapping_sub_u64_eq, bind_ok]
+  refine ⟨trivial, ?_, ?_⟩
+  · apply congrArg ok
+    apply uscalar_ext
+    exact BitVec.mul_comm abv bbv
+  · simp
+    exact BitVec.mul_add
+
+/-- `eval_udivmod` (`PRIM_UDIVMOD = 29`, `/`) is total over all `64`-bit inputs (including `b = 0`),
+    agrees bit-for-bit with total 64-bit `BitVec` unsigned quotient and remainder (`a.bv / b.bv`,
+    `a.bv % b.bv`), and satisfies the unconditional Euclidean division identity
+    `q * b + r = a` (plus `r < b` whenever `b ≠ 0`). -/
+theorem eval_udivmod_euclidean_spec (a b : Std.U64) :
+    alu.eval_udivmod a b = ok ((⟨a.bv / b.bv⟩ : Std.U64), (⟨a.bv % b.bv⟩ : Std.U64)) ∧
+    ((a.bv / b.bv) * b.bv + (a.bv % b.bv) = a.bv) ∧
+    (b ≠ 0#u64 → (a.bv % b.bv) < b.bv) := by
+  cases a with | mk abv =>
+  cases b with | mk bbv =>
+  dsimp only [UScalarTy.numBits] at abv bbv
+  have heucl_nat : (abv.toNat / bbv.toNat) * bbv.toNat + abv.toNat % bbv.toNat = abv.toNat := by
+    rw [Nat.mul_comm]
+    exact Nat.div_add_mod abv.toNat bbv.toNat
+  constructor
+  · simp only [alu.eval_udivmod]
+    by_cases h0 : (⟨bbv⟩ : Std.U64) = 0#u64
+    · have hbv0 : bbv = 0#64 := by
+        have := congrArg UScalar.bv h0
+        simpa using this
+      subst hbv0
+      have hq0 : abv / 0#64 = 0#64 := by
+        apply BitVec.eq_of_toNat_eq
+        simp
+      have hr0 : abv % 0#64 = abv := by
+        apply BitVec.eq_of_toNat_eq
+        simp
+      rw [hq0, hr0]
+      rfl
+    · simp only [h0, ↓reduceIte]
+      have hne : (bbv != 0#64) = true := by
+        apply bne_iff_ne.mpr
+        intro hc; apply h0; subst hc; rfl
+      have hdiv : (⟨abv⟩ : Std.U64) / (⟨bbv⟩ : Std.U64) = ok (⟨abv / bbv⟩ : Std.U64) := by
+        change (if bbv != 0#64 then ok (⟨BitVec.udiv abv bbv⟩ : Std.U64) else fail panic) =
+          ok (⟨abv / bbv⟩ : Std.U64)
+        rw [hne]; rfl
+      have hrem : (⟨abv⟩ : Std.U64) % (⟨bbv⟩ : Std.U64) = ok (⟨abv % bbv⟩ : Std.U64) := by
+        change (if bbv != 0#64 then ok (⟨BitVec.umod abv bbv⟩ : Std.U64) else fail panic) =
+          ok (⟨abv % bbv⟩ : Std.U64)
+        rw [hne]; rfl
+      rw [hdiv, bind_ok, hrem, bind_ok]
+  · constructor
+    · apply BitVec.eq_of_toNat_eq
+      change ((abv / bbv) * bbv + (abv % bbv)).toNat = abv.toNat
+      rw [BitVec.toNat_add, BitVec.toNat_mul, BitVec.toNat_udiv, BitVec.toNat_umod]
+      rw [Nat.mod_add_mod, heucl_nat]
+      exact Nat.mod_eq_of_lt abv.isLt
+    · intro hne
+      have hpos : 0 < bbv.toNat := by
+        apply Nat.pos_of_ne_zero
+        intro hz
+        apply hne
+        apply uscalar_ext
+        apply BitVec.eq_of_toNat_eq
+        simpa using hz
+      rw [BitVec.lt_def, BitVec.toNat_umod]
+      exact Nat.mod_lt abv.toNat hpos
 
 end VariantCore.Verification

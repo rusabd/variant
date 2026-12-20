@@ -47,7 +47,7 @@ To maximize both pure-interpreter and JIT throughput while preserving first-clas
 ### IVT Dispatch Semantics
 
 Every fetched opcode byte `op` (`0..255`) indexes `entry = ctx.ivt[op as usize]`:
-- **`entry < 32`**: Execute built-in core primitive `entry` directly (IDs `0..27` currently defined; `28..31` reserved as NOP).
+- **`entry < 32`**: Execute built-in core primitive `entry` directly (IDs `0..29` currently defined; `30..31` reserved as NOP).
 - **`entry >= 32`**: Treated as a raw host code pointer (`*mut u8`). The VM pushes the current `ip` (pointing to the byte immediately after `op`) onto the Return Stack and sets `ip = entry as *mut u8`.
 
 Because valid user-space pointers on 64-bit OSes are always `>= 0x1000`, primitive IDs (`0..31`) never collide with host code pointers. All uninitialized IVT slots are initialized to `0` (`NOP`), so every byte `0x00..0xFF` is safely executable as a NOP sled or metamorphic junk padding until hooked.
@@ -60,7 +60,7 @@ Because valid user-space pointers on 64-bit OSes are always `>= 0x1000`, primiti
 
 ---
 
-## 3. Core ISA (28 Primitives)
+## 3. Core ISA (30 Primitives)
 
 All operations operate on 64-bit stack cells. `ip` is incremented past the fetched opcode byte *before* the primitive executes (so inside every primitive, `ip` points to the byte immediately following the opcode).
 
@@ -93,14 +93,20 @@ All operations operate on 64-bit stack cells. `ip` is incremented past the fetch
 | `24` | `q` | **Poke** | `( val addr -- )` | Explicit arbitrary-address code/meta byte write `*(addr as *mut u8) = val as u8` with full JIT SMC invalidation. |
 | `25` | `t` | **ToR** | `( val -- )` | Move top of data stack onto return stack (`>r`). |
 | `26` | `f` | **FromR** | `( -- val )` | Move top of return stack onto data stack (`r>`). |
-| `27` | `V` | **Vec** | `( a b dst len op -- )` | Pure-data SIMD/matrix block primitive (`op = 0..5`: `f64` `add`/`mul`/`axpy`/`dot`/`scale`/`relu`; `6`/`22`: `f64` `gemm` `+=`/`=`; `7..8`: `f32` `axpy`/`dot`; `9`/`25`: `f32` `gemm` `+=`/`=`). |
+| `27` | `V` | **Vec** | `( a b dst len op -- )` | Pure-data SIMD/matrix block primitive (`op & 0x1F` in `0..17`; GEMM flags `0x20` `ZERO_C`, `0x40` `TRANS_A`, `0x80` `TRANS_B`). |
+| `28` | `*` | **Mul** | `( a b -- a*b )` | 64-bit wrapping multiplication `a.wrapping_mul(b)`. |
+| `29` | `/` | **UDivMod** | `( a b -- quot rem )` | Total 64-bit unsigned division & remainder (`b == 0 -> (0, a)`, else `(a / b, a % b)`). |
 
 ### Notes on `V` (Block-Vector & Matrix Primitive)
 
 Symmetric with `v` (viral block copy-XOR), `V` provides a single minimal, pure-data (`StoreKind::Data`, zero SMC guards) vector/matrix primitive over raw Variant pointers:
-- **`op = 0..5` (`f64` vector ops)**: `0` `add` (`dst = a + b`), `1` `mul` (`dst = a * b`), `2` `axpy` (`dst += (*a) * b`), `3` `dot` (`*dst = sum(a * b)`), `4` `scale` (`dst = (*a) * b`), `5` `relu` (`dst = max(0, a)`). Under `--jit` on AVX2+FMA CPUs, `# <op> V` emits direct **4×-unrolled inline x86-64 AVX2+FMA machine code** (`vfmadd231pd` / `vaddpd` / `vmulpd` / `vmaxpd` + `vzeroupper`) for L1/L2/L3-sized vectors (`len < 65,536`), fuses chained `vadd` + `vrelu` into single-pass `vaddpd + vmaxpd`, and dispatches large out-of-L3 vectors (`len >= 65,536`, including fused `VEC_F64_ADD_RELU_FUSED = 32`) across the multi-threaded `ParallelPool` (`~200 GB/s`, with deterministic chunk-ordered `vdot`/`sdot` reduction).
-- **`op = 6` / `22` (`f64` GEMM `+=` / `=`) & `op = 9` / `25` (`f32` GEMM `+=` / `=`)**: Bit `0x10` (`VEC_FLAG_ZERO_C`) selects overwrite mode (`C = A * B`, `beta = 0`: `VEC_F64_GEMM_SET = 22`, `VEC_F32_GEMM_SET = 25`, exposed as `dgemm_set`/`sgemm_set`/`dgemv_set`/`sgemv_set`) vs. accumulate mode (`C += A * B`, `beta = 1`: `6`, `9`), avoiding wasted initial `C` reads (`vec_elem_bytes_valid_spec` proven in Lean 4). Uses 4-level L1d/L2/L3/THP cache-blocked GEMM with hand-scheduled `core::arch::asm!` `6×8` (`f64`) and `6×16` (`f32`) AVX2+FMA3 micro-kernels and 16-core dynamic-chunk L3 GEMV (`n == 1`). `len < 2^20` encodes square `(len, len, len)`; otherwise `M | (N << 20) | (K << 40)` packs arbitrary 20-bit rectangular dimensions (`decode_gemm_dims` proven in Lean 4).
-- **`op = 7..8` (`f32` vector ops)**: `7` `saxpy` and `8` `sdot` (8× `f32`/YMM, auto-parallelized across `ParallelPool` for `len >= 65,536`).
+- **`op & 0x1F` (`VEC_MODE_MASK = 0x1F`, modes `0..17`)**:
+  - `f64` vector ops: `0` `vadd` (`dst = a + b`), `1` `vmul` (`dst = a * b`), `2` `vaxpy` (`dst += (*a) * b`), `3` `vdot` (`*dst = sum(a * b)`), `4` `vscale` (`dst = (*a) * b`), `5` `vrelu` (`dst = max(0, a)`), `10` `vexp` (`dst = exp(a)` via single-pass AVX2+FMA Cody-Waite range reduction), `11` `vrsqrt` (`dst = 1/sqrt(a)` via `vrsqrtps` + 3 Newton-Raphson FMA steps).
+  - `f32` vector ops: `7` `saxpy`, `8` `sdot`, `12` `sadd`, `13` `smul`, `14` `sscale`, `15` `srelu`, `16` `sexp`, `17` `srsqrt` (8× `f32`/YMM, 4×-unrolled AVX2+FMA, auto-parallelized across `ParallelPool` for `len >= 65,536`).
+  - Under `--jit` on AVX2+FMA CPUs, `# <op> V` (`0..5`) emits direct **4×-unrolled inline x86-64 AVX2+FMA machine code** for `len < 65,536`, fuses chained `vadd` + `vrelu` (`VEC_F64_ADD_RELU_FUSED = 0x100`), and dispatches `len >= 65,536` across `ParallelPool`.
+- **`op & 0x1F == 6` (`f64` GEMM) & `op & 0x1F == 9` (`f32` GEMM) + Flags `0x20`/`0x40`/`0x80`**:
+  - `VEC_FLAG_ZERO_C = 0x20` (`32`): overwrite mode (`C = op(A) * op(B)`, `beta = 0`: `dgemm_set = 38`, `sgemm_set = 41`) vs. accumulate (`C += op(A) * op(B)`, `beta = 1`: `6`, `9`).
+  - `VEC_FLAG_TRANS_A = 0x40` (`64`) and `VEC_FLAG_TRANS_B = 0x80` (`128`): fuse `A^T` (`K×M` row-major) and/or `B^T` (`N×K` row-major) directly into the AVX2 L2/L3 panel packers (`dgemm{,_set}_{tn,nt,tt}`, `sgemm{,_set}_{tn,nt,tt}`) with zero extra memory passes and zero changes to the `6×8` / `6×16` `asm!` micro-kernels (`vec_elem_bytes_valid_spec` proven in Lean 4).
 
 ### Notes on `v` (Viral Block Copy-XOR)
 
@@ -263,9 +269,10 @@ Variant executes raw binary files (`.vbin`) directly, and ships with a paired 1:
    - `\xor(byte_expr) ( ... )`: assembles the body and XORs every emitted byte with `byte_expr & 0xFF`.
    - `\pad(count_expr)`: emits `count` zero bytes (`0x00` NOP sled / cavity).
    - `\align(n)`: emits `0x00` bytes until current offset is a multiple of `n`.
-   - `\include("path")`: textually splices another `.var` file relative to the current file.
+   - `\include("path")` / `\include_once("path")`: textually splices another `.var` file relative to the current file (`\include_once` skips already-included canonical paths).
    - `\macro name ( body... )`: defines a compile-time inline macro with automatic hygienic local labels. Invoked whenever identifier `name` appears in source.
-   - `\word name ( body... )`: defines a named subroutine, automatically allocates an unused IVT slot in `0x80..0xFE`, emits a 7-byte position-independent hook installer (`$ # <delta> - # <slot> k`), and binds `name` to emit that 1-byte opcode.
+   - `\word name ( body... )`: defines a named subroutine, automatically allocates an unused IVT slot in `0x80..0xFE`, emits a position-independent hook installer (`$ # <delta> - # <slot> k`, auto-upgrading bodies `> 127`B via `G {{rel64}}`), and binds `name` to emit that 1-byte opcode.
+   - `\proc name ( body... )`: defines a named subroutine requiring **zero IVT slots** (unlimited procedure count and body size), invoked via 9-byte `Z {{rel64}}` (`std_far_call`) and compiled by the JIT into `fast_blocks` inline / 1-instruction `call rel32`.
    - `\meta_run ( variant_code... )`: executes Variant bytecode immediately in the persistent compile-time `meta_vm` (used to bootstrap compile-time helpers like `E` emit, `C` here, `P` patch).
    - `\meta name ( variant_code... )`: defines a Forth-style `IMMEDIATE` compile-time word executed by the embedded `meta_vm` whenever `name` is encountered during assembly. Inside `meta_vm`, `heap_base + 0` holds `here` (`u64`), `heap_base + 8` holds `out_ptr` (`heap_base + 64`), and `heap_base + 64..` holds the live output bytecode buffer (`out[0..here]`), allowing compile-time Variant code to emit bytes and backpatch earlier offsets (`if`/`else`/`then`, `begin`/`until`, etc.).
 8. **Identifiers & Single-Byte Opcodes**: An ASCII identifier `[A-Za-z_][A-Za-z0-9_]*` is first looked up in the active compile-time dictionary (`\meta`, `\macro`, `\word`). If found, it is expanded/executed; otherwise each character emits its exact ASCII byte 1:1 (preserving full compatibility with concatenated golfed opcodes like `%[[@&#1+%[[+%[];` and `xO+`).
@@ -380,8 +387,8 @@ Activated with `--jit` (or `/jit` in REPL), executing compiled native code from 
 
 1. **Formal Verification (`variant-core` → `hax` → Lean 4)**:
    - Core semantics in `variant-core/src/` are extracted to Lean 4 via `cargo hax into lean` and checked by `lake build` in `variant-core/proofs/lean/`.
-   - **44 `sorry`-free Lean 4 theorems** (`ProofObligations.lean`) prove ALU shift saturation/bounds, domain-separated zero-guard data stores (`store_data_no_smc_guard`), unified `VmCtx` store-guard soundness, non-aliasing register index bounds/layout/read-after-write/non-interference/fused add-sub equivalence, `PRIM_VEC` primitive bounds & GEMM dimension packing, `v` overlap copy direction and XOR involution, and semantic equivalence of JIT peephole/unroll rewrites.
+   - **48 `sorry`-free Lean 4 theorems** (`ProofObligations.lean`) prove ALU shift saturation/bounds, 64-bit wrapping `*` commutativity/distributivity & total `/` Euclidean identity (`q * b + r = a` for all `a, b`, `b != 0 -> r < b`), `fast_blocks` 0-arg `TOS`-in-`RBP` ABI soundness, domain-separated zero-guard data stores (`store_data_no_smc_guard`), unified `VmCtx` store-guard soundness, non-aliasing register index bounds/layout/read-after-write/non-interference/fused add-sub equivalence, widened `PRIM_VEC` mode/transpose/zero-C flags & GEMM dimension packing, `v` overlap copy direction and XOR involution, and semantic equivalence of JIT peephole/unroll rewrites.
 2. **Unit & Integration Tests (`cargo test --workspace`)**:
-   - `variant-core` unit tests (4 tests) and `tests/integration.rs` (28 end-to-end tests) verifying all 28 primitives, non-aliasing registers (`r0..r15`), all `V` vector/matrix AVX2+FMA modes (including `beta = 0` `GEMM_SET` overwrite modes, JIT-fused `vadd + vrelu`, `n == 1` GEMV, and multi-threaded GEMM/GEMV & Level-1 parity), assembler float/vector/matrix directives & `examples/linalg.var`, REPL `/show`/`/f64`, metaprogramming directives, self-modifying `if`, inline mutable counters, IVT hooking & chaining, polymorphic `\xor` payloads, viral closures, raw C FFI (`dlopen`/`dlsym`/`ccall`), `forth.var`, and interpreter-vs-JIT parity.
+   - `variant-core` unit tests (4 tests) and `tests/integration.rs` (36 end-to-end tests) verifying all 30 primitives, non-aliasing registers (`r0..r15`), all `V` vector/matrix AVX2+FMA modes (including `ZERO_C`/`TRANS_A`/`TRANS_B` across 1T/16T `f64`/`f32`, single-pass `vexp`/`sexp`/`vrsqrt`/`srsqrt`, `f32` vector suite, JIT-fused `vadd + vrelu`, `n == 1` GEMV, and multi-threaded parity), unlimited `\proc`, `>127`B auto-upgraded branches (`if`/`lelse`/`while`/`until`), `\include_once`, `PROT_NONE` guard pages, REPL, metaprogramming, self-modifying `if`, IVT hooking, polymorphic `\xor` payloads, viral closures, raw C FFI, and interpreter-vs-JIT parity.
 3. **Interactive Course Verification (`python3 course/verify.py --solutions`)**:
    - Verifies all 8 lessons end-to-end across both interpreter and JIT modes.

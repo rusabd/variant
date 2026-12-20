@@ -1,5 +1,6 @@
 use std::ffi::c_void;
 
+pub const PROT_NONE: i32 = 0x0;
 pub const PROT_READ: i32 = 0x1;
 pub const PROT_WRITE: i32 = 0x2;
 pub const PROT_EXEC: i32 = 0x4;
@@ -7,6 +8,7 @@ pub const MAP_PRIVATE: i32 = 0x02;
 pub const MAP_ANONYMOUS: i32 = 0x20;
 pub const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
 pub const RTLD_LAZY: i32 = 0x00001;
+const PAGE_BYTES: usize = 4096;
 #[cfg(target_os = "linux")]
 const MADV_HUGEPAGE: i32 = 14;
 const HUGEPAGE_BYTES: usize = 2 * 1024 * 1024;
@@ -23,6 +25,7 @@ unsafe extern "C" {
         offset: isize,
     ) -> *mut c_void;
     fn munmap(addr: *mut c_void, length: usize) -> i32;
+    fn mprotect(addr: *mut c_void, length: usize, prot: i32) -> i32;
     #[cfg(target_os = "linux")]
     fn madvise(addr: *mut c_void, length: usize, advice: i32) -> i32;
     fn syscall(number: i64, ...) -> i64;
@@ -30,7 +33,7 @@ unsafe extern "C" {
     fn dlsym(handle: *mut c_void, symbol: *const i8) -> *mut c_void;
 }
 
-/// Allocate `size` zeroed bytes of raw RW memory via `mmap`.
+/// Allocate `size` zeroed bytes of raw RW memory via `mmap` with a trailing `PROT_NONE` guard page.
 /// Returns null on failure or if `size == 0`.
 pub fn alloc_rw(size: usize) -> *mut u8 {
     alloc_mmap(size, PROT_READ | PROT_WRITE)
@@ -46,11 +49,15 @@ fn alloc_mmap(size: usize, prot: i32) -> *mut u8 {
         return std::ptr::null_mut();
     }
     // For >= 2 MiB RW data allocations on Linux, 2 MiB-align the virtual range and opt into
-    // Transparent Huge Pages (MADV_HUGEPAGE) so 100% of pages map via 2 MiB PMD TLB entries.
+    // Transparent Huge Pages (MADV_HUGEPAGE) so 100% of data pages map via 2 MiB PMD TLB entries,
+    // followed immediately by a 4 KiB `PROT_NONE` guard page to trap out-of-bounds accesses.
     #[cfg(target_os = "linux")]
     if size >= HUGEPAGE_BYTES && (prot & PROT_EXEC) == 0 {
         let aligned_size = (size + HUGEPAGE_BYTES - 1) & !(HUGEPAGE_BYTES - 1);
-        if let Some(reserve) = aligned_size.checked_add(HUGEPAGE_BYTES) {
+        if let Some((mapped_body, reserve)) = aligned_size
+            .checked_add(PAGE_BYTES)
+            .and_then(|mb| mb.checked_add(HUGEPAGE_BYTES).map(|r| (mb, r)))
+        {
             let raw = unsafe {
                 mmap(
                     std::ptr::null_mut(),
@@ -65,24 +72,34 @@ fn alloc_mmap(size: usize, prot: i32) -> *mut u8 {
                 let raw_addr = raw as usize;
                 let base = (raw_addr + HUGEPAGE_BYTES - 1) & !(HUGEPAGE_BYTES - 1);
                 let prefix = base - raw_addr;
-                let suffix = (raw_addr + reserve) - (base + aligned_size);
+                let suffix = (raw_addr + reserve) - (base + mapped_body);
                 unsafe {
                     if prefix > 0 {
                         munmap(raw, prefix);
                     }
                     if suffix > 0 {
-                        munmap((base + aligned_size) as *mut c_void, suffix);
+                        munmap((base + mapped_body) as *mut c_void, suffix);
                     }
                     let _ = madvise(base as *mut c_void, aligned_size, MADV_HUGEPAGE);
+                    let _ = mprotect((base + aligned_size) as *mut c_void, PAGE_BYTES, PROT_NONE);
                 }
                 return base as *mut u8;
             }
         }
     }
+    let Some(page_aligned) = size
+        .checked_add(PAGE_BYTES - 1)
+        .map(|n| n & !(PAGE_BYTES - 1))
+    else {
+        return std::ptr::null_mut();
+    };
+    let Some(total_len) = page_aligned.checked_add(PAGE_BYTES) else {
+        return std::ptr::null_mut();
+    };
     let ptr = unsafe {
         mmap(
             std::ptr::null_mut(),
-            size,
+            total_len,
             prot,
             MAP_PRIVATE | MAP_ANONYMOUS,
             -1,
@@ -92,24 +109,31 @@ fn alloc_mmap(size: usize, prot: i32) -> *mut u8 {
     if ptr == MAP_FAILED {
         std::ptr::null_mut()
     } else {
+        unsafe {
+            let _ = mprotect(
+                (ptr as *mut u8).add(page_aligned) as *mut c_void,
+                PAGE_BYTES,
+                PROT_NONE,
+            );
+        }
         ptr as *mut u8
     }
 }
 
-/// Release an `mmap` region allocated by `alloc_rw`.
+/// Release an `mmap` region (including its trailing guard page) allocated by `alloc_rw`/`alloc_rwx`.
 pub fn free_rw(ptr: *mut u8, size: usize) -> i32 {
     if ptr.is_null() || size == 0 {
         return 0;
     }
     #[cfg(target_os = "linux")]
-    let unmap_len = if size >= HUGEPAGE_BYTES && (ptr as usize) % HUGEPAGE_BYTES == 0 {
+    let body_len = if size >= HUGEPAGE_BYTES && (ptr as usize) % HUGEPAGE_BYTES == 0 {
         (size + HUGEPAGE_BYTES - 1) & !(HUGEPAGE_BYTES - 1)
     } else {
-        size
+        (size + PAGE_BYTES - 1) & !(PAGE_BYTES - 1)
     };
     #[cfg(not(target_os = "linux"))]
-    let unmap_len = size;
-    unsafe { munmap(ptr as *mut c_void, unmap_len) }
+    let body_len = (size + PAGE_BYTES - 1) & !(PAGE_BYTES - 1);
+    unsafe { munmap(ptr as *mut c_void, body_len.saturating_add(PAGE_BYTES)) }
 }
 
 pub enum TrapOutcome {

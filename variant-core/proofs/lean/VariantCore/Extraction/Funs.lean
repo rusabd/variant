@@ -47,8 +47,25 @@ def alu.eval_xor (a : Std.U64) (b : Std.U64) : RustM Std.U64 := do
 def alu.eval_and (a : Std.U64) (b : Std.U64) : RustM Std.U64 := do
   ok (a &&& b)
 
+/-- [variant_core::alu::eval_mul]:
+    Source: 'src/alu.rs', lines 27:0-29:1
+    Visibility: public -/
+def alu.eval_mul (a : Std.U64) (b : Std.U64) : RustM Std.U64 := do
+  core.num.U64.wrapping_mul a b
+
+/-- [variant_core::alu::eval_udivmod]:
+    Source: 'src/alu.rs', lines 35:0-41:1
+    Visibility: public -/
+def alu.eval_udivmod
+  (a : Std.U64) (b : Std.U64) : RustM (Std.U64 × Std.U64) := do
+  if b = 0#u64
+  then ok (0#u64, a)
+  else let i ← a / b
+       let i1 ← a % b
+       ok (i, i1)
+
 /-- [variant_core::alu::eval_shift]:
-    Source: 'src/alu.rs', lines 30:0-42:1
+    Source: 'src/alu.rs', lines 48:0-60:1
     Visibility: public -/
 def alu.eval_shift (a : Std.U64) (n : Std.I64) : RustM Std.U64 := do
   if n >= 0#i64
@@ -68,14 +85,14 @@ def alu.eval_shift (a : Std.U64) (n : Std.I64) : RustM Std.U64 := do
          a <<< i1
 
 /-- [variant_core::alu::eval_add_from_sub]:
-    Source: 'src/alu.rs', lines 47:0-49:1
+    Source: 'src/alu.rs', lines 65:0-67:1
     Visibility: public -/
 def alu.eval_add_from_sub (a : Std.U64) (b : Std.U64) : RustM Std.U64 := do
   let i ← alu.eval_sub 0#u64 b
   alu.eval_sub a i
 
 /-- [variant_core::alu::eval_add_from_sub_imm]:
-    Source: 'src/alu.rs', lines 54:0-56:1
+    Source: 'src/alu.rs', lines 72:0-74:1
     Visibility: public -/
 def alu.eval_add_from_sub_imm
   (a : Std.U64) (b : Std.U64) (imm : Std.U8) : RustM Std.U64 := do
@@ -84,7 +101,7 @@ def alu.eval_add_from_sub_imm
   alu.eval_sub a i1
 
 /-- [variant_core::alu::eval_shl_from_shift]:
-    Source: 'src/alu.rs', lines 61:0-64:1
+    Source: 'src/alu.rs', lines 79:0-82:1
     Visibility: public -/
 def alu.eval_shl_from_shift (a : Std.U64) (n : Std.U8) : RustM Std.U64 := do
   let i ← lift (UScalar.cast .U64 n)
@@ -93,13 +110,13 @@ def alu.eval_shl_from_shift (a : Std.U64) (n : Std.U8) : RustM Std.U64 := do
   alu.eval_shift a neg_n
 
 /-- [variant_core::alu::eval_sign_mask]:
-    Source: 'src/alu.rs', lines 69:0-71:1
+    Source: 'src/alu.rs', lines 87:0-89:1
     Visibility: public -/
 def alu.eval_sign_mask (x : Std.U64) : RustM Std.U64 := do
   alu.eval_shift x 63#i64
 
 /-- [variant_core::alu::eval_until_offset]:
-    Source: 'src/alu.rs', lines 77:0-81:1
+    Source: 'src/alu.rs', lines 95:0-99:1
     Visibility: public -/
 def alu.eval_until_offset (x : Std.U64) (rel : Std.U8) : RustM Std.U8 := do
   let mask ← alu.eval_sign_mask x
@@ -109,7 +126,7 @@ def alu.eval_until_offset (x : Std.U64) (rel : Std.U8) : RustM Std.U8 := do
   ok (UScalar.cast .U8 i1)
 
 /-- [variant_core::alu::eval_forth_if_offset]:
-    Source: 'src/alu.rs', lines 87:0-92:1
+    Source: 'src/alu.rs', lines 105:0-110:1
     Visibility: public -/
 def alu.eval_forth_if_offset (x : Std.U64) (len : Std.U8) : RustM Std.U8 := do
   let mask ← alu.eval_sign_mask x
@@ -120,7 +137,7 @@ def alu.eval_forth_if_offset (x : Std.U64) (len : Std.U8) : RustM Std.U8 := do
   ok (UScalar.cast .U8 i1)
 
 /-- [variant_core::alu::eval_lt_if_offset]:
-    Source: 'src/alu.rs', lines 97:0-99:1
+    Source: 'src/alu.rs', lines 115:0-117:1
     Visibility: public -/
 def alu.eval_lt_if_offset
   (a : Std.U64) (b : Std.U64) (len : Std.U8) : RustM Std.U8 := do
@@ -128,7 +145,7 @@ def alu.eval_lt_if_offset
   alu.eval_forth_if_offset i len
 
 /-- [variant_core::alu::eval_lt_until_offset]:
-    Source: 'src/alu.rs', lines 104:0-106:1
+    Source: 'src/alu.rs', lines 122:0-124:1
     Visibility: public -/
 def alu.eval_lt_until_offset
   (a : Std.U64) (b : Std.U64) (rel : Std.U8) : RustM Std.U8 := do
@@ -136,7 +153,7 @@ def alu.eval_lt_until_offset
   alu.eval_until_offset i rel
 
 /-- [variant_core::alu::eval_lt_not_until_offset]:
-    Source: 'src/alu.rs', lines 112:0-118:1
+    Source: 'src/alu.rs', lines 130:0-136:1
     Visibility: public -/
 def alu.eval_lt_not_until_offset
   (a : Std.U64) (b : Std.U64) (rel : Std.U8) : RustM Std.U8 := do
@@ -150,7 +167,7 @@ def alu.eval_lt_not_until_offset
   ok (UScalar.cast .U8 i2)
 
 /-- [variant_core::alu::eval_lt_imm_if_offset]:
-    Source: 'src/alu.rs', lines 123:0-125:1
+    Source: 'src/alu.rs', lines 141:0-143:1
     Visibility: public -/
 def alu.eval_lt_imm_if_offset
   (a : Std.U64) (imm : Std.U8) (len : Std.U8) : RustM Std.U8 := do
@@ -159,7 +176,7 @@ def alu.eval_lt_imm_if_offset
   alu.eval_forth_if_offset i1 len
 
 /-- [variant_core::alu::eval_gt_imm_if_offset]:
-    Source: 'src/alu.rs', lines 131:0-133:1
+    Source: 'src/alu.rs', lines 149:0-151:1
     Visibility: public -/
 def alu.eval_gt_imm_if_offset
   (a : Std.U64) (imm : Std.U8) (len : Std.U8) : RustM Std.U8 := do
@@ -168,7 +185,7 @@ def alu.eval_gt_imm_if_offset
   alu.eval_forth_if_offset i1 len
 
 /-- [variant_core::alu::eval_lt_imm_until_offset]:
-    Source: 'src/alu.rs', lines 139:0-141:1
+    Source: 'src/alu.rs', lines 157:0-159:1
     Visibility: public -/
 def alu.eval_lt_imm_until_offset
   (a : Std.U64) (imm : Std.U8) (rel : Std.U8) : RustM Std.U8 := do
@@ -177,7 +194,7 @@ def alu.eval_lt_imm_until_offset
   alu.eval_until_offset i1 rel
 
 /-- [variant_core::alu::eval_gt_imm_until_offset]:
-    Source: 'src/alu.rs', lines 147:0-149:1
+    Source: 'src/alu.rs', lines 165:0-167:1
     Visibility: public -/
 def alu.eval_gt_imm_until_offset
   (a : Std.U64) (imm : Std.U8) (rel : Std.U8) : RustM Std.U8 := do
@@ -186,7 +203,7 @@ def alu.eval_gt_imm_until_offset
   alu.eval_until_offset i1 rel
 
 /-- [variant_core::alu::eval_countdown_a_guest]:
-    Source: 'src/alu.rs', lines 155:0-160:1
+    Source: 'src/alu.rs', lines 173:0-178:1
     Visibility: public -/
 def alu.eval_countdown_a_guest (cnt : Std.U8) : RustM (Std.U8 × Bool) := do
   let i ← lift (UScalar.cast .U64 cnt)
@@ -196,7 +213,7 @@ def alu.eval_countdown_a_guest (cnt : Std.U8) : RustM (Std.U8 × Bool) := do
   ok (stored, i1 < 0#i64)
 
 /-- [variant_core::alu::eval_countdown_a_jit]:
-    Source: 'src/alu.rs', lines 166:0-170:1
+    Source: 'src/alu.rs', lines 184:0-188:1
     Visibility: public -/
 def alu.eval_countdown_a_jit
   (cnt : Std.U8) : RustM (Std.U8 × Bool × Std.U64) := do
@@ -207,7 +224,7 @@ def alu.eval_countdown_a_jit
   ok (i2, i1 < 0#i64, rsi)
 
 /-- [variant_core::alu::eval_countdown_b_guest]:
-    Source: 'src/alu.rs', lines 176:0-182:1
+    Source: 'src/alu.rs', lines 194:0-200:1
     Visibility: public -/
 def alu.eval_countdown_b_guest (cnt : Std.U8) : RustM (Std.U8 × Bool) := do
   let i ← lift (UScalar.cast .U64 cnt)
@@ -218,7 +235,7 @@ def alu.eval_countdown_b_guest (cnt : Std.U8) : RustM (Std.U8 × Bool) := do
   ok (stored, i1 < 0#i64)
 
 /-- [variant_core::alu::eval_countdown_b_jit]:
-    Source: 'src/alu.rs', lines 187:0-191:1
+    Source: 'src/alu.rs', lines 205:0-209:1
     Visibility: public -/
 def alu.eval_countdown_b_jit
   (cnt : Std.U8) : RustM (Std.U8 × Bool × Std.U64) := do
@@ -381,34 +398,77 @@ def guard.decode_gemm_dims
     let k ← lift (i2 &&& guard.GEMM_DIM_MASK)
     ok (m, n, k)
 
+/-- [variant_core::guard::VEC_CLEAR_GEMM_FLAGS]
+    Source: 'src/guard.rs', lines 80:0-80:60
+    Visibility: public -/
+@[global_simps, irreducible]
+def guard.VEC_CLEAR_GEMM_FLAGS : Std.U64 := 18446744073709551391#u64
+
 /-- [variant_core::guard::vec_elem_bytes]:
-    Source: 'src/guard.rs', lines 80:0-88:1
+    Source: 'src/guard.rs', lines 87:0-96:1
     Visibility: public -/
 def guard.vec_elem_bytes (op : Std.U64) : RustM Std.U64 := do
-  if op <= 6#u64
+  let base ← lift (op &&& guard.VEC_CLEAR_GEMM_FLAGS)
+  if op <= 5#u64
   then ok 8#u64
   else
-    if op = 22#u64
+    if op = 10#u64
     then ok 8#u64
     else
-      if op <= 9#u64
-      then ok 4#u64
-      else if op = 25#u64
-           then ok 4#u64
-           else ok 0#u64
+      if op = 11#u64
+      then ok 8#u64
+      else
+        if base = 6#u64
+        then ok 8#u64
+        else
+          if op = 7#u64
+          then ok 4#u64
+          else
+            if op = 8#u64
+            then ok 4#u64
+            else
+              if op >= 12#u64
+              then
+                if op <= 17#u64
+                then ok 4#u64
+                else if base = 9#u64
+                     then ok 4#u64
+                     else ok 0#u64
+              else if base = 9#u64
+                   then ok 4#u64
+                   else ok 0#u64
 
 /-- [variant_core::guard::vec_is_valid_op]:
-    Source: 'src/guard.rs', lines 92:0-94:1
+    Source: 'src/guard.rs', lines 100:0-110:1
     Visibility: public -/
 def guard.vec_is_valid_op (op : Std.U64) : RustM Bool := do
-  if op <= 9#u64
+  let base ← lift (op &&& guard.VEC_CLEAR_GEMM_FLAGS)
+  if op <= 5#u64
   then ok true
-  else if op = 22#u64
-       then ok true
-       else ok (op = 25#u64)
+  else
+    if op = 10#u64
+    then ok true
+    else
+      if op = 11#u64
+      then ok true
+      else
+        if base = 6#u64
+        then ok true
+        else
+          if op = 7#u64
+          then ok true
+          else
+            if op = 8#u64
+            then ok true
+            else
+              if op >= 12#u64
+              then if op <= 17#u64
+                   then ok true
+                   else ok (base = 9#u64)
+              else ok (base = 9#u64)
 
 /-- [variant_core::guard::store_may_overlap_region]:
-    Source: 'src/guard.rs', lines 103:0-108:1
+    Source: 'src/guard.rs', lines 119:0-124:1
     Visibility: public -/
 def guard.store_may_overlap_region
   (addr : Std.U64) (width : Std.U64) (base : Std.U64) (size : Std.U64) :
@@ -421,14 +481,14 @@ def guard.store_may_overlap_region
   ok (rel < i)
 
 /-- [variant_core::guard::store_may_overlap_vmctx]:
-    Source: 'src/guard.rs', lines 113:0-115:1
+    Source: 'src/guard.rs', lines 129:0-131:1
     Visibility: public -/
 def guard.store_may_overlap_vmctx
   (addr : Std.U64) (width : Std.U64) (ctx_base : Std.U64) : RustM Bool := do
   guard.store_may_overlap_region addr width ctx_base guard.VMCTX_SIZE
 
 /-- [variant_core::guard::is_guard_free_heap_store]:
-    Source: 'src/guard.rs', lines 121:0-128:1
+    Source: 'src/guard.rs', lines 137:0-144:1
     Visibility: public -/
 def guard.is_guard_free_heap_store
   (off : Std.U64) (width : Std.U64) (heap_size : Std.U64)
@@ -444,7 +504,7 @@ def guard.is_guard_free_heap_store
     else ok false
 
 /-- [variant_core::guard::interval_disjoint]:
-    Source: 'src/guard.rs', lines 134:0-136:1
+    Source: 'src/guard.rs', lines 150:0-152:1
     Visibility: public -/
 def guard.interval_disjoint
   (lo : Std.U64) (hi : Std.U64) (base : Std.U64) (size : Std.U64) :
@@ -456,13 +516,13 @@ def guard.interval_disjoint
        ok (lo >= i)
 
 /-- [variant_core::guard::MAX_HOIST_SPAN]
-    Source: 'src/guard.rs', lines 140:0-140:44
+    Source: 'src/guard.rs', lines 156:0-156:44
     Visibility: public -/
 @[global_simps, irreducible]
 def guard.MAX_HOIST_SPAN : Std.U64 := 1073741824#u64
 
 /-- [variant_core::guard::strided_loop_guard]:
-    Source: 'src/guard.rs', lines 148:0-165:1
+    Source: 'src/guard.rs', lines 164:0-181:1
     Visibility: public -/
 def guard.strided_loop_guard
   (ptr0 : Std.U64) («end» : Std.U64) (stride : Std.U64) (ctx_base : Std.U64)
@@ -496,7 +556,7 @@ def guard.strided_loop_guard
     else ok false
 
 /-- [variant_core::guard::two_ptr_swap_guard]:
-    Source: 'src/guard.rs', lines 173:0-187:1
+    Source: 'src/guard.rs', lines 189:0-203:1
     Visibility: public -/
 def guard.two_ptr_swap_guard
   (lo : Std.U64) (hi : Std.U64) (ctx_base : Std.U64) (code_base : Std.U64)
@@ -523,14 +583,14 @@ def guard.two_ptr_swap_guard
     else ok false
 
 /-- [variant_core::guard::{impl core::clone::Clone for variant_core::guard::CallAbi}::clone]:
-    Source: 'src/guard.rs', lines 194:9-194:14
+    Source: 'src/guard.rs', lines 210:9-210:14
     Visibility: public -/
 def guard.CallAbi.Insts.CoreCloneClone.clone
   (self : guard.CallAbi) : RustM guard.CallAbi := do
   ok self
 
 /-- Trait implementation: [variant_core::guard::{impl core::clone::Clone for variant_core::guard::CallAbi}]
-    Source: 'src/guard.rs', lines 194:9-194:14 -/
+    Source: 'src/guard.rs', lines 210:9-210:14 -/
 @[reducible]
 impl_def guard.CallAbi.Insts.CoreCloneClone : core.clone.Clone guard.CallAbi
   := {
@@ -540,21 +600,21 @@ impl_def guard.CallAbi.Insts.CoreCloneClone : core.clone.Clone guard.CallAbi
 }
 
 /-- Trait implementation: [variant_core::guard::{impl core::marker::Copy for variant_core::guard::CallAbi}]
-    Source: 'src/guard.rs', lines 194:16-194:20 -/
+    Source: 'src/guard.rs', lines 210:16-210:20 -/
 @[reducible]
 def guard.CallAbi.Insts.CoreMarkerCopy : core.marker.Copy guard.CallAbi := {
   cloneCloneInst := guard.CallAbi.Insts.CoreCloneClone
 }
 
 /-- Trait implementation: [variant_core::guard::{impl core::marker::StructuralPartialEq for variant_core::guard::CallAbi}]
-    Source: 'src/guard.rs', lines 194:22-194:31 -/
+    Source: 'src/guard.rs', lines 210:22-210:31 -/
 @[reducible]
 def guard.CallAbi.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq guard.CallAbi := {
 }
 
 /-- [variant_core::guard::{impl core::cmp::PartialEq<variant_core::guard::CallAbi> for variant_core::guard::CallAbi}::eq]:
-    Source: 'src/guard.rs', lines 194:22-194:31
+    Source: 'src/guard.rs', lines 210:22-210:31
     Visibility: public -/
 def guard.CallAbi.Insts.CoreCmpPartialEqCallAbi.eq
   (self : guard.CallAbi) (other : guard.CallAbi) : RustM Bool := do
@@ -563,7 +623,7 @@ def guard.CallAbi.Insts.CoreCmpPartialEqCallAbi.eq
   ok (self1 = other1)
 
 /-- Trait implementation: [variant_core::guard::{impl core::cmp::PartialEq<variant_core::guard::CallAbi> for variant_core::guard::CallAbi}]
-    Source: 'src/guard.rs', lines 194:22-194:31 -/
+    Source: 'src/guard.rs', lines 210:22-210:31 -/
 @[reducible]
 impl_def guard.CallAbi.Insts.CoreCmpPartialEqCallAbi : core.cmp.PartialEq
   guard.CallAbi guard.CallAbi := {
@@ -573,21 +633,21 @@ impl_def guard.CallAbi.Insts.CoreCmpPartialEqCallAbi : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [variant_core::guard::{impl core::cmp::Eq for variant_core::guard::CallAbi}]
-    Source: 'src/guard.rs', lines 194:33-194:35 -/
+    Source: 'src/guard.rs', lines 210:33-210:35 -/
 @[reducible]
 impl_def guard.CallAbi.Insts.CoreCmpEq : core.cmp.Eq guard.CallAbi := {
   PartialEqInst := guard.CallAbi.Insts.CoreCmpPartialEqCallAbi
 }
 
 /-- [variant_core::guard::{impl core::clone::Clone for variant_core::guard::BlockExitKind}::clone]:
-    Source: 'src/guard.rs', lines 207:9-207:14
+    Source: 'src/guard.rs', lines 223:9-223:14
     Visibility: public -/
 def guard.BlockExitKind.Insts.CoreCloneClone.clone
   (self : guard.BlockExitKind) : RustM guard.BlockExitKind := do
   ok self
 
 /-- Trait implementation: [variant_core::guard::{impl core::clone::Clone for variant_core::guard::BlockExitKind}]
-    Source: 'src/guard.rs', lines 207:9-207:14 -/
+    Source: 'src/guard.rs', lines 223:9-223:14 -/
 @[reducible]
 impl_def guard.BlockExitKind.Insts.CoreCloneClone : core.clone.Clone
   guard.BlockExitKind := {
@@ -597,7 +657,7 @@ impl_def guard.BlockExitKind.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [variant_core::guard::{impl core::marker::Copy for variant_core::guard::BlockExitKind}]
-    Source: 'src/guard.rs', lines 207:16-207:20 -/
+    Source: 'src/guard.rs', lines 223:16-223:20 -/
 @[reducible]
 def guard.BlockExitKind.Insts.CoreMarkerCopy : core.marker.Copy
   guard.BlockExitKind := {
@@ -605,14 +665,14 @@ def guard.BlockExitKind.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- Trait implementation: [variant_core::guard::{impl core::marker::StructuralPartialEq for variant_core::guard::BlockExitKind}]
-    Source: 'src/guard.rs', lines 207:22-207:31 -/
+    Source: 'src/guard.rs', lines 223:22-223:31 -/
 @[reducible]
 def guard.BlockExitKind.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq guard.BlockExitKind := {
 }
 
 /-- [variant_core::guard::{impl core::cmp::PartialEq<variant_core::guard::BlockExitKind> for variant_core::guard::BlockExitKind}::eq]:
-    Source: 'src/guard.rs', lines 207:22-207:31
+    Source: 'src/guard.rs', lines 223:22-223:31
     Visibility: public -/
 def guard.BlockExitKind.Insts.CoreCmpPartialEqBlockExitKind.eq
   (self : guard.BlockExitKind) (other : guard.BlockExitKind) : RustM Bool := do
@@ -621,7 +681,7 @@ def guard.BlockExitKind.Insts.CoreCmpPartialEqBlockExitKind.eq
   ok (self1 = other1)
 
 /-- Trait implementation: [variant_core::guard::{impl core::cmp::PartialEq<variant_core::guard::BlockExitKind> for variant_core::guard::BlockExitKind}]
-    Source: 'src/guard.rs', lines 207:22-207:31 -/
+    Source: 'src/guard.rs', lines 223:22-223:31 -/
 @[reducible]
 impl_def guard.BlockExitKind.Insts.CoreCmpPartialEqBlockExitKind :
   core.cmp.PartialEq guard.BlockExitKind guard.BlockExitKind := {
@@ -631,7 +691,7 @@ impl_def guard.BlockExitKind.Insts.CoreCmpPartialEqBlockExitKind :
 }
 
 /-- Trait implementation: [variant_core::guard::{impl core::cmp::Eq for variant_core::guard::BlockExitKind}]
-    Source: 'src/guard.rs', lines 207:33-207:35 -/
+    Source: 'src/guard.rs', lines 223:33-223:35 -/
 @[reducible]
 impl_def guard.BlockExitKind.Insts.CoreCmpEq : core.cmp.Eq guard.BlockExitKind
   := {
@@ -639,7 +699,7 @@ impl_def guard.BlockExitKind.Insts.CoreCmpEq : core.cmp.Eq guard.BlockExitKind
 }
 
 /-- [variant_core::guard::rstack_depth_after_trampoline_unwind]:
-    Source: 'src/guard.rs', lines 217:0-222:1
+    Source: 'src/guard.rs', lines 233:0-238:1
     Visibility: public -/
 def guard.rstack_depth_after_trampoline_unwind
   (abi : guard.CallAbi) (caller_rstack_depth : Std.U64) : RustM Std.U64 := do
@@ -649,7 +709,7 @@ def guard.rstack_depth_after_trampoline_unwind
   | guard.CallAbi.FastNativeOnly => ok caller_rstack_depth
 
 /-- [variant_core::guard::is_valid_fast_block_exit]:
-    Source: 'src/guard.rs', lines 228:0-233:1
+    Source: 'src/guard.rs', lines 244:0-249:1
     Visibility: public -/
 def guard.is_valid_fast_block_exit
   (exit : guard.BlockExitKind) : RustM Bool := do
@@ -659,7 +719,7 @@ def guard.is_valid_fast_block_exit
   | guard.BlockExitKind.TrampolineResume => ok false
 
 /-- [variant_core::guard::can_compile_fast_block]:
-    Source: 'src/guard.rs', lines 239:0-241:1
+    Source: 'src/guard.rs', lines 255:0-257:1
     Visibility: public -/
 def guard.can_compile_fast_block
   (has_tramp_exit : Bool) (has_non_underflow_cold_stub : Bool) :
@@ -668,6 +728,15 @@ def guard.can_compile_fast_block
   if has_tramp_exit
   then ok false
   else ok (¬ has_non_underflow_cold_stub)
+
+/-- [variant_core::guard::after_fast_call_tos_in_rbp]:
+    Source: 'src/guard.rs', lines 264:0-269:1
+    Visibility: public -/
+def guard.after_fast_call_tos_in_rbp
+  (_callee_tos_in_rbp_in : Bool) (callee_tos_in_rbp_out : Bool) :
+  RustM Bool
+  := do
+  ok callee_tos_in_rbp_out
 
 /-- [variant_core::PRIM_NOP]
     Source: 'src/lib.rs', lines 8:0-8:28
@@ -809,108 +878,178 @@ def guard.can_compile_fast_block
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_VEC : Std.U64 := 27#u64
 
+/-- [variant_core::PRIM_MUL]
+    Source: 'src/lib.rs', lines 36:0-36:29
+    Visibility: public -/
+@[global_simps, irreducible] def PRIM_MUL : Std.U64 := 28#u64
+
+/-- [variant_core::PRIM_UDIVMOD]
+    Source: 'src/lib.rs', lines 37:0-37:33
+    Visibility: public -/
+@[global_simps, irreducible] def PRIM_UDIVMOD : Std.U64 := 29#u64
+
 /-- [variant_core::PRIM_LIMIT]
-    Source: 'src/lib.rs', lines 37:0-37:31
+    Source: 'src/lib.rs', lines 39:0-39:31
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_LIMIT : Std.U64 := 32#u64
 
 /-- [variant_core::NUM_REGS]
-    Source: 'src/lib.rs', lines 38:0-38:31
+    Source: 'src/lib.rs', lines 40:0-40:31
     Visibility: public -/
 @[global_simps, irreducible] def NUM_REGS : Std.Usize := 16#usize
 
 /-- [variant_core::HW_REG_COUNT]
-    Source: 'src/lib.rs', lines 39:0-39:34
+    Source: 'src/lib.rs', lines 41:0-41:34
     Visibility: public -/
 @[global_simps, irreducible] def HW_REG_COUNT : Std.Usize := 4#usize
 
 /-- [variant_core::REG_INDEX_MASK]
-    Source: 'src/lib.rs', lines 40:0-40:36
+    Source: 'src/lib.rs', lines 42:0-42:36
     Visibility: public -/
 @[global_simps, irreducible] def REG_INDEX_MASK : Std.U8 := 15#u8
 
 /-- [variant_core::VEC_F64_ADD]
-    Source: 'src/lib.rs', lines 43:0-43:31
+    Source: 'src/lib.rs', lines 45:0-45:31
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F64_ADD : Std.U64 := 0#u64
 
 /-- [variant_core::VEC_F64_MUL]
-    Source: 'src/lib.rs', lines 44:0-44:31
+    Source: 'src/lib.rs', lines 46:0-46:31
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F64_MUL : Std.U64 := 1#u64
 
 /-- [variant_core::VEC_F64_AXPY]
-    Source: 'src/lib.rs', lines 45:0-45:32
+    Source: 'src/lib.rs', lines 47:0-47:32
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F64_AXPY : Std.U64 := 2#u64
 
 /-- [variant_core::VEC_F64_DOT]
-    Source: 'src/lib.rs', lines 46:0-46:31
+    Source: 'src/lib.rs', lines 48:0-48:31
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F64_DOT : Std.U64 := 3#u64
 
 /-- [variant_core::VEC_F64_SCALE]
-    Source: 'src/lib.rs', lines 47:0-47:33
+    Source: 'src/lib.rs', lines 49:0-49:33
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F64_SCALE : Std.U64 := 4#u64
 
 /-- [variant_core::VEC_F64_RELU]
-    Source: 'src/lib.rs', lines 48:0-48:32
+    Source: 'src/lib.rs', lines 50:0-50:32
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F64_RELU : Std.U64 := 5#u64
 
 /-- [variant_core::VEC_F64_GEMM]
-    Source: 'src/lib.rs', lines 49:0-49:32
+    Source: 'src/lib.rs', lines 51:0-51:32
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F64_GEMM : Std.U64 := 6#u64
 
 /-- [variant_core::VEC_F32_AXPY]
-    Source: 'src/lib.rs', lines 50:0-50:32
+    Source: 'src/lib.rs', lines 52:0-52:32
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F32_AXPY : Std.U64 := 7#u64
 
 /-- [variant_core::VEC_F32_DOT]
-    Source: 'src/lib.rs', lines 51:0-51:31
+    Source: 'src/lib.rs', lines 53:0-53:31
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F32_DOT : Std.U64 := 8#u64
 
 /-- [variant_core::VEC_F32_GEMM]
-    Source: 'src/lib.rs', lines 52:0-52:32
+    Source: 'src/lib.rs', lines 54:0-54:32
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F32_GEMM : Std.U64 := 9#u64
 
-/-- [variant_core::VEC_OP_COUNT]
-    Source: 'src/lib.rs', lines 53:0-53:33
+/-- [variant_core::VEC_F64_EXP]
+    Source: 'src/lib.rs', lines 55:0-55:32
     Visibility: public -/
-@[global_simps, irreducible] def VEC_OP_COUNT : Std.U64 := 10#u64
+@[global_simps, irreducible] def VEC_F64_EXP : Std.U64 := 10#u64
+
+/-- [variant_core::VEC_F64_RSQRT]
+    Source: 'src/lib.rs', lines 56:0-56:34
+    Visibility: public -/
+@[global_simps, irreducible] def VEC_F64_RSQRT : Std.U64 := 11#u64
+
+/-- [variant_core::VEC_F32_ADD]
+    Source: 'src/lib.rs', lines 57:0-57:32
+    Visibility: public -/
+@[global_simps, irreducible] def VEC_F32_ADD : Std.U64 := 12#u64
+
+/-- [variant_core::VEC_F32_MUL]
+    Source: 'src/lib.rs', lines 58:0-58:32
+    Visibility: public -/
+@[global_simps, irreducible] def VEC_F32_MUL : Std.U64 := 13#u64
+
+/-- [variant_core::VEC_F32_SCALE]
+    Source: 'src/lib.rs', lines 59:0-59:34
+    Visibility: public -/
+@[global_simps, irreducible] def VEC_F32_SCALE : Std.U64 := 14#u64
+
+/-- [variant_core::VEC_F32_RELU]
+    Source: 'src/lib.rs', lines 60:0-60:33
+    Visibility: public -/
+@[global_simps, irreducible] def VEC_F32_RELU : Std.U64 := 15#u64
+
+/-- [variant_core::VEC_F32_EXP]
+    Source: 'src/lib.rs', lines 61:0-61:32
+    Visibility: public -/
+@[global_simps, irreducible] def VEC_F32_EXP : Std.U64 := 16#u64
+
+/-- [variant_core::VEC_F32_RSQRT]
+    Source: 'src/lib.rs', lines 62:0-62:34
+    Visibility: public -/
+@[global_simps, irreducible] def VEC_F32_RSQRT : Std.U64 := 17#u64
+
+/-- [variant_core::VEC_OP_COUNT]
+    Source: 'src/lib.rs', lines 63:0-63:33
+    Visibility: public -/
+@[global_simps, irreducible] def VEC_OP_COUNT : Std.U64 := 18#u64
 
 /-- [variant_core::VEC_MODE_MASK]
-    Source: 'src/lib.rs', lines 54:0-54:36
+    Source: 'src/lib.rs', lines 64:0-64:36
     Visibility: public -/
-@[global_simps, irreducible] def VEC_MODE_MASK : Std.U64 := 15#u64
+@[global_simps, irreducible] def VEC_MODE_MASK : Std.U64 := 31#u64
 
 /-- [variant_core::VEC_FLAG_ZERO_C]
-    Source: 'src/lib.rs', lines 55:0-55:38
+    Source: 'src/lib.rs', lines 65:0-65:38
     Visibility: public -/
-@[global_simps, irreducible] def VEC_FLAG_ZERO_C : Std.U64 := 16#u64
+@[global_simps, irreducible] def VEC_FLAG_ZERO_C : Std.U64 := 32#u64
+
+/-- [variant_core::VEC_FLAG_TRANS_A]
+    Source: 'src/lib.rs', lines 66:0-66:39
+    Visibility: public -/
+@[global_simps, irreducible] def VEC_FLAG_TRANS_A : Std.U64 := 64#u64
+
+/-- [variant_core::VEC_FLAG_TRANS_B]
+    Source: 'src/lib.rs', lines 67:0-67:39
+    Visibility: public -/
+@[global_simps, irreducible] def VEC_FLAG_TRANS_B : Std.U64 := 128#u64
+
+/-- [variant_core::VEC_GEMM_FLAGS_MASK]
+    Source: 'src/lib.rs', lines 68:0-68:91
+    Visibility: public -/
+@[global_simps, irreducible]
+def VEC_GEMM_FLAGS_MASK : Std.U64 :=
+  let i := VEC_FLAG_ZERO_C ||| VEC_FLAG_TRANS_A
+  i ||| VEC_FLAG_TRANS_B
 
 /-- [variant_core::VEC_F64_GEMM_SET]
-    Source: 'src/lib.rs', lines 56:0-56:37
+    Source: 'src/lib.rs', lines 69:0-69:65
     Visibility: public -/
-@[global_simps, irreducible] def VEC_F64_GEMM_SET : Std.U64 := 22#u64
+@[global_simps, irreducible]
+def VEC_F64_GEMM_SET : Std.U64 := VEC_F64_GEMM ||| VEC_FLAG_ZERO_C
 
 /-- [variant_core::VEC_F32_GEMM_SET]
-    Source: 'src/lib.rs', lines 57:0-57:37
+    Source: 'src/lib.rs', lines 70:0-70:65
     Visibility: public -/
-@[global_simps, irreducible] def VEC_F32_GEMM_SET : Std.U64 := 25#u64
+@[global_simps, irreducible]
+def VEC_F32_GEMM_SET : Std.U64 := VEC_F32_GEMM ||| VEC_FLAG_ZERO_C
 
 /-- [variant_core::DEFAULT_OPS]
-    Source: 'src/lib.rs', lines 59:0-89:2
+    Source: 'src/lib.rs', lines 72:0-104:2
     Visibility: public -/
 @[global_simps, irreducible]
 def DEFAULT_OPS : RustM (Slice (Std.U8 × Std.U64)) :=
   core.array.Array.as_slice
-    (Array.make 29#usize [
+    (Array.make 31#usize [
       (0#u8, PRIM_NOP), (46#u8, PRIM_NOP), (35#u8, PRIM_LIT8), (45#u8,
       PRIM_SUB), (94#u8, PRIM_XOR), (38#u8, PRIM_AND), (62#u8, PRIM_SHIFT),
       (64#u8, PRIM_LOAD8), (33#u8, PRIM_STORE8), (91#u8, PRIM_LOAD64), (93#u8,
@@ -919,11 +1058,12 @@ def DEFAULT_OPS : RustM (Slice (Std.U8 × Std.U64)) :=
       PRIM_RET), (100#u8, PRIM_DUP), (120#u8, PRIM_SWAP), (112#u8, PRIM_DROP),
       (126#u8, PRIM_SYS), (107#u8, PRIM_HOOK), (114#u8, PRIM_REG_GET), (119#u8,
       PRIM_REG_PUT), (111#u8, PRIM_OVER), (113#u8, PRIM_POKE), (116#u8,
-      PRIM_TO_R), (102#u8, PRIM_FROM_R), (86#u8, PRIM_VEC)
+      PRIM_TO_R), (102#u8, PRIM_FROM_R), (86#u8, PRIM_VEC), (42#u8, PRIM_MUL),
+      (47#u8, PRIM_UDIVMOD)
       ])
 
 /-- [variant_core::is_primitive_entry]:
-    Source: 'src/lib.rs', lines 94:0-96:1
+    Source: 'src/lib.rs', lines 109:0-111:1
     Visibility: public -/
 def is_primitive_entry (ivt_entry : Std.U64) : RustM Bool := do
   ok (ivt_entry < PRIM_LIMIT)
@@ -1015,6 +1155,7 @@ def semantics.StackOp.Insts.CoreCmpPartialEqStackOp.eq
       | semantics.StackOp.Xor => ok true
       | semantics.StackOp.And => ok true
       | semantics.StackOp.Shift => ok true
+      | semantics.StackOp.Mul => ok true
       | semantics.StackOp.Dup => ok true
       | semantics.StackOp.Swap => ok true
       | semantics.StackOp.Drop => ok true
@@ -1022,6 +1163,7 @@ def semantics.StackOp.Insts.CoreCmpPartialEqStackOp.eq
     | semantics.StackOp.Xor => ok true
     | semantics.StackOp.And => ok true
     | semantics.StackOp.Shift => ok true
+    | semantics.StackOp.Mul => ok true
     | semantics.StackOp.Dup => ok true
     | semantics.StackOp.Swap => ok true
     | semantics.StackOp.Drop => ok true
@@ -1045,7 +1187,7 @@ def semantics.StackOp.Insts.CoreCmpEq : core.cmp.Eq semantics.StackOp := {
 }
 
 /-- [variant_core::semantics::eval_binary_op]:
-    Source: 'src/semantics.rs', lines 58:0-66:1
+    Source: 'src/semantics.rs', lines 59:0-68:1
     Visibility: public -/
 def semantics.eval_binary_op
   (op : semantics.StackOp) (nos : Std.U64) (tos : Std.U64) :
@@ -1059,12 +1201,13 @@ def semantics.eval_binary_op
   | semantics.StackOp.Shift =>
     let i ← lift (UScalar.hcast .I64 tos)
     alu.eval_shift nos i
+  | semantics.StackOp.Mul => alu.eval_mul nos tos
   | semantics.StackOp.Dup => ok tos
   | semantics.StackOp.Swap => ok tos
   | semantics.StackOp.Drop => ok tos
 
 /-- [variant_core::semantics::reg4_get]:
-    Source: 'src/semantics.rs', lines 71:0-78:1
+    Source: 'src/semantics.rs', lines 73:0-80:1
     Visibility: public -/
 def semantics.reg4_get
   (r0 : Std.U64) (r1 : Std.U64) (r2 : Std.U64) (r3 : Std.U64) (idx : Std.U8) :
@@ -1078,7 +1221,7 @@ def semantics.reg4_get
   | _ => ok r3
 
 /-- [variant_core::semantics::reg4_put]:
-    Source: 'src/semantics.rs', lines 82:0-96:1
+    Source: 'src/semantics.rs', lines 84:0-98:1
     Visibility: public -/
 def semantics.reg4_put
   (r0 : Std.U64) (r1 : Std.U64) (r2 : Std.U64) (r3 : Std.U64) (idx : Std.U8)
@@ -1093,7 +1236,7 @@ def semantics.reg4_put
   | _ => ok (r0, r1, r2, val)
 
 /-- [variant_core::semantics::reg4_add_imm]:
-    Source: 'src/semantics.rs', lines 100:0-110:1
+    Source: 'src/semantics.rs', lines 102:0-112:1
     Visibility: public -/
 def semantics.reg4_add_imm
   (r0 : Std.U64) (r1 : Std.U64) (r2 : Std.U64) (r3 : Std.U64) (idx : Std.U8)
@@ -1105,7 +1248,7 @@ def semantics.reg4_add_imm
   semantics.reg4_put r0 r1 r2 r3 idx i
 
 /-- [variant_core::semantics::reg4_sub_imm]:
-    Source: 'src/semantics.rs', lines 114:0-124:1
+    Source: 'src/semantics.rs', lines 116:0-126:1
     Visibility: public -/
 def semantics.reg4_sub_imm
   (r0 : Std.U64) (r1 : Std.U64) (r2 : Std.U64) (r3 : Std.U64) (idx : Std.U8)

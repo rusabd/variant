@@ -48,10 +48,13 @@ struct XorSpan {
 pub struct Assembler {
     macros: HashMap<String, String>,
     words: HashMap<String, u8>,
+    procs: HashMap<String, String>,
     metas: HashMap<String, *mut u8>,
     arrays: HashMap<String, HeapArrayInfo>,
+    included_files: HashSet<PathBuf>,
     meta_vm: Option<Vm>,
     next_word_slot: u8,
+    next_proc_id: usize,
     next_scope_id: usize,
     next_heap_offset: usize,
 }
@@ -61,16 +64,20 @@ impl Assembler {
         Self {
             macros: HashMap::new(),
             words: HashMap::new(),
+            procs: HashMap::new(),
             metas: HashMap::new(),
             arrays: HashMap::new(),
+            included_files: HashSet::new(),
             meta_vm: None,
             next_word_slot: WORD_SLOT_START,
+            next_proc_id: 1,
             next_scope_id: 1,
             next_heap_offset: HEAP_ARRAY_START,
         }
     }
 
     pub fn assemble(&mut self, src: &str, base_dir: Option<&Path>) -> Result<Vec<u8>, String> {
+        self.procs.clear();
         let mut chunk = ChunkState::new();
         self.parse_into(src, base_dir, &mut chunk, 0, false, None)?;
         chunk.finish()
@@ -81,12 +88,13 @@ impl Assembler {
         src: &str,
         base_dir: Option<&Path>,
     ) -> Result<(Vec<u8>, Vec<(usize, String)>), String> {
+        self.procs.clear();
         let mut chunk = ChunkState::new();
         self.parse_into(src, base_dir, &mut chunk, 0, false, None)?;
         let mut syms: Vec<(usize, String)> = chunk
             .labels
             .iter()
-            .filter(|(k, _)| !k.starts_with("__m"))
+            .filter(|(k, _)| !k.starts_with("__m") && !k.starts_with("__proc_"))
             .map(|(k, &off)| (off, k.clone()))
             .collect();
         syms.extend(chunk.word_symbols.iter().cloned());
@@ -255,6 +263,18 @@ impl Assembler {
                 return Err(format!(
                     "line {}: compile-time meta '{}' exceeded step limit ({})",
                     line, context_name, META_STEP_LIMIT
+                ));
+            }
+            HaltReason::Exited(127) => {
+                return Err(format!(
+                    "line {}: forward branch span in '{}' exceeds 127-byte rel8 jump limit (use 'lelse' for >127-byte else branch)",
+                    line, context_name
+                ));
+            }
+            HaltReason::Exited(128) => {
+                return Err(format!(
+                    "line {}: backward loop span in '{}' exceeds 128-byte rel8 jump limit",
+                    line, context_name
                 ));
             }
             HaltReason::Exited(code) => {
@@ -584,7 +604,8 @@ impl Assembler {
                         i = next_i;
                         line += nl;
                     }
-                    "include" => {
+                    "include" | "include_once" => {
+                        let is_once = dir == "include_once";
                         let (arg, next_i, nl) = parse_balanced_body(src, i, line)?;
                         let trimmed = arg.trim();
                         if !(trimmed.starts_with('"')
@@ -592,24 +613,36 @@ impl Assembler {
                             && trimmed.len() >= 2)
                         {
                             return Err(format!(
-                                "line {}: \\include expects a quoted path string",
-                                line
+                                "line {}: \\{} expects a quoted path string",
+                                line, dir
                             ));
                         }
                         let rel_path = &trimmed[1..trimmed.len() - 1];
                         let full_path: PathBuf = match base_dir {
-                            Some(dir) => dir.join(rel_path),
+                            Some(dir_p) => dir_p.join(rel_path),
                             None => PathBuf::from(rel_path),
                         };
-                        let inc_src = std::fs::read_to_string(&full_path).map_err(|e| {
-                            format!(
-                                "line {}: failed to include '{}': {}",
-                                line,
-                                full_path.display(),
-                                e
-                            )
-                        })?;
-                        self.parse_into(&inc_src, full_path.parent(), chunk, depth + 1, false, None)?;
+                        let canon =
+                            std::fs::canonicalize(&full_path).unwrap_or_else(|_| full_path.clone());
+                        let already = !self.included_files.insert(canon);
+                        if !(is_once && already) {
+                            let inc_src = std::fs::read_to_string(&full_path).map_err(|e| {
+                                format!(
+                                    "line {}: failed to include '{}': {}",
+                                    line,
+                                    full_path.display(),
+                                    e
+                                )
+                            })?;
+                            self.parse_into(
+                                &inc_src,
+                                full_path.parent(),
+                                chunk,
+                                depth + 1,
+                                false,
+                                None,
+                            )?;
+                        }
                         i = next_i;
                         line += nl;
                     }
@@ -620,6 +653,34 @@ impl Assembler {
                         self.macros.insert(name, body);
                         i = next_i2;
                         line += nl2;
+                    }
+                    "proc" => {
+                        let (name, next_i, nl1) = parse_ident_arg(src, i, line)?;
+                        line += nl1;
+                        let (body, next_i2, nl2) = parse_balanced_body(src, next_i, line)?;
+                        i = next_i2;
+                        line += nl2;
+
+                        let pid = self.next_proc_id;
+                        self.next_proc_id += 1;
+                        let proc_label = format!("__proc_{}_{}", name, pid);
+                        self.procs.insert(name.clone(), proc_label.clone());
+
+                        let jmp_pos = chunk.out.len();
+                        chunk.emit_byte(b'j');
+                        chunk.emit_byte(0);
+                        let mut body_start = chunk.out.len();
+                        chunk.labels.insert(proc_label, body_start);
+                        chunk.word_symbols.push((body_start, name));
+
+                        let sid = self.next_scope_id;
+                        self.next_scope_id += 1;
+                        self.parse_into(&body, base_dir, chunk, depth + 1, false, Some(sid))?;
+                        if chunk.out.last().copied() != Some(b';') {
+                            chunk.emit_byte(b';');
+                        }
+                        let mut body_end = chunk.out.len();
+                        patch_or_upgrade_body_skip(chunk, jmp_pos, &mut body_start, &mut body_end);
                     }
                     "word" => {
                         let dir_line = line;
@@ -635,7 +696,7 @@ impl Assembler {
                         } else {
                             if self.next_word_slot > WORD_SLOT_END {
                                 return Err(format!(
-                                    "line {}: exhausted auto-allocated \\word IVT slots (max {})",
+                                    "line {}: exhausted auto-allocated \\word IVT slots (max {}; use \\proc for unlimited zero-IVT procedures)",
                                     dir_line,
                                     (WORD_SLOT_END - WORD_SLOT_START + 1)
                                 ));
@@ -646,11 +707,11 @@ impl Assembler {
                             s
                         };
 
-                        // Emit: j <body_len> <body...> ; <position-independent IVT hook>
+                        // Emit: (j <body_len> | G {{body_len}}) <body...> ; <position-independent IVT hook>
                         let jmp_pos = chunk.out.len();
                         chunk.emit_byte(b'j');
                         chunk.emit_byte(0); // placeholder for rel8
-                        let body_start = chunk.out.len();
+                        let mut body_start = chunk.out.len();
                         chunk.word_symbols.push((body_start, name.clone()));
 
                         let sid = self.next_scope_id;
@@ -659,15 +720,8 @@ impl Assembler {
                         if chunk.out.last().copied() != Some(b';') {
                             chunk.emit_byte(b';');
                         }
-                        let body_end = chunk.out.len();
-                        let body_len = body_end - body_start;
-                        if body_len > 127 {
-                            return Err(format!(
-                                "line {}: \\word '{}' body is {} bytes (exceeds 127-byte jump limit; split into helper words)",
-                                dir_line, name, body_len
-                            ));
-                        }
-                        chunk.out[jmp_pos + 1] = body_len as u8;
+                        let mut body_end = chunk.out.len();
+                        patch_or_upgrade_body_skip(chunk, jmp_pos, &mut body_start, &mut body_end);
 
                         // Position-independent hook installer using native `k` (Hook) primitive:
                         //   &body_start = $ - ((install + 1) - body_start)
@@ -865,6 +919,17 @@ impl Assembler {
                     self.parse_into(&macro_body, base_dir, chunk, depth + 1, false, Some(sid))?;
                 } else if let Some(&slot) = self.words.get(ident) {
                     chunk.emit_byte(slot);
+                } else if let Some(proc_label) = self.procs.get(ident).cloned() {
+                    chunk.emit_byte(b'Z');
+                    let off = chunk.out.len();
+                    chunk.emit_bytes(&[0u8; 8]);
+                    chunk.fixups.push(Fixup {
+                        offset: off,
+                        expr: format!("{} - ($ + 8)", proc_label),
+                        is_u64: true,
+                        line,
+                        scope: None,
+                    });
                 } else {
                     chunk.emit_bytes(ident.as_bytes());
                 }
@@ -966,6 +1031,49 @@ impl ChunkState {
 pub fn assemble_str(src: &str, base_dir: Option<&Path>) -> Result<Vec<u8>, String> {
     let mut asm = Assembler::new();
     asm.assemble(src, base_dir)
+}
+
+fn patch_or_upgrade_body_skip(
+    chunk: &mut ChunkState,
+    jmp_pos: usize,
+    body_start: &mut usize,
+    body_end: &mut usize,
+) {
+    let body_len = *body_end - *body_start;
+    if body_len <= 127 {
+        chunk.out[jmp_pos + 1] = body_len as u8;
+    } else {
+        let mut g_hdr = [0u8; 9];
+        g_hdr[0] = b'G';
+        g_hdr[1..9].copy_from_slice(&(body_len as u64).to_le_bytes());
+        let old_start = *body_start;
+        chunk.out.splice(jmp_pos..old_start, g_hdr);
+        for off in chunk.labels.values_mut() {
+            if *off >= old_start {
+                *off += 7;
+            }
+        }
+        for (off, _) in &mut chunk.word_symbols {
+            if *off >= old_start {
+                *off += 7;
+            }
+        }
+        for f in &mut chunk.fixups {
+            if f.offset >= old_start {
+                f.offset += 7;
+            }
+        }
+        for s in &mut chunk.xor_spans {
+            if s.start >= old_start {
+                s.start += 7;
+            }
+            if s.end >= old_start {
+                s.end += 7;
+            }
+        }
+        *body_start += 7;
+        *body_end += 7;
+    }
 }
 
 pub fn assemble_file(path: &Path) -> Result<Vec<u8>, String> {
