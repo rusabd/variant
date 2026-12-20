@@ -17,8 +17,9 @@ use variant_core::{
     VEC_F64_ADD, VEC_F64_AXPY, VEC_F64_DOT, VEC_F64_MUL, VEC_F64_RELU, VEC_F64_SCALE,
 };
 use variant_core::guard::{
-    MAX_HOIST_SPAN, StoreKind, VMCTX_REGS_OFFSET, VMCTX_SIZE, can_compile_fast_block,
-    is_guard_free_heap_store, is_hw_pinned_reg, reg_ctx_offset, store_requires_smc_guard,
+    MAX_HOIST_SPAN, StoreKind, VMCTX_REGS_OFFSET, VMCTX_SIZE, after_fast_call_tos_in_rbp,
+    can_compile_fast_block, is_guard_free_heap_store, is_hw_pinned_reg, reg_ctx_offset,
+    store_requires_smc_guard,
 };
 
 const RET_CACHE_SIZE: usize = 4096;
@@ -4372,8 +4373,14 @@ impl JitEngine {
                                     self.emit_ret_inline(&mut e, &mut else_st);
                                 }
                                 st.cold.extend(else_st.cold);
-                            } else if vm.ctx.ivt[skip_b0 as usize] == PRIM_DROP {
-                                // Skip flush of RBP + skip `drop` (stay intra-block via fwd_patches!)
+                            } else if vm.ctx.ivt[skip_b0 as usize] == PRIM_DROP
+                                && skip_ip >= fallthrough_ip + 2
+                                && vm.ctx.ivt
+                                    [unsafe { *((skip_ip - 2) as *const u8) } as usize]
+                                    == PRIM_JUMP
+                                && unsafe { *((skip_ip - 1) as *const i8) } < 0
+                            {
+                                // Loop-exit `while ... repeat drop`: skip flush of RBP + skip `drop`!
                                 self.mark_opcode_byte(skip_ip);
                                 e.sub_r64_imm8(R13, 8);
                                 let j_fwd = e.jmp_rel32_placeholder();
@@ -6495,7 +6502,15 @@ impl JitEngine {
                                         {
                                             let skip_ip = fallthrough_ip + len as u64;
                                             let skip_b0 = unsafe { *(skip_ip as *const u8) };
-                                            if vm.ctx.ivt[skip_b0 as usize] == PRIM_DROP {
+                                            if vm.ctx.ivt[skip_b0 as usize] == PRIM_DROP
+                                                && skip_ip >= fallthrough_ip + 2
+                                                && vm.ctx.ivt[unsafe {
+                                                    *((skip_ip - 2) as *const u8)
+                                                }
+                                                    as usize]
+                                                    == PRIM_JUMP
+                                                && unsafe { *((skip_ip - 1) as *const i8) } < 0
+                                            {
                                                 self.mark_all_bytes(
                                                     cur_ip,
                                                     (fallthrough_ip - 1) - cur_ip,
@@ -6623,7 +6638,10 @@ impl JitEngine {
                             }
                             st.cold.extend(callee_st.cold);
                             st.has_tramp_exit |= callee_st.has_tramp_exit;
-                            st.tos_in_rbp = callee_info.tos_in_rbp_out;
+                            st.tos_in_rbp = after_fast_call_tos_in_rbp(
+                                callee_info.tos_in_rbp_in,
+                                callee_info.tos_in_rbp_out,
+                            );
                             st.known_depth = (st.known_depth + callee_info.net_delta).max(0);
                             cur_ip = next_ip;
                             continue;
@@ -6638,7 +6656,10 @@ impl JitEngine {
                         self.ensure_depth(&mut e, &mut st, callee_info.min_in);
                         st.load_tos(&mut e);
                         e.call_abs_rel32(fast_native);
-                        st.tos_in_rbp = callee_info.tos_in_rbp_out;
+                        st.tos_in_rbp = after_fast_call_tos_in_rbp(
+                            callee_info.tos_in_rbp_in,
+                            callee_info.tos_in_rbp_out,
+                        );
                         st.known_depth = (st.known_depth + callee_info.net_delta).max(0);
                     } else {
                         if callee_info.min_in > 0 {
@@ -6646,6 +6667,10 @@ impl JitEngine {
                         }
                         st.flush_tos(&mut e);
                         e.call_abs_rel32(fast_native);
+                        st.tos_in_rbp = after_fast_call_tos_in_rbp(
+                            callee_info.tos_in_rbp_in,
+                            callee_info.tos_in_rbp_out,
+                        );
                         st.known_depth = (st.known_depth + callee_info.net_delta).max(0);
                     }
                     if self.profile && prof_slot != SLOT_RUNTIME {
@@ -7822,6 +7847,7 @@ impl JitEngine {
                             st.known_depth = 0;
                             let j_end = e.jmp_rel32_placeholder();
                             st.fwd_patches.entry(target_ip).or_default().push(j_end);
+                            return false;
                         } else {
                             st.flush_tos(e);
                             st.known_depth = 0;

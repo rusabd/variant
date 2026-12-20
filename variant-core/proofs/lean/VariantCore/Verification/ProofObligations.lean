@@ -1246,4 +1246,12 @@ theorem can_compile_fast_block_sound (has_tramp_exit has_non_underflow_cold_stub
       (has_tramp_exit = false ∧ has_non_underflow_cold_stub = false) := by
   cases has_tramp_exit <;> cases has_non_underflow_cold_stub <;> simp [guard.can_compile_fast_block]
 
+/-- Soundness of post-call `tos_in_rbp` caller state after invoking or inlining a
+    `CallAbi.FastNativeOnly` (`fast_block`) callee: regardless of `callee_tos_in_rbp_in`
+    (including 0-arg getters where `tos_in_rbp_in = false` and `tos_in_rbp_out = true`),
+    the caller's `tos_in_rbp` state equals `callee_tos_in_rbp_out`. -/
+theorem after_fast_call_tos_in_rbp_sound (callee_in callee_out : Bool) :
+    guard.after_fast_call_tos_in_rbp callee_in callee_out = ok callee_out := by
+  cases callee_in <;> cases callee_out <;> rfl
+
 end VariantCore.Verification

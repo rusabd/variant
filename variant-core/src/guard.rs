@@ -240,6 +240,18 @@ pub fn can_compile_fast_block(has_tramp_exit: bool, has_non_underflow_cold_stub:
     !has_tramp_exit && !has_non_underflow_cold_stub
 }
 
+/// Caller `tos_in_rbp` abstract state immediately after invoking or inlining a
+/// `CallAbi::FastNativeOnly` (`fast_block`) callee: regardless of whether the callee
+/// took an input in `RBP` (`callee_tos_in_rbp_in`), its post-return `RBP` state is
+/// uniquely determined by `callee_tos_in_rbp_out`.
+#[inline(always)]
+pub fn after_fast_call_tos_in_rbp(
+    _callee_tos_in_rbp_in: bool,
+    callee_tos_in_rbp_out: bool,
+) -> bool {
+    callee_tos_in_rbp_out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1485,3 +1485,110 @@ fn test_jit_fast_block_standalone_if_while_until_and_early_ret_parity() {
     // #7 accum_mixed: (7->20 + 90 = 110) + 15 = 125; classify_small(125)=20 => 145
     assert_eq!(s_jit, vec![99, 125, 145]);
 }
+
+#[test]
+fn test_jit_nested_fast_block_else_and_zero_arg_getter_abi() {
+    // Regression test for:
+    // 1. 0-input 1-output `fast_block` (`tp`: `tos_in_rbp_in = false, tos_in_rbp_out = true`)
+    //    called via non-inlined `call fast_native` at `inline_depth == 2` across nested `else` blocks.
+    // 2. Non-terminal `dup # 0 gt if ... else drop then <more>` inside `fast_block` & top-level blocks.
+    let src = r#"
+        \include("forth.var")
+
+        \word tp_base ( heap L {{512}} add )
+
+        \word inner_scan (
+            begin
+                r 3 r 7 lt
+            while
+                r 6 r 3 # 3 shl add ld64
+                dup r 4 gt if w 4 r 3 w 5 else drop then
+                r 3 # 1 add w 3
+            repeat
+        )
+
+        \word mid_rescan (
+            # 0 w 4  # 0 w 5
+            tp_base # 64 add w 6
+            tp_base # 16 add ld64 w 7
+            # 0 w 3
+            inner_scan
+            r 4 tp_base st64
+            r 5 tp_base # 8 add st64
+        )
+
+        \word outer_check (
+            tp_base # 24 add
+            dup ld64 # 0 gt if # 0 swap st64 mid_rescan else drop then
+            tp_base ld64
+            dup # 0 gt if # 10 add else drop # 77 then
+            tp_base # 8 add ld64 add
+        )
+
+        \word top_driver (
+            # 0 w 2
+            # 0 w 8
+            begin
+                r 2 # 3 lt
+            while
+                outer_check r 8 add w 8
+                r 2 # 1 add w 2
+            repeat
+            r 8
+        )
+
+        // Populate tp_base[64..96] = [12, 45, 30, 9], len = 4, dirty = 1
+        # 4  tp_base # 16 add st64
+        # 1  tp_base # 24 add st64
+        # 12 tp_base # 64 add st64
+        # 45 tp_base # 72 add st64
+        # 30 tp_base # 80 add st64
+        # 9  tp_base # 88 add st64
+        top_driver
+        ;
+    "#;
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let code = assemble_str(src, Some(&base)).expect("assemble nested fast_block else test");
+
+    let run = |use_jit: bool| -> Vec<u64> {
+        let mut vm = Vm::new();
+        let entry = vm.load_chunk(&code).expect("load");
+        let res = if use_jit {
+            let mut jit = JitEngine::new(&mut vm);
+            jit.run(&mut vm, entry)
+        } else {
+            vm.run_from(entry)
+        };
+        assert!(matches!(res, HaltReason::Returned(_)), "unexpected halt: {:?}", res);
+        vm.stack_slice().to_vec()
+    };
+
+    let s_interp = run(false);
+    let s_jit = run(true);
+    assert_eq!(s_interp, s_jit, "nested fast_block else / 0-arg getter ABI mismatch");
+    // Iter 0: dirty=1 -> max=45 at idx=1 -> (45 + 10) + 1 = 56; dirty becomes 0
+    // Iter 1 & 2: dirty=0 -> keeps max=45, idx=1 -> 56 each -> 56 * 3 = 168
+    assert_eq!(s_jit, vec![168]);
+}
+
+#[test]
+fn test_branch_rel8_overflow_rejected_at_compile_time() {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let body_140_nops = ". ".repeat(140);
+
+    // 1. Oversized forward `if ... then` (> 127 bytes)
+    let src_if = format!("\\include(\"forth.var\")\n# 1 # 0 gt if {} then ;", body_140_nops);
+    let err_if = assemble_str(&src_if, Some(&base)).expect_err("oversized if must fail");
+    assert!(
+        err_if.contains("exceeds 127-byte rel8"),
+        "unexpected error for oversized if: {err_if}"
+    );
+
+    // 2. Oversized backward `begin ... until` (> 128 bytes)
+    let src_until = format!("\\include(\"forth.var\")\nbegin {} # 0 # 1 sub until ;", body_140_nops);
+    let err_until = assemble_str(&src_until, Some(&base)).expect_err("oversized until must fail");
+    assert!(
+        err_until.contains("exceeds 128-byte rel8"),
+        "unexpected error for oversized until: {err_until}"
+    );
+}

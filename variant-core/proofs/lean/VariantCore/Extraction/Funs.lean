@@ -669,6 +669,15 @@ def guard.can_compile_fast_block
   then ok false
   else ok (¬ has_non_underflow_cold_stub)
 
+/-- [variant_core::guard::after_fast_call_tos_in_rbp]:
+    Source: 'src/guard.rs', lines 248:0-253:1
+    Visibility: public -/
+def guard.after_fast_call_tos_in_rbp
+  (_callee_tos_in_rbp_in : Bool) (callee_tos_in_rbp_out : Bool) :
+  RustM Bool
+  := do
+  ok callee_tos_in_rbp_out
+
 /-- [variant_core::PRIM_NOP]
     Source: 'src/lib.rs', lines 8:0-8:28
     Visibility: public -/

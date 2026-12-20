@@ -53,8 +53,10 @@
 //   heap_base + 64 : live output bytecode buffer
 // Hooks inside meta_vm:
 //   'C' : ( -- here )          current output offset
-//   'P' : ( val off -- )       patch output[off] = val
+//   'P' : ( val off -- )       patch output[off] = val (raw byte 0..255)
+//   'F' : ( len off -- )       patch checked forward rel8 (0..=127, else exit(127))
 //   'E' : ( val -- )           emit byte val to output[here++]
+//   'B' : ( rel -- )           emit checked backward rel8 (-128..=-1, else exit(128))
 \meta_run (
   \include("std.var")
   j {->m_init}
@@ -65,13 +67,21 @@
   :m_patch
     % # 40 + [ # 64 + + ! ;
 
+  :m_patch_fwd
+    o d # 63 > # 0 # 1 - ^ x # 128 - # 63 > & ? {->pf_ok} # 127 # 0 ~ :pf_ok P ;
+
   :m_emit
     C d # 1 + % # 40 + [ ] P ;
 
+  :m_emit_bwd
+    d # 63 > o # 128 + # 63 > # 0 # 1 - ^ & ? {->pb_ok} # 128 # 0 ~ :pb_ok # 255 & E ;
+
   :m_init
-    $ # {$ - 1 - m_here} -  # 'C' H
-    $ # {$ - 1 - m_patch} - # 'P' H
-    $ # {$ - 1 - m_emit} -  # 'E' H
+    $ # {$ - 1 - m_here} -      # 'C' H
+    $ # {$ - 1 - m_patch} -     # 'P' H
+    $ # {$ - 1 - m_patch_fwd} - # 'F' H
+    $ # {$ - 1 - m_emit} -      # 'E' H
+    $ # {$ - 1 - m_emit_bwd} -  # 'B' H
 )
 
 // --- Structured self-modifying control flow (Forth IMMEDIATE words!) ---
@@ -93,13 +103,13 @@
 // `else`: emits `j 0`, backpatches `if` to jump right after `j 0`, pushes (else_patch, else_start).
 \meta else (
   # 'j' E # 0 E
-  C x - x P    // patch if_patch = here - if_body_start
+  C x - x F    // patch if_patch = here - if_body_start (checked <= 127)
   C # 1 - C    // push (else_patch, else_body_start)
 )
 
-// `then`: backpatches `if` or `else` offset byte with `here - body_start`.
+// `then`: backpatches `if` or `else` offset byte with `here - body_start` (checked <= 127).
 \meta then (
-  C x - x P
+  C x - x F
 )
 
 // `begin`: marks loop header by pushing `here` onto the compile-time stack.
@@ -130,10 +140,10 @@
   % # 40 + [ # 16 + ]          // heap[16] = patch_off
   // Top of meta stack is now `loop_start`! Emit `j <rel8>` where rel8 = loop_start - (here + 2)
   # 'j' E
-  C # 1 + - # 255 & E          // rel8 = loop_start - (here_of_rel + 1)
-  // Backpatch `while`'s length byte with `here - body_start`
+  C # 1 + - B                  // checked rel8 = loop_start - (here_of_rel + 1)
+  // Backpatch `while`'s length byte with `here - body_start` (checked <= 127)
   C % # 40 + [ # 24 + [ -      // len = here - body_start
-  % # 40 + [ # 16 + [ P        // output[patch_off] = len
+  % # 40 + [ # 16 + [ F        // output[patch_off] = len
 )
 
 // `until`: runtime TOS is exit mask (-1 = exit loop, 0 = keep looping).
@@ -141,7 +151,7 @@
 \meta until (
   # '#' E # 255 E # '^' E
   # '#' E
-  C # 7 + - # 255 & E
+  C # 7 + - B
   # '&' E # '#' E # 1 E # 'm' E # 'j' E # 0 E
 )
 
@@ -157,6 +167,6 @@
   // Self-modifying back-edge to `begin`: `# 255 ^ # <rel8> & # 1 m j 0`
   # '#' E # 255 E # '^' E
   # '#' E
-  C # 7 + - # 255 & E
+  C # 7 + - B
   # '&' E # '#' E # 1 E # 'm' E # 'j' E # 0 E
 )

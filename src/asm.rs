@@ -257,6 +257,18 @@ impl Assembler {
                     line, context_name, META_STEP_LIMIT
                 ));
             }
+            HaltReason::Exited(127) => {
+                return Err(format!(
+                    "line {}: forward branch span in '{}' exceeds 127-byte rel8 jump limit",
+                    line, context_name
+                ));
+            }
+            HaltReason::Exited(128) => {
+                return Err(format!(
+                    "line {}: backward loop span in '{}' exceeds 128-byte rel8 jump limit",
+                    line, context_name
+                ));
+            }
             HaltReason::Exited(code) => {
                 return Err(format!(
                     "line {}: compile-time meta '{}' called exit({})",
