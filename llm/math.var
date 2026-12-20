@@ -1,0 +1,303 @@
+// llm/math.var — Pure-Variant IEEE-754 `f64` Scalar, Transcendental & Tensor Math
+//
+// Zero-clobber contract: ALL scalar math words preserve `r 0 .. r 15` and `s0 .. s6`!
+// 3-tier scratch hierarchy in `heap + 128..191` (`m0..m7`):
+//   m0, m1 (heap + 128, 136) : 1-element `PRIM_VEC` (`vadd`/`vmul`) hardware ALU box
+//   m2, m3 (heap + 144, 152) : Tier-1 algebraic (`frcp`, `fdiv`, `frsqrt`, `fsqrt`)
+//   m4, m5 (heap + 160, 168) : Tier-2 transcendental (`fexp`, `fln`, `fsin`, `fcos`)
+//   m6, m7 (heap + 176, 184) : Tier-3 formatting & sampling (`print_f64`, `rng_f64_normal`)
+
+\include("common.var")
+
+\macro m0_get ( hp # 128 add ld64 )  \macro m0_set ( hp # 128 add st64 )
+\macro m1_get ( hp # 136 add ld64 )  \macro m1_set ( hp # 136 add st64 )
+\macro m2_get ( hp # 144 add ld64 )  \macro m2_set ( hp # 144 add st64 )
+\macro m3_get ( hp # 152 add ld64 )  \macro m3_set ( hp # 152 add st64 )
+\macro m4_get ( hp # 160 add ld64 )  \macro m4_set ( hp # 160 add st64 )
+\macro m5_get ( hp # 168 add ld64 )  \macro m5_set ( hp # 168 add st64 )
+\macro m6_get ( hp # 176 add ld64 )  \macro m6_set ( hp # 176 add st64 )
+\macro m7_get ( hp # 184 add ld64 )  \macro m7_set ( hp # 184 add st64 )
+
+// --- Hardware-Exact Scalar IEEE-754 `f64` Arithmetic (1-byte IVT hooks 'I','J','K','M','N') ---
+
+\macro f64_key (
+  dup # 63 shr
+  swap L {{0x7fffffffffffffff}} and
+  over xor swap sub
+)
+
+j {->math_hooks1}
+:fn_fadd m1_set m0_set hp # 128 add hp # 136 add hp # 128 add # 1 vadd m0_get ;
+:fn_fsub f64_neg I ;
+:fn_fmul m1_set m0_set hp # 128 add hp # 136 add hp # 128 add # 1 vmul m0_get ;
+:math_hooks1
+  $ # {$ - 1 - fn_fadd} - # 'I' k
+  $ # {$ - 1 - fn_fsub} - # 'J' k
+  $ # {$ - 1 - fn_fmul} - # 'K' k
+
+j {->math_hooks2}
+:fn_flt  f64_key swap f64_key swap slt64 ;
+:fn_itof L {{0x4338000000000000}} add \f64(6755399441055744.0) J ;
+:math_hooks2
+  $ # {$ - 1 - fn_flt}  - # 'M' k
+  $ # {$ - 1 - fn_itof} - # 'N' k
+
+\macro fadd       ( I )
+\macro fsub       ( J )
+\macro fmul       ( K )
+\macro f64_lt     ( M )
+\macro f64_gt     ( swap f64_lt )
+\macro i64_to_f64 ( N )
+
+// ( x_f64 -- k_i64_nearest )
+\macro f64_round_i64 (
+  \f64(6755399441055744.0) fadd
+  L {{0x4338000000000000}} sub
+)
+
+// --- Tier 1: Full 53-Bit Reciprocal, Division, Inverse Sqrt & Sqrt (1-byte hooks 'E','O','P','Q','R') ---
+
+j {->alg_hooks1}
+:fn_rcpnr  dup m3_get fmul \f64(2.0) swap fsub fmul ;
+:fn_frcp   dup L {{0x8000000000000000}} and m2_set L {{0x7fffffffffffffff}} and dup m3_set L {{0x7fde623822fc16e6}} swap sub E E E E E m2_get xor ;
+:alg_hooks1
+  $ # {$ - 1 - fn_rcpnr} - # 'E' k
+  $ # {$ - 1 - fn_frcp}  - # 'O' k
+
+j {->alg_hooks2}
+:fn_rsqnr  dup dup fmul m3_get fmul \f64(1.5) swap fsub fmul ;
+:fn_frsq   dup \f64(0.5) fmul m3_set # 1 shr L {{0x7fffffffffffffff}} and L {{0x5fe6eb50c7b537a9}} swap sub P P P P P ;
+:fn_fsqrt  dup # 0 f64_gt if dup Q fmul else drop # 0 then ;
+:alg_hooks2
+  $ # {$ - 1 - fn_rsqnr} - # 'P' k
+  $ # {$ - 1 - fn_frsq}  - # 'Q' k
+  $ # {$ - 1 - fn_fsqrt} - # 'R' k
+
+\macro frcp_nr   ( E )
+\macro frcp      ( O )
+\macro fdiv      ( frcp fmul )
+\macro frsqrt_nr ( P )
+\macro frsqrt    ( Q )
+\macro fsqrt     ( R )
+
+// --- Tier 2: Full-Precision `fexp`, `fln`, `fsin`, `fcos` ---
+
+// Degree-10 Horner polynomial for `exp(r)` on `|r| <= 0.3466` (`r` in `m4`)
+\word fexp_poly_hi (
+  \f64(2.7557319223985893e-7)
+  m4_get fmul \f64(2.755731922398589e-6) fadd
+  m4_get fmul \f64(2.48015873015873e-5) fadd
+  m4_get fmul \f64(1.984126984126984e-4) fadd
+  m4_get fmul \f64(1.388888888888889e-3) fadd
+)
+
+\word fexp_poly (
+  fexp_poly_hi
+  m4_get fmul \f64(8.333333333333334e-3) fadd
+  m4_get fmul \f64(4.1666666666666664e-2) fadd
+  m4_get fmul \f64(0.16666666666666666) fadd
+  m4_get fmul \f64(0.5) fadd
+  m4_get fmul f1 fadd
+  m4_get fmul f1 fadd
+)
+
+\word fexp_core (
+  dup \f64(1.4426950408889634) fmul f64_round_i64 dup m5_set
+  i64_to_f64
+  dup \f64(0.6931471803691238) fmul rot swap fsub
+  swap \f64(1.9082149292705877e-10) fmul fsub m4_set
+  fexp_poly
+  m5_get # 1 shr dup L {{1023}} add # 52 shl
+  m5_get rot sub L {{1023}} add # 52 shl
+  fmul fmul
+)
+
+// ( x -- exp(x) )
+\word fexp (
+  dup \f64(-700.0) f64_lt if
+    drop # 0
+  else
+    dup \f64(700.0) f64_gt if drop \f64(700.0) then
+    fexp_core
+  then
+)
+
+// Polynomial for `ln(m)` via `u = (m-1)/(m+1)`, `u^2` in `m4`
+\word fln_poly (
+  \f64(0.07692307692307693)
+  m4_get fmul \f64(0.09090909090909091) fadd
+  m4_get fmul \f64(0.1111111111111111) fadd
+  m4_get fmul \f64(0.14285714285714285) fadd
+  m4_get fmul \f64(0.2) fadd
+  m4_get fmul \f64(0.3333333333333333) fadd
+  m4_get fmul f1 fadd
+)
+
+\word fln_extract (
+  dup # 52 shr L {{0x7ff}} and L {{1023}} sub m5_set
+  L {{0x000fffffffffffff}} and L {{0x3ff0000000000000}} add
+  dup \f64(1.4142135623730951) f64_gt if
+    \f64(0.5) fmul
+    m5_get # 1 add m5_set
+  then
+)
+
+// ( x -- ln(x) ) for x > 0
+\word fln (
+  fln_extract
+  dup f1 fsub swap f1 fadd fdiv
+  dup dup fmul m4_set
+  \f64(2.0) fmul fln_poly fmul
+  m5_get i64_to_f64 \f64(0.6931471805599453) fmul fadd
+)
+
+// Quadrant reduction for sin/cos: stores `r` in `m4`, `r^2` in `m2`, returns `q & 3`
+\word trig_reduce (
+  dup \f64(0.6366197723675814) fmul f64_round_i64 dup m5_set
+  i64_to_f64
+  dup \f64(1.5707963267341256) fmul
+  rot swap fsub
+  swap \f64(6.077100506506192e-11) fmul fsub
+  dup m4_set dup fmul m2_set
+  m5_get # 3 and
+)
+
+\word trig_sin_p (
+  \f64(2.755731922398589e-6)
+  m2_get fmul \f64(-1.984126984126984e-4) fadd
+  m2_get fmul \f64(8.333333333333334e-3) fadd
+  m2_get fmul \f64(-0.16666666666666666) fadd
+  m2_get fmul f1 fadd
+  m4_get fmul
+)
+
+\word trig_cos_p (
+  \f64(2.48015873015873e-5)
+  m2_get fmul \f64(-1.388888888888889e-3) fadd
+  m2_get fmul \f64(4.1666666666666664e-2) fadd
+  m2_get fmul \f64(-0.5) fadd
+  m2_get fmul f1 fadd
+)
+
+\word trig_eval_q (
+  dup # 1 lt if drop trig_sin_p ; then
+  dup # 1 byte_eq if drop trig_cos_p ; then
+  # 2 byte_eq if trig_sin_p f64_neg else trig_cos_p f64_neg then
+)
+
+// ( x -- sin(x) )
+\macro fsin (
+  trig_reduce trig_eval_q
+)
+
+// ( x -- cos(x) )
+\macro fcos (
+  trig_reduce # 1 add # 3 and trig_eval_q
+)
+
+// --- Tier 3: Console Float Formatting & Gaussian PRNG ---
+
+\word print_f64_pad4 (
+  dup L {{1000}} lt if # '0' print_char then
+  dup # 100 lt if # '0' print_char then
+  dup # 10 lt if # '0' print_char then
+  print_i64
+)
+
+// ( x_f64 -- ) : prints signed float to 4 decimal places (e.g. `3.4125`, `-0.0042`)
+\word print_f64 (
+  dup # 0 f64_lt if
+    # '-' print_char
+    f64_neg
+  then
+  \f64(10000.0) fmul f64_round_i64
+  dup # 0 lt if drop # 0 then
+  L {{10000}} udivmod64
+  swap print_i64
+  # '.' print_char
+  print_f64_pad4
+)
+
+// ( -- u_f64 ) : Uniform(0, 1) with 53-bit resolution, strictly > 0 (`(u53 + 0.5) / 2^53`)
+\macro rng_f64_u01 (
+  rng_u64 # 11 shr L {{0x1fffffffffffff}} and
+  # 1 shr i64_to_f64 \f64(0.5) fadd
+  \f64(2.220446049250313e-16) fmul
+)
+
+// ( -- z_f64 ) : Standard Normal N(0, 1) via exact Box-Muller transform
+\word rng_f64_normal (
+  rng_f64_u01 fln \f64(-2.0) fmul fsqrt m6_set
+  rng_f64_u01 \f64(6.283185307179586) fmul fcos
+  m6_get fmul
+)
+
+// --- Vectorized & Matrix Tensor Primitives (preserve r0..r15 when noted; use scratch) ---
+
+// Fast vectorized `dst[i] = 1.0 / sqrt(src[i])` over `len` f64 elements!
+// Uses fast JIT bit-magic seed loop + 4 AVX2/16-core `PRIM_VEC` Newton-Raphson passes!
+// Stack: `( src dst tmp1 len -- )` (clobbers s0..s4; preserves r0..r15!)
+\word vrsqrt_seed_loop (
+  s0_get w 0
+  s1_get w 1
+  s3_get # 3 shl s0_get add w 2
+  begin
+    r 0 r 2 lt
+  while
+    r 0 ld64 # 1 shr L {{0x7fffffffffffffff}} and
+    L {{0x5fe6eb50c7b537a9}} swap sub
+    r 1 st64
+    r 0 # 8 add w 0
+    r 1 # 8 add w 1
+  repeat
+)
+
+// One vectorized NR pass: `dst = dst * (1.5 - 0.5 * src * dst * dst)`
+// `s0=src, s1=dst, s2=tmp1, s3=len`
+\word vrsqrt_vec_nr (
+  s1_get dup s2_get s3_get vmul                  // tmp1 = dst * dst
+  s2_get s0_get s2_get s3_get vmul               // tmp1 = src * dst^2
+  s2_get s1_get s2_get s3_get vmul               // tmp1 = src * dst^3
+  \f64(1.5) s1_get dup s3_get vscale_s           // dst  = 1.5 * dst
+  \f64(-0.5) s2_get s1_get s3_get vaxpy_s        // dst += -0.5 * src * dst^3
+)
+
+// `( src dst tmp1 len -- )` : 16-core AVX2 vectorized `1/sqrt(src[0..len))` (preserves r0..r15!)
+\word vrsqrt_f64 (
+  s3_set s2_set s1_set s0_set
+  r 0 m6_set  r 1 m7_set  r 2 s4_set
+  vrsqrt_seed_loop
+  m6_get w 0  m7_get w 1  s4_get w 2
+  vrsqrt_vec_nr
+  vrsqrt_vec_nr
+  vrsqrt_vec_nr
+  vrsqrt_vec_nr
+)
+
+// Matrix transpose: `src[rows, cols] -> dst[cols, rows]` (`f64`, preserves r0..r15!)
+// Stack: `( src dst rows cols -- )`
+\word trans_inner_loop (
+  r 1 w 2
+  # 0 w 3
+  begin
+    r 3 s3_get lt
+  while
+    r 0 ld64 r 2 st64
+    r 0 # 8 add w 0
+    r 2 s4_get add w 2
+    r 3 # 1 add w 3
+  repeat
+  r 1 # 8 add w 1
+)
+
+\word mat_transpose_f64 (
+  r 0 tor  r 1 tor  r 2 tor  r 3 tor
+  s3_set  dup # 3 shl s4_set s2_set  w 1  w 0
+  begin
+    s2_get # 0 gt
+  while
+    trans_inner_loop
+    s2_get # 1 sub s2_set
+  repeat
+  fromr w 3  fromr w 2  fromr w 1  fromr w 0
+)

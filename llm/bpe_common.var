@@ -1,0 +1,225 @@
+// llm/bpe_common.var — Shared Byte-Level BPE Pre-Tokenizer, Encoder & Decoder
+//
+// Assumes `common.var` (or `math.var`) is included before this file.
+// Uses `heap + 256 .. 383` (`bp + 0 .. 127`) for BPE runtime state:
+//   bp + 0  : vocab_buf (`76,824` bytes loaded from `llm/data/bpe_vocab.bin`)
+//   bp + 8  : pair_ht_keys (`8192 * 8B`: `(left << 16) + right + 1`, `0` = empty)
+//   bp + 16 : pair_ht_vals (`8192 * 8B`: merge rank `0..1791`, token = `256 + rank`)
+//   bp + 24 : work_toks (`32 * 8B`: working token IDs for encoding 1 chunk)
+//   bp + 32 : work_len  (current working chunk token length)
+//   bp + 40 : best_rank
+//   bp + 48 : best_left
+//   bp + 56 : best_right
+//   bp + 64 : chunk_cls
+
+\word bp ( hp L {{256}} add )
+
+// Classify byte into GPT-2-style pre-tokenization categories:
+//   0 = '\n' (10), 4 = ' ' (32), 1 = letter/UTF-8, 2 = digit, 3 = punct/other
+\word bpe_cls_alnum (
+  dup # 65 lt not over # 91 lt and  if drop # 1 ; then
+  dup # 97 lt not over # 123 lt and if drop # 1 ; then
+  dup # 48 lt not over # 58 lt and  if drop # 2 ; then
+  drop # 3
+)
+
+\word bpe_char_class (
+  dup # 10 byte_eq if drop # 0 ; then
+  dup # 32 byte_eq if drop # 4 ; then
+  dup # 127 gt     if drop # 1 ; then
+  bpe_cls_alnum
+)
+
+\word bpe_chunk_cont (
+  FALSE
+  s0_get s1_get lt s0_get s2_get sub # 32 lt and if
+    drop s0_get ld8 bpe_char_class bp # 64 add ld64 byte_eq
+  then
+)
+
+\word bpe_space_lead (
+  dup # 4 byte_eq s0_get s1_get lt and if
+    s0_get ld8 bpe_char_class
+    dup # 0 gt over # 4 byte_eq not and if
+      swap drop
+      s0_get # 1 add s0_set
+    else
+      drop
+    then
+  then
+)
+
+// `( cur end -- next_cur chunk_ptr chunk_len )` (preserves r0..r15; uses s0..s2)
+\word next_bpe_chunk (
+  s1_set dup s2_set s0_set
+  s0_get ld8 bpe_char_class
+  s0_get # 1 add s0_set
+  bpe_space_lead
+  bp # 64 add st64
+  begin bpe_chunk_cont while s0_get # 1 add s0_set repeat
+  s0_get  s2_get  s0_get s2_get sub
+)
+
+// --- Fast Open-Addressed Merge Pair Hash Table (`8192` slots, mask `8191`) ---
+
+\word pair_hash_idx (
+  dup # 16 shr dup # 5 shl add xor
+  dup # 7 shr xor L {{8191}} and
+)
+
+// `( key_plus1 rank -- )` : insert into `pair_ht`
+\word pair_ht_put (
+  s1_set dup s0_set
+  pair_hash_idx s2_set
+  begin
+    bp # 8 add ld64 s2_get # 3 shl add ld64 nonzero64
+  while
+    s2_get # 1 add L {{8191}} and s2_set
+  repeat
+  s0_get bp # 8  add ld64 s2_get # 3 shl add st64
+  s1_get bp # 16 add ld64 s2_get # 3 shl add st64
+)
+
+\word pair_ht_probe (
+  bp # 8 add ld64 s2_get # 3 shl add ld64
+  dup nonzero64 not if drop FALSE ; then
+  s0_get eq64 if
+    bp # 16 add ld64 s2_get # 3 shl add ld64 s1_set
+    FALSE ;
+  then
+  s2_get # 1 add L {{8191}} and s2_set
+  TRUE
+)
+
+// `( left right -- rank_or_99999 )`
+\word pair_ht_get (
+  # 16 shl add # 1 add dup s0_set
+  pair_hash_idx s2_set
+  L {{99999}} s1_set
+  begin pair_ht_probe while repeat
+  s1_get
+)
+
+// Allocate BPE runtime buffers & load `llm/data/bpe_vocab.bin` + populate `pair_ht`
+\word bpe_build_ht_step (
+  bp ld64 # 24 add s3_get # 2 shl add
+  dup ld16 swap # 2 add ld16 # 16 shl add # 1 add
+  s3_get pair_ht_put
+  s3_get # 1 add s3_set
+)
+
+\macro bpe_alloc_bufs (
+  L {{76864}} # 3 ~ bp st64
+  L {{65536}} # 3 ~ dup bp # 8  add st64 L {{8192}} vzero
+  L {{65536}} # 3 ~ dup bp # 16 add st64 L {{8192}} vzero
+  L {{512}}   # 3 ~ bp # 24 add st64
+)
+
+\macro bpe_read_vocab_file (
+  S {bv_e - bv_s} :bv_s "llm/data/bpe_vocab.bin\0" :bv_e drop open_ro
+  dup # 0 lt if
+    S {be_e - be_s} :be_s "error: cannot open llm/data/bpe_vocab.bin\n" :be_e print_str
+    # 1 # 0 ~
+  then
+  dup bp ld64 L {{76824}} read_full drop
+  close_fd
+)
+
+\macro bpe_load_vocab (
+  bpe_alloc_bufs
+  bpe_read_vocab_file
+  # 0 s3_set
+  begin s3_get L {{1792}} lt while bpe_build_ht_step repeat
+)
+
+// --- Encode 1 pre-tokenized byte chunk `( chunk_ptr chunk_len -- work_toks n_toks )` ---
+
+\word bpe_find_best_step (
+  bp # 24 add ld64 s3_get # 3 shl add
+  dup ld64 swap # 8 add ld64
+  over over pair_ht_get
+  dup bp # 40 add ld64 lt if
+    bp # 40 add st64
+    bp # 56 add st64
+    bp # 48 add st64
+  else
+    drop drop drop
+  then
+  s3_get # 1 add s3_set
+)
+
+\word bpe_is_best_at (
+  FALSE
+  s3_get # 1 add bp # 32 add ld64 lt if
+    drop bp # 24 add ld64 s3_get # 3 shl add
+    dup ld64 bp # 48 add ld64 byte_eq
+    swap # 8 add ld64 bp # 56 add ld64 byte_eq and
+  then
+)
+
+\word bpe_apply_best_step (
+  bpe_is_best_at if
+    bp # 40 add ld64 L {{256}} add
+    bp # 24 add ld64 s4_get # 3 shl add st64
+    s4_get # 1 add s4_set
+    s3_get # 2 add s3_set ;
+  then
+  bp # 24 add ld64 dup s3_get # 3 shl add ld64
+  swap s4_get # 3 shl add st64
+  s4_get # 1 add s4_set
+  s3_get # 1 add s3_set
+)
+
+\word bpe_do_apply (
+  # 0 s3_set  # 0 s4_set
+  begin s3_get bp # 32 add ld64 lt while bpe_apply_best_step repeat
+  s4_get bp # 32 add st64
+)
+
+\word bpe_merge_pass (
+  L {{99999}} bp # 40 add st64
+  # 0 s3_set
+  begin
+    s3_get # 1 add bp # 32 add ld64 lt
+  while
+    bpe_find_best_step
+  repeat
+  bp # 40 add ld64 L {{1792}} lt if
+    bpe_do_apply TRUE
+  else
+    FALSE
+  then
+)
+
+\word bpe_init_work (
+  dup bp # 32 add st64
+  s4_set s3_set
+  # 0 s5_set
+  begin
+    s5_get s4_get lt
+  while
+    s3_get s5_get add ld8
+    bp # 24 add ld64 s5_get # 3 shl add st64
+    s5_get # 1 add s5_set
+  repeat
+)
+
+// `( chunk_ptr chunk_len -- work_toks_ptr n_toks )`
+\word bpe_encode_chunk (
+  bpe_init_work
+  begin
+    bp # 32 add ld64 # 1 gt if bpe_merge_pass else FALSE then
+  while
+  repeat
+  bp # 24 add ld64  bp # 32 add ld64
+)
+
+// --- Decode 1 BPE token ID `( tok_id -- bytes_ptr bytes_len )` ---
+
+\word bpe_decode_tok (
+  dup bp ld64 L {{11288}} add swap # 5 shl add
+  swap bp ld64 L {{7192}} add swap # 1 shl add ld16
+)
+
+// `( tok_id -- )` : print decoded token bytes directly to stdout
+\macro bpe_print_tok ( bpe_decode_tok print_str )

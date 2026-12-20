@@ -1,0 +1,695 @@
+// llm/prepare_wiki.var — Pure-Variant MediaWiki XML -> Clean Plain-Text Extractor
+//
+// Reads `llm/data/simplewiki_raw.xml` (or custom path), filters main-namespace (`<ns>0</ns>`)
+// non-redirect articles, decodes XML entities, strips MediaWiki templates `{{...}}`,
+// tables `{|...|}`, `<ref>`/`<!-- -->`/HTML tags, `[[File:...]]`/`[[Category:...]]` blocks,
+// unwraps `[[target|label]]` -> `label`, and writes clean plain-text articles to
+// `llm/data/wiki_clean.txt`.
+//
+// Registers used in main scanner:
+//   r0  : cur scan pointer
+//   r1  : buffer / span end pointer
+//   r2  : current <page> end pointer
+//   r3  : scratch pointer / match cursor
+//   r4  : scratch length / depth counter
+//   r5  : art_buf (4 MiB entity-decoded buffer)
+//   r6  : clean_buf (4 MiB markup-stripped buffer)
+//   r7  : out_buf (32 MiB buffered writer)
+//   r8  : out_len (bytes currently buffered in out_buf)
+//   r9  : out_fd
+//   r10 : title_ptr
+//   r11 : title_len
+//   r12 : write cursor inside art_buf / clean_buf
+//   r13 : articles kept count
+//   r14 : total bytes written
+//   r15 : raw mmap base
+
+\include("common.var")
+
+// --- Fast substring search within [r0 .. r1) ---
+// Needle stored as (needle_ptr, needle_len) in (s0, s1).
+// Advances r0 to start of match and returns -1, or sets r0 = r1 and returns 0.
+
+\word match_at_r0 (
+  # 0 w 4
+  # 0 # 1 sub
+  begin
+    dup if
+      r 4 s1_get lt
+    else
+      # 0
+    then
+  while
+    r 0 r 4 add ld8
+    s0_get r 4 add ld8
+    byte_eq not if
+      drop # 0
+    then
+    r 4 # 1 add w 4
+  repeat
+)
+
+\word find_sub_step (
+  s0_get ld8 w 3
+  begin
+    # 0
+    r 0 s2_get lt if
+      drop r 0 ld8 r 3 byte_eq not
+    then
+  while
+    r 0 # 1 add w 0
+  repeat
+)
+
+\word find_substr_check (
+  find_sub_step
+  r 0 s2_get lt if
+    match_at_r0 if
+      drop # 0 # 1 sub
+    else
+      r 0 # 1 add w 0
+    then
+  then
+)
+
+// ( needle_ptr needle_len -- found_flag ) : searches [r0 .. r1)
+\word find_substr (
+  s1_set s0_set
+  r 1 s1_get sub # 1 add s2_set
+  # 0
+  begin
+    dup not if r 0 s2_get lt else # 0 then
+  while
+    find_substr_check
+  repeat
+)
+
+// Prefix check at [r0 .. r1): `( needle_ptr needle_len -- flag )`
+\word starts_with_r0 (
+  s1_set s0_set
+  # 0
+  r 0 s1_get add r 1 gt not if
+    drop match_at_r0
+  then
+)
+
+// Case-insensitive ASCII prefix check at [r0 .. r1) against lowercase needle:
+\word to_lower_b (
+  dup # 65 lt not over # 91 lt and if # 32 add then
+)
+
+\word imatch_at_r0 (
+  # 0 w 4
+  # 0 # 1 sub
+  begin
+    dup if r 4 s1_get lt else # 0 then
+  while
+    r 0 r 4 add ld8 to_lower_b
+    s0_get r 4 add ld8
+    byte_eq not if drop # 0 then
+    r 4 # 1 add w 4
+  repeat
+)
+
+\word istarts_with_r0 (
+  s1_set s0_set
+  # 0
+  r 0 s1_get add r 1 gt not if
+    drop imatch_at_r0
+  then
+)
+
+// --- Pass 1: XML Entity Decoder `[r0 .. r1)` -> `r5` (`r12` = write cursor) ---
+
+\word emit_art_b (
+  r 12 st8
+  r 12 # 1 add w 12
+)
+
+\word skip_unk_cond (
+  FALSE
+  r 0 r 1 lt s3_get # 10 lt and if
+    drop r 0 ld8 dup # ';' byte_eq if
+      drop r 0 # 1 add w 0 FALSE
+    else
+      # 32 gt
+    then
+  then
+)
+
+\word skip_unknown_entity (
+  r 0 # 1 add w 0
+  # 0 s3_set
+  begin
+    skip_unk_cond
+  while
+    r 0 # 1 add w 0
+    s3_get # 1 add s3_set
+  repeat
+)
+
+\word decode_amp_2 (
+  S 4 "&gt;" starts_with_r0 if
+    # '>' emit_art_b  r 0 # 4 add w 0 ;
+  then
+  S 6 "&apos;" starts_with_r0 if
+    # 39 emit_art_b   r 0 # 6 add w 0 ;
+  then
+  S 6 "&nbsp;" starts_with_r0 if
+    # 32 emit_art_b   r 0 # 6 add w 0 ;
+  then
+  skip_unknown_entity
+)
+
+\word decode_amp (
+  S 5 "&amp;" starts_with_r0 if
+    # '&' emit_art_b  r 0 # 5 add w 0 ;
+  then
+  S 6 "&quot;" starts_with_r0 if
+    # '"' emit_art_b  r 0 # 6 add w 0 ;
+  then
+  S 4 "&lt;" starts_with_r0 if
+    # '<' emit_art_b  r 0 # 4 add w 0 ;
+  then
+  decode_amp_2
+)
+
+\word decode_entities_step (
+  r 0 ld8
+  dup # '&' byte_eq if
+    drop decode_amp
+  else
+    dup # 13 byte_eq if drop else emit_art_b then
+    r 0 # 1 add w 0
+  then
+)
+
+\word decode_entities_pass (
+  r 5 w 12
+  r 5 L {{4194200}} add s4_set
+  begin
+    r 0 r 1 lt r 12 s4_get lt and
+  while
+    decode_entities_step
+  repeat
+)
+
+// --- Pass 2: MediaWiki Markup Stripper `[r0 .. r1)` -> `r6` (`r12` = write cursor) ---
+
+\word emit_clean_b (
+  r 12 st8
+  r 12 # 1 add w 12
+)
+
+\word peek2 (
+  r 0 ld8 # 8 shl r 0 # 1 add ld8 add
+)
+
+\word depth_step2 (
+  s3_get add s3_set
+  r 0 # 2 add w 0
+)
+
+\word skip_braces_step (
+  r 0 # 1 add r 1 lt if
+    peek2 dup L {{0x7b7b}} byte_eq if drop # 1 depth_step2 ; then
+    L {{0x7d7d}} byte_eq if TRUE depth_step2 ; then
+  then
+  r 0 # 1 add w 0
+)
+
+\word skip_templates (
+  # 1 s3_set
+  r 0 # 2 add w 0
+  begin r 0 r 1 lt s3_get # 0 gt and while skip_braces_step repeat
+)
+
+\word skip_table_step (
+  r 0 # 1 add r 1 lt if
+    peek2 dup L {{0x7b7c}} byte_eq if drop # 1 depth_step2 ; then
+    L {{0x7c7d}} byte_eq if TRUE depth_step2 ; then
+  then
+  r 0 # 1 add w 0
+)
+
+\word skip_table (
+  # 1 s3_set
+  r 0 # 2 add w 0
+  begin r 0 r 1 lt s3_get # 0 gt and while skip_table_step repeat
+)
+
+\word skip_brackets_step (
+  r 0 # 1 add r 1 lt if
+    peek2 dup L {{0x5b5b}} byte_eq if drop # 1 depth_step2 ; then
+    L {{0x5d5d}} byte_eq if TRUE depth_step2 ; then
+  then
+  r 0 # 1 add w 0
+)
+
+\word skip_nested_wikilink (
+  # 1 s3_set
+  begin r 0 r 1 lt s3_get # 0 gt and while skip_brackets_step repeat
+)
+
+\word is_skipped_ns_2 (
+  S 9 "category:" istarts_with_r0 if TRUE ; then
+  S 6 "media:" istarts_with_r0
+)
+
+\word is_skipped_link_ns (
+  S 5 "file:" istarts_with_r0 if TRUE ; then
+  S 6 "image:" istarts_with_r0 if TRUE ; then
+  is_skipped_ns_2
+)
+
+\word unwrap_wl_scan (
+  r 0 s3_set
+  begin
+    FALSE
+    r 0 # 1 add r 1 lt if
+      drop peek2 L {{0x5d5d}} byte_eq not
+    then
+  while
+    r 0 ld8 # '|' byte_eq if r 0 # 1 add s3_set then
+    r 0 # 1 add w 0
+  repeat
+)
+
+\word unwrap_wl_copy (
+  s3_get w 3
+  begin
+    r 3 r 0 lt
+  while
+    r 3 ld8 dup # 10 byte_eq not if emit_clean_b else drop then
+    r 3 # 1 add w 3
+  repeat
+)
+
+\word unwrap_wl_emit (
+  r 0 s3_get sub dup # 200 lt swap # 0 gt and if
+    unwrap_wl_copy
+  then
+  r 0 # 1 add r 1 lt if r 0 # 2 add w 0 else r 1 w 0 then
+)
+
+\word handle_wikilink (
+  r 0 # 2 add w 0
+  is_skipped_link_ns if
+    skip_nested_wikilink
+  else
+    unwrap_wl_scan
+    unwrap_wl_emit
+  then
+)
+
+\word is_url_cont (
+  r 0 ld8 dup # ']' byte_eq if drop FALSE ; then
+  # 32 gt
+)
+
+\word extlink_skip_url (
+  r 0 # 1 add w 0
+  begin
+    FALSE
+    r 0 r 1 lt if drop is_url_cont then
+  while
+    r 0 # 1 add w 0
+  repeat
+)
+
+\word is_lbl_cont (
+  r 0 ld8 dup # ']' byte_eq if drop FALSE ; then
+  # 10 byte_eq not
+)
+
+\word extlink_emit_lbl (
+  r 0 # 1 add w 0
+  begin
+    FALSE
+    r 0 r 1 lt if drop is_lbl_cont then
+  while
+    r 0 ld8 emit_clean_b
+    r 0 # 1 add w 0
+  repeat
+)
+
+\word handle_extlink (
+  extlink_skip_url
+  r 0 r 1 lt if
+    r 0 ld8 # 32 byte_eq if extlink_emit_lbl then
+    r 0 r 1 lt if
+      r 0 ld8 # ']' byte_eq if r 0 # 1 add w 0 then
+    then
+  then
+)
+
+\word not_gt_at_r0 (
+  FALSE
+  r 0 r 1 lt if drop r 0 ld8 # '>' byte_eq not then
+)
+
+\word skip_to_gt (
+  r 0 L {{2000}} add s3_set
+  begin
+    not_gt_at_r0 r 0 s3_get lt and
+  while
+    r 0 # 1 add w 0
+  repeat
+  r 0 r 1 lt if r 0 # 1 add w 0 then
+)
+
+\word handle_ref_scan (
+  r 0 # 4 add w 0
+  # 0 s3_set
+  begin
+    not_gt_at_r0
+  while
+    r 0 ld8 # '/' byte_eq if # 1 s3_set then
+    r 0 # 1 add w 0
+  repeat
+  r 0 r 1 lt if r 0 # 1 add w 0 then
+)
+
+\word handle_ref_tag (
+  handle_ref_scan
+  s3_get # 1 lt if
+    S 6 "</ref>" find_substr if r 0 # 6 add w 0 then
+  then
+)
+
+\word handle_angle_2 (
+  S 8 "<gallery" istarts_with_r0 if
+    S 10 "</gallery>" find_substr if r 0 # 10 add w 0 then ;
+  then
+  S 5 "<math" istarts_with_r0 if
+    S 7 "</math>" find_substr if r 0 # 7 add w 0 then ;
+  then
+  skip_to_gt
+)
+
+\word handle_angle_tag (
+  S 4 "<!--" starts_with_r0 if
+    r 0 # 4 add w 0
+    S 3 "-->" find_substr if r 0 # 3 add w 0 then ;
+  then
+  S 4 "<ref" istarts_with_r0 if
+    handle_ref_tag ;
+  then
+  handle_angle_2
+)
+
+\word try_brace_2 (
+  peek2 dup L {{0x7b7b}} byte_eq if drop drop skip_templates TRUE ; then
+  L {{0x7b7c}} byte_eq if drop skip_table TRUE ; then
+  FALSE
+)
+
+\word try_brace (
+  dup # '{' byte_eq if
+    r 0 # 1 add r 1 lt if try_brace_2 ; then
+  then
+  FALSE
+)
+
+\word try_extlink_http (
+  r 0 # 1 add w 0
+  S 4 "http" istarts_with_r0 if
+    r 0 # 1 sub w 0 handle_extlink TRUE ;
+  then
+  r 0 # 1 sub w 0
+  FALSE
+)
+
+\word try_bracket (
+  dup # '[' byte_eq if
+    r 0 # 1 add r 1 lt if
+      r 0 # 1 add ld8 # '[' byte_eq if drop handle_wikilink TRUE ; then
+      try_extlink_http if drop TRUE ; then
+    then
+  then
+  FALSE
+)
+
+\word skip_bold_ital (
+  r 0 # 2 add w 0
+  r 0 r 1 lt if
+    r 0 ld8 # 39 byte_eq if r 0 # 1 add w 0 then
+  then
+)
+
+\word try_quotes (
+  dup # 39 byte_eq if
+    r 0 # 1 add r 1 lt if
+      r 0 # 1 add ld8 # 39 byte_eq if drop skip_bold_ital TRUE ; then
+    then
+  then
+  FALSE
+)
+
+\word is_tag_ch1 (
+  to_lower_b
+  dup # 97 lt not over # 123 lt and if drop TRUE ; then
+  dup # '/' byte_eq if drop TRUE ; then
+  # '!' byte_eq
+)
+
+\word try_angle (
+  dup # '<' byte_eq if
+    r 0 # 1 add r 1 lt if
+      r 0 # 1 add ld8 is_tag_ch1 if drop handle_angle_tag TRUE ; then
+    then
+  then
+  FALSE
+)
+
+\word clean_markup_step (
+  r 0 ld8
+  try_brace   if ; then
+  try_bracket if ; then
+  try_angle   if ; then
+  try_quotes  if ; then
+  emit_clean_b
+  r 0 # 1 add w 0
+)
+
+\word clean_markup_pass (
+  r 6 w 12
+  r 6 L {{4194200}} add s4_set
+  begin
+    r 0 r 1 lt r 12 s4_get lt and
+  while
+    clean_markup_step
+  repeat
+)
+
+// --- Pass 3: Normalize blank lines & drop junk lines (`Category:`, empty bullets `* `, `==` empty) ---
+// Writes from `r6 [0..len)` back into `r5` (`r12` = write cursor), collapsing >2 consecutive `\n`
+// and multiple consecutive spaces!
+
+\word norm_ws_non_nl (
+  dup # 33 lt if
+    drop
+    s2_get # 1 lt if # 32 emit_art_b # 1 s2_set then
+  else
+    emit_art_b
+    # 0 s2_set
+    # 0 s3_set
+  then
+)
+
+\word normalize_ws_step (
+  r 0 ld8
+  dup # 10 byte_eq if
+    s3_get # 2 lt if emit_art_b s3_get # 1 add s3_set else drop then
+    # 1 s2_set
+  else
+    norm_ws_non_nl
+  then
+  r 0 # 1 add w 0
+)
+
+\word normalize_ws_pass (
+  r 5 w 12
+  # 1 s2_set   // prev_was_space = 1 (trims leading spaces)
+  # 2 s3_set   // consec_nl = 2 (trims leading blank lines)
+  begin
+    r 0 r 1 lt
+  while
+    normalize_ws_step
+  repeat
+)
+
+// --- Output Buffering (`r7` = 32 MiB buffer, `r8` = len, `r9` = out_fd) ---
+
+\word flush_out_buf (
+  r 8 # 0 gt if
+    r 9 r 7 r 8 write_full
+    r 14 r 8 add w 14
+    # 0 w 8
+  then
+)
+
+// ( src len -- ) : append to `out_buf`, flushing if > 30 MiB (uses r3, r4; safe across write_full)
+\word append_out (
+  w 4 w 3
+  r 8 r 4 add L {{31457280}} gt if
+    flush_out_buf
+  then
+  r 4 # 0 gt if
+    r 3 r 7 r 8 add r 4 # 0 v
+    r 8 r 4 add w 8
+  then
+)
+
+// --- Per-Page Processor (`[page_start .. page_end)` in `[s5 .. r2)`) ---
+
+\word log_wiki_progress (
+  S {p1e - p1s} :p1s "[wiki] articles=" :p1e print_str
+  r 13 print_i64
+  S {p2e - p2s} :p2s " clean_MB=" :p2e print_str
+  r 14 r 8 add L {{1048576}} udiv64 print_i64
+  print_nl
+)
+
+\word emit_article_hdr (
+  S {h1e - h1s} :h1s "# " :h1e append_out
+  r 10 r 11 append_out
+  S {h2e - h2s} :h2s "\n\n" :h2e append_out
+)
+
+\word emit_article_out (
+  emit_article_hdr
+  r 5 r 12 r 5 sub append_out
+  S {h3e - h3s} :h3s "\n\n" :h3e append_out
+  r 13 # 1 add w 13
+  r 13 L {{25000}} umod64 # 1 lt if log_wiki_progress then
+)
+
+\word skip_lead_ws (
+  begin
+    FALSE
+    r 0 r 1 lt if drop r 0 ld8 # 33 lt then
+  while
+    r 0 # 1 add w 0
+  repeat
+)
+
+\word process_text_span (
+  decode_entities_pass
+  r 5 w 0  r 12 w 1
+  skip_lead_ws
+  S 9 "#redirect" istarts_with_r0 not if
+    clean_markup_pass
+    r 6 w 0  r 12 w 1
+    normalize_ws_pass
+    r 12 r 5 sub # 200 lt not if emit_article_out then
+  then
+)
+
+\word extract_text_body (
+  s6_get w 0  r 2 w 1
+  S 5 "<text" find_substr if
+    r 0 # 5 add w 0
+    skip_to_gt
+    r 0 s5_set
+    S 7 "</text>" find_substr if
+      r 0 w 1  s5_get w 0
+      r 0 r 1 lt if process_text_span then
+    then
+  then
+)
+
+\word extract_title_and_text (
+  s6_get w 0  r 2 w 1
+  S 7 "<title>" find_substr if
+    r 0 # 7 add w 10
+    r 10 w 0
+    S 8 "</title>" find_substr if
+      r 0 r 10 sub w 11
+      extract_text_body
+    then
+  then
+)
+
+\word process_page (
+  s6_get w 0  r 2 w 1
+  S 10 "<ns>0</ns>" find_substr if
+    s6_get w 0  r 2 w 1
+    S 9 "<redirect" find_substr not if
+      extract_title_and_text
+    then
+  then
+)
+
+// --- Main Entry Point ---
+clock_ms hp # 80 add st64
+
+S {in_e - in_s} :in_s "llm/data/simplewiki_raw.xml\0" :in_e drop open_ro
+dup # 0 lt if
+  S {er_e - er_s} :er_s "error: cannot open llm/data/simplewiki_raw.xml\n" :er_e print_str
+  # 1 # 0 ~
+then
+w 3
+r 3 file_size_fd w 4
+
+S {m1_e - m1s} :m1s "[wiki] loading raw XML bytes=" :m1_e print_str
+r 4 print_i64 print_nl
+
+// Allocate raw XML buffer + 4 MiB art_buf + 4 MiB clean_buf + 32 MiB out_buf
+r 4 # 64 add # 3 ~ w 15
+L {{4194304}}  # 3 ~ w 5
+L {{4194304}}  # 3 ~ w 6
+L {{33554432}} # 3 ~ w 7
+# 0 w 8
+# 0 w 13
+# 0 w 14
+
+r 3 r 15 r 4 read_full w 4
+r 3 close_fd
+
+S {out_e - out_s} :out_s "llm/data/wiki_clean.txt\0" :out_e drop open_wo w 9
+
+// Scan all `<page> ... </page>` blocks across `[r15 .. r15 + r4)`
+r 15 w 0
+r 15 r 4 add hp # 88 add st64
+
+\word scan_found_page (
+  r 0 # 6 add s6_set
+  s6_get w 0
+  S 7 "</page>" find_substr if
+    r 0 w 2
+    r 2 # 7 add hp # 96 add st64
+    process_page
+    hp # 96 add ld64 w 0
+    TRUE
+  else
+    FALSE
+  then
+)
+
+\word scan_next_page (
+  hp # 88 add ld64 w 1
+  S 6 "<page>" find_substr if
+    scan_found_page
+  else
+    FALSE
+  then
+)
+
+begin
+  scan_next_page
+while
+repeat
+
+flush_out_buf
+r 9 close_fd
+
+S {d1_e - d1_s} :d1_s "[wiki] done! articles=" :d1_e print_str
+r 13 print_i64
+S {d2_e - d2_s} :d2_s " clean_bytes=" :d2_e print_str
+r 14 print_i64
+S {d3_e - d3_s} :d3_s " elapsed_ms=" :d3_e print_str
+clock_ms hp # 80 add ld64 sub print_i64
+print_nl
+;
+

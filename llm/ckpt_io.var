@@ -1,0 +1,43 @@
+// llm/ckpt_io.var — Binary Checkpoint Loader (`"VARLLM01"`, shared by `optim.var` & `generate.var`)
+//
+// Assumes `math.var` and `model.var` are included before this file.
+
+j {->ck_hooks}
+:fn_op hp L {{1600}} add ;
+:ck_hooks
+  $ # {$ - 1 - fn_op} - # 'G' k
+\macro op ( G )
+
+\word ckpt_check_hdr (
+  r 4  op # 192 add  # 64 read_full # 64 byte_eq not if FALSE ; then
+  op # 192 add ld64 L {{0x5641524c4c4d3031}} eq64 not if FALSE ; then
+  op # 232 add ld64 mp # 88 add ld64 eq64
+)
+
+\word ckpt_restore_hdr (
+  op # 200 add ld64 op # 40  add st64
+  op # 208 add ld64 op # 128 add st64
+  op # 216 add ld64 op # 96  add st64
+  op # 224 add ld64 op # 104 add st64
+  op # 240 add ld64 hp # 192 add st64
+)
+
+\word ckpt_read_arrays (
+  mp # 88 add ld64 # 3 shl w 5
+  r 4  mp # 104 add ld64  r 5 read_full drop
+  op ld64 nonzero64 if
+    r 4  op ld64          r 5 read_full drop
+    r 4  op # 8 add ld64  r 5 read_full drop
+  then
+)
+
+// `( cstr_path -- loaded_flag )` : loads `params` (and `adam_m, adam_v` if allocated!)
+\word ckpt_load (
+  open_ro dup # 0 lt if drop FALSE ; then
+  w 4
+  ckpt_check_hdr not if r 4 close_fd FALSE ; then
+  ckpt_restore_hdr
+  ckpt_read_arrays
+  r 4 close_fd
+  TRUE
+)

@@ -1,0 +1,211 @@
+// llm/model_bwd.var — Analytic Backward Pass for Variant Llama Transformer
+//
+// Assumes `math.var` and `model.var` are included before this file.
+
+\word rmsnorm_bwd_row (
+  r 0 r 2 r 8 r 6 vmul
+  r 5 r 8 r 5 r 6 vadd
+  r 0 r 1 r 8 r 6 vmul
+  r 8 r 2 r 6 vdot_val mp # 136 add ld64 fmul f64_neg
+  r 2 r 8 r 6 vaxpy_s
+  r 3 ld64 r 8 dup r 6 vscale_s
+  r 4 r 8 r 4 r 6 vadd
+  r 0 r 7 add w 0
+  r 2 r 7 add w 2
+  r 3 # 8 add w 3
+  r 4 r 7 add w 4
+)
+
+\word rmsnorm_bwd (
+  w 5 w 4 w 3 w 2 w 1 w 0
+  mp # 16 add ld64 dup w 6 # 3 shl w 7
+  mp # 208 add ld64 w 8
+  # 0 w 9
+  begin
+    r 9 mp # 64 add ld64 lt
+  while
+    rmsnorm_bwd_row
+    r 9 # 1 add w 9
+  repeat
+)
+
+\word causal_softmax_bwd_row (
+  r 0 # 1 add w 3
+  r 1 r 2 r 3 vdot_val f64_neg w 6
+  r 1 r 2 r 4 r 3 vmul
+  r 6 r 1 r 4 r 3 vaxpy_s
+  r 5 r 3 sub dup # 0 gt if
+    r 4 r 3 # 3 shl add swap vzero
+  else
+    drop
+  then
+  r 1 r 8 add w 1
+  r 2 r 8 add w 2
+  r 4 r 8 add w 4
+)
+
+\word causal_softmax_bwd (
+  w 4 w 2 w 1
+  mp # 56 add ld64 dup w 5 # 3 shl w 8
+  # 0 w 0
+  begin
+    r 0 r 5 lt
+  while
+    causal_softmax_bwd_row
+    r 0 # 1 add w 0
+  repeat
+)
+
+\word att_bwd_head_p1 (
+  att_head_offsets
+  wp # 120 add ld64 r 14 add  mp # 240 add ld64  r 12 r 13 mat_transpose_f64
+  mp # 192 add ld64 r 14 add  mp # 240 add ld64  mp # 232 add ld64  r 12 r 12 r 13 mm_set
+)
+
+\word att_bwd_head_p2 (
+  wp # 128 add ld64 wp # 48 add ld64 add  mp # 240 add ld64  r 12 r 12 mat_transpose_f64
+  mp # 240 add ld64  mp # 192 add ld64 r 14 add  ap # 152 add ld64 r 14 add  r 12 r 13 r 12 mm_set
+  wp # 128 add ld64 wp # 48 add ld64 add  mp # 232 add ld64  mp # 240 add ld64  causal_softmax_bwd
+  mp # 144 add ld64  mp # 240 add ld64  mp # 232 add ld64  r 15 vscale_s
+)
+
+\word att_bwd_head_p3 (
+  mp # 232 add ld64  wp # 112 add ld64 r 14 add  ap # 136 add ld64 r 14 add  r 12 r 13 r 12 mm_set
+  mp # 232 add ld64  mp # 240 add ld64  r 12 r 12 mat_transpose_f64
+  mp # 240 add ld64  wp # 104 add ld64 r 14 add  ap # 144 add ld64 r 14 add  r 12 r 13 r 12 mm_set
+)
+
+\macro linear_bwd_dw (
+  wp        ld64    mp # 184 add ld64  wp # 40 add ld64  wp # 56 add ld64  mat_transpose_f64
+  mp # 184 add ld64 wp # 16 add ld64   wp # 32 add ld64
+  wp # 56 add ld64  wp # 48 add ld64   wp # 40 add ld64  mm_acc
+)
+
+\word linear_bwd_set (
+  wp # 8  add ld64  mp # 184 add ld64  wp # 56 add ld64  wp # 48 add ld64  mat_transpose_f64
+  wp # 16 add ld64  mp # 184 add ld64  wp # 24 add ld64
+  wp # 40 add ld64  wp # 56 add ld64  wp # 48 add ld64  mm_set
+  linear_bwd_dw
+)
+
+\word linear_bwd_acc (
+  wp # 8  add ld64  mp # 184 add ld64  wp # 56 add ld64  wp # 48 add ld64  mat_transpose_f64
+  wp # 16 add ld64  mp # 184 add ld64  wp # 24 add ld64
+  wp # 40 add ld64  wp # 56 add ld64  wp # 48 add ld64  mm_acc
+  linear_bwd_dw
+)
+
+\word set_lin_args (
+  wp # 56 add st64  wp # 48 add st64  wp # 40 add st64
+  wp # 32 add st64  wp # 24 add st64  wp # 16 add st64
+  wp # 8  add st64  wp        st64
+)
+
+\word bwd_mlp_1 (
+  mp # 64 add ld64 w 12  mp # 16 add ld64 w 13  mp # 40 add ld64 w 14
+  r 12 r 14 imul64 w 15
+  wp # 216 add ld64  dup  mp # 192 add ld64  r 15 vmul
+  mp # 192 add ld64  wp # 192 add ld64  ap # 120 add ld64  mp # 200 add ld64  wp # 200 add ld64
+  r 12 r 13 r 14 set_lin_args linear_bwd_set
+  mp # 200 add ld64  wp # 216 add ld64  mp # 192 add ld64  r 15 vmul
+  \f64(2.0) mp # 192 add ld64 dup r 15 vscale_s
+)
+
+\word bwd_mlp_2 (
+  wp # 208 add ld64  wp # 176 add ld64  mp # 192 add ld64  ap # 128 add ld64  wp # 184 add ld64
+  r 12 r 14 r 13 set_lin_args linear_bwd_set
+  ap # 128 add ld64  wp # 160 add ld64  wp # 144 add ld64  wp # 152 add ld64
+  ap # 120 add ld64  wp # 168 add ld64  rmsnorm_bwd
+)
+
+\word backward_layer_heads (
+  wp # 136 add ld64  ap # 224 add ld64  ap # 120 add ld64  ap # 128 add ld64  ap # 232 add ld64
+  mp # 64 add ld64  mp # 16 add ld64  dup  set_lin_args linear_bwd_set
+  ap # 128 add ld64  mp # 192 add ld64  # 0 permute_heads
+  mp # 48 add ld64 mp # 24 add ld64 imul64 wp # 56 add st64
+  # 0 w 11
+  begin
+    r 11 wp # 56 add ld64 lt
+  while
+    att_bwd_head_p1  att_bwd_head_p2  att_bwd_head_p3
+    r 11 # 1 add w 11
+  repeat
+)
+
+\word bwd_qkv_unpack (
+  ap # 136 add ld64 # 1 rope_bhtd_inplace
+  ap # 144 add ld64 # 1 rope_bhtd_inplace
+  ap # 136 add ld64  mp # 192 add ld64  # 1 permute_heads
+  ap # 144 add ld64  mp # 200 add ld64  # 1 permute_heads
+  ap # 152 add ld64  mp # 208 add ld64  # 1 permute_heads
+)
+
+\word bwd_qkv_proj1 (
+  wp # 96 add ld64  ap # 176 add ld64  mp # 192 add ld64  ap # 128 add ld64  ap # 184 add ld64
+  mp # 64 add ld64  mp # 16 add ld64  dup  set_lin_args linear_bwd_set
+  wp # 96 add ld64  ap # 192 add ld64  mp # 200 add ld64  ap # 128 add ld64  ap # 200 add ld64
+  mp # 64 add ld64  mp # 16 add ld64  dup  set_lin_args linear_bwd_acc
+)
+
+\word bwd_qkv_proj2 (
+  wp # 96 add ld64  ap # 208 add ld64  mp # 208 add ld64  ap # 128 add ld64  ap # 216 add ld64
+  mp # 64 add ld64  mp # 16 add ld64  dup  set_lin_args linear_bwd_acc
+  ap # 128 add ld64  ap # 160 add ld64  wp # 80 add ld64  wp # 88 add ld64
+  ap # 120 add ld64  ap # 168 add ld64  rmsnorm_bwd
+)
+
+\macro backward_one_layer (
+  set_layer_ptrs
+  bwd_mlp_1  bwd_mlp_2
+  backward_layer_heads
+  bwd_qkv_unpack  bwd_qkv_proj1  bwd_qkv_proj2
+)
+
+\word embed_bwd_scatter (
+  mp # 16 add ld64 dup w 1 # 3 shl w 2
+  mp # 160 add ld64 w 3
+  mp # 112 add ld64 w 4
+  ap # 120 add ld64 w 5
+  # 0 w 0
+  begin
+    r 0 mp # 64 add ld64 lt
+  while
+    r 3 r 0 # 1 shl add ld16 r 2 imul64 r 4 add
+    dup  r 5 r 0 r 2 imul64 add  rot  r 1 vadd
+    r 0 # 1 add w 0
+  repeat
+)
+
+\word bwd_lm_head (
+  mp # 112 add ld64  mp # 88 add ld64  vzero
+  mp # 224 add ld64  mp # 104 add ld64  ap # 128 add ld64
+  mp # 64 add ld64   mp # 16 add ld64   mp        ld64  mm_set
+  mp # 224 add ld64  mp # 184 add ld64  mp # 64 add ld64  mp ld64  mat_transpose_f64
+  mp # 184 add ld64  ap # 112 add ld64  mp # 112 add ld64
+  mp        ld64     mp # 16 add ld64   mp # 64 add ld64  mm_acc
+)
+
+\word bwd_final_rms (
+  ap # 120 add ld64  mp # 64 add ld64 mp # 16 add ld64 imul64  vzero
+  mp # 88 add ld64 mp # 16 add ld64 sub # 3 shl w 1
+  ap # 128 add ld64
+  mp # 104 add ld64 r 1 add
+  ap # 96  add ld64
+  ap # 104 add ld64
+  ap # 120 add ld64
+  mp # 112 add ld64 r 1 add
+  rmsnorm_bwd
+)
+
+\macro model_backward (
+  bwd_lm_head
+  bwd_final_rms
+  mp # 8 add ld64 wp # 72 add st64
+  begin
+    wp # 72 add ld64 # 0 gt
+  while
+    wp # 72 add ld64 # 1 sub dup wp # 72 add st64
+    backward_one_layer
+  repeat
+  embed_bwd_scatter
+)

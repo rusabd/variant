@@ -1,0 +1,242 @@
+// llm/tokenize.var — Pure-Variant Full-Corpus BPE Tokenizer & Train/Val Splitter
+//
+// Encodes all 328.4 MB of `llm/data/wiki_clean.txt` into 16-bit BPE token IDs
+// (`0..2047`) using `llm/data/bpe_vocab.bin` + a 262,144-slot direct-mapped
+// word cache (`16 MiB`), verifies exact byte-for-byte round-trip decoding on the
+// first 512 tokens, and writes:
+//   - `llm/data/train_tokens.bin` (first 98% of tokens, contiguous `u16`)
+//   - `llm/data/val_tokens.bin`   (final  2% of tokens, contiguous `u16`)
+//
+// Registers:
+//   r8  : raw text base (`wiki_clean.txt`)
+//   r9  : raw text end
+//   r10 : current scan cursor in raw text
+//   r11 : `out_toks` base (`u16` array)
+//   r12 : `total_toks` emitted
+//   r13 : `cache_base` (`262,144 * 64B = 16 MiB`)
+//   r14 : cache hits counter
+//   r15 : cache misses counter
+
+\include("common.var")
+\include("bpe_common.var")
+
+\word kp ( hp L {{640}} add )
+
+// `kp + 0`: chunk_ptr, `kp + 8`: chunk_len, `kp + 16`: hash_tag, `kp + 24`: cslot_ptr
+
+\word tok_hash_loop (
+  # 0 w 2
+  begin
+    r 2 r 1 lt
+  while
+    dup # 5 shl add r 0 r 2 add ld8 xor
+    r 2 # 1 add w 2
+  repeat
+)
+
+\word tok_hash_chunk (
+  kp # 8 add ld64 dup w 1 L {{2654435761}} add
+  kp ld64 w 0
+  tok_hash_loop
+  dup # 17 shr xor
+  dup L {{0x7fffffffffffffff}} and L {{0x8000000000000000}} add kp # 16 add st64
+  L {{262143}} and # 6 shl r 13 add kp # 24 add st64
+)
+
+\word mem_eq_r0_r3_r1 (
+  # 0 w 2
+  begin
+    r 2 r 1 lt
+  while
+    r 0 r 2 add ld8  r 3 r 2 add ld8  byte_eq not if FALSE ; then
+    r 2 # 1 add w 2
+  repeat
+  TRUE
+)
+
+\word cache_bytes_eq (
+  kp ld64 w 0
+  kp # 8 add ld64 w 1
+  kp # 24 add ld64 # 16 add w 3
+  mem_eq_r0_r3_r1
+)
+
+\word cache_is_hit (
+  kp # 24 add ld64 w 4
+  FALSE
+  r 4 ld64 kp # 16 add ld64 eq64 if
+    r 4 # 8 add ld64 kp # 8 add ld64 byte_eq if
+      drop cache_bytes_eq
+    then
+  then
+)
+
+\word emit_from_cache (
+  kp # 24 add ld64 w 4
+  r 4 # 48 add ld16 w 1
+  r 4 # 50 add w 3
+  r 11 r 12 # 1 shl add w 5
+  r 3  r 5  r 1 # 1 shl  # 0 v
+  r 12 r 1 add w 12
+  r 14 # 1 add w 14
+)
+
+\word fill_cache_slot (
+  kp # 24 add ld64 w 4
+  kp # 16 add ld64 r 4 st64
+  kp # 8  add ld64 r 4 # 8 add st64
+  kp ld64  r 4 # 16 add  kp # 8 add ld64  # 0 v
+  r 6 r 4 # 48 add st16
+  r 5  r 4 # 50 add  r 6 # 1 shl  # 0 v
+)
+
+\word emit_work_and_fill_cache (
+  w 6 w 7
+  r 11 r 12 # 1 shl add w 5
+  # 0 w 2
+  begin
+    r 2 r 6 lt
+  while
+    r 7 r 2 # 3 shl add ld64
+    r 5 r 2 # 1 shl add st16
+    r 2 # 1 add w 2
+  repeat
+  r 6 # 8 lt if fill_cache_slot then
+  r 12 r 6 add w 12
+  r 15 # 1 add w 15
+)
+
+\word encode_multibyte_chunk (
+  tok_hash_chunk
+  cache_is_hit if
+    emit_from_cache
+  else
+    kp ld64 kp # 8 add ld64 bpe_encode_chunk
+    emit_work_and_fill_cache
+  then
+)
+
+\word log_tok_progress (
+  S {tp1e - tp1s} :tp1s "[tokenize] MB=" :tp1e print_str
+  r 10 r 8 sub L {{1048576}} udiv64 print_i64
+  S {tp2e - tp2s} :tp2s " tokens=" :tp2e print_str
+  r 12 print_i64
+  S {tp3e - tp3s} :tp3s " hits=" :tp3e print_str
+  r 14 print_i64
+  S {tp4e - tp4s} :tp4s " misses=" :tp4e print_str
+  r 15 print_i64 print_nl
+)
+
+\word check_tok_log (
+  kp # 32 add ld64 # 1 add dup kp # 32 add st64
+  L {{5000000}} umod64 # 1 lt if log_tok_progress then
+)
+
+\word encode_next_chunk (
+  r 10 r 9 next_bpe_chunk
+  dup kp # 8 add st64
+  swap kp st64
+  swap w 10
+  # 1 byte_eq if
+    kp ld64 ld8  r 11 r 12 # 1 shl add  st16
+    r 12 # 1 add w 12
+  else
+    encode_multibyte_chunk
+  then
+  check_tok_log
+)
+
+// --- Verify Round-Trip Decoding of First 512 Tokens Against `r8` ---
+
+\word rt_decode_512 (
+  L {{32768}} # 3 ~ w 4
+  # 0 w 5  # 0 w 2
+  begin
+    r 2 L {{512}} lt r 2 r 12 lt and
+  while
+    r 11 r 2 # 1 shl add ld16 bpe_decode_tok
+    w 1 w 0
+    r 0  r 4 r 5 add  r 1 # 0 v
+    r 5 r 1 add w 5
+    r 2 # 1 add w 2
+  repeat
+)
+
+\word rt_cmp_bytes (
+  r 4 w 0  r 8 w 3  r 5 w 1
+  mem_eq_r0_r3_r1
+)
+
+\macro verify_roundtrip (
+  rt_decode_512
+  rt_cmp_bytes if
+    S {rt_ok_e - rt_ok_s} :rt_ok_s "[tokenize] 512-token round-trip decode check: PASS (" :rt_ok_e print_str
+    r 5 print_i64
+    S {rt_b_e - rt_b_s} :rt_b_s " bytes exact)\n" :rt_b_e print_str
+  else
+    S {rt_er_e - rt_er_s} :rt_er_s "error: round-trip BPE decode mismatch!\n" :rt_er_e print_str
+    # 1 # 0 ~
+  then
+)
+
+// --- Main Entry Point ---
+clock_ms hp # 80 add st64
+
+bpe_load_vocab
+
+S {in_e - in_s} :in_s "llm/data/wiki_clean.txt\0" :in_e drop open_ro
+dup # 0 lt if
+  S {ie_e - ie_s} :ie_s "error: cannot open llm/data/wiki_clean.txt\n" :ie_e print_str
+  # 1 # 0 ~
+then
+w 3
+r 3 file_size_fd w 4
+
+S {ld1e - ld1s} :ld1s "[tokenize] reading wiki_clean.txt bytes=" :ld1e print_str
+r 4 print_i64 print_nl
+
+r 4 # 64 add # 3 ~ w 8
+r 3 r 8 r 4 read_full w 4
+r 3 close_fd
+r 8 r 4 add w 9
+r 8 w 10
+
+// Allocate 400 MiB `out_toks` (`200M` u16 capacity) + 16 MiB word cache (`262,144 * 64B`)
+L {{400000000}} # 3 ~ w 11
+# 0 w 12
+L {{16777216}}  # 3 ~ dup w 13 L {{2097152}} vzero
+# 0 w 14
+# 0 w 15
+# 0 kp # 32 add st64
+
+begin
+  r 10 r 9 lt
+while
+  encode_next_chunk
+repeat
+
+verify_roundtrip
+
+// Split 98% train / 2% val
+r 12 # 50 udiv64 kp # 40 add st64                 // n_val
+r 12 kp # 40 add ld64 sub kp # 48 add st64        // n_train
+
+S {tr_e - tr_s} :tr_s "llm/data/train_tokens.bin\0" :tr_e drop open_wo
+dup r 11  kp # 48 add ld64 # 1 shl  write_full
+close_fd
+
+S {vl_e - vl_s} :vl_s "llm/data/val_tokens.bin\0" :vl_e drop open_wo
+dup  r 11 kp # 48 add ld64 # 1 shl add  kp # 40 add ld64 # 1 shl  write_full
+close_fd
+
+S {sm1e - sm1s} :sm1s "[tokenize] done! total_tokens=" :sm1e print_str
+r 12 print_i64
+S {sm2e - sm2s} :sm2s " train_tokens=" :sm2e print_str
+kp # 48 add ld64 print_i64
+S {sm3e - sm3s} :sm3s " val_tokens=" :sm3e print_str
+kp # 40 add ld64 print_i64
+S {sm4e - sm4s} :sm4s " bytes_per_tok_x100=" :sm4e print_str
+r 4 # 100 imul64 r 12 udiv64 print_i64
+S {sm5e - sm5s} :sm5s " elapsed_ms=" :sm5e print_str
+clock_ms hp # 80 add ld64 sub print_i64 print_nl
+;

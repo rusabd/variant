@@ -1,0 +1,428 @@
+// llm/train_bpe.var — Pure-Variant 2048-Token Byte-Level BPE Trainer
+//
+// Samples 8 MiB evenly across `llm/data/wiki_clean.txt` (128 x 64 KiB slices),
+// pre-tokenizes into GPT-2-style word chunks, deduplicates unique words into a
+// frequency table, learns 1,792 exact BPE merges (`256 .. 2047`) using a 2048x2048
+// pair-count matrix with dirty-row max tracking, and writes `llm/data/bpe_vocab.bin`.
+//
+// Global registers in `train_bpe.var`:
+//   r8  : n_words (unique multi-byte word chunks)
+//   r9  : wht_id      (262,144 * 8B open-addressed word hash table)
+//   r10 : word_freq   (100,000 * 8B occurrence counts)
+//   r11 : word_len    (100,000 * 8B current token length)
+//   r12 : word_raw    (100,000 * 32B raw chunk bytes)
+//   r13 : word_toks   (100,000 * 64B u16 token sequences, 32 u16s/word)
+//   r14 : pair_counts (2048 * 2048 * 8B = 32 MiB u64 pair counts)
+//   r15 : vocab_buf   (76,824B output `bpe_vocab.bin` image)
+// Extra globals at `hp + 512 .. 600` (`tp + 0 .. 88`):
+//   tp + 0  : row_max    (2048 * 8B)
+//   tp + 8  : row_best_b (2048 * 8B)
+//   tp + 16 : row_dirty  (2048 * 8B)
+//   tp + 24 : best_a
+//   tp + 32 : best_b
+//   tp + 40 : best_cnt
+//   tp + 48 : cur_vocab
+//   tp + 56 : new_tok
+
+\include("common.var")
+\include("bpe_common.var")
+
+\word tp ( hp L {{512}} add )
+
+// --- Word Hash Table Deduplication (`chunk_ptr` in `r0`, `chunk_len` in `r1`) ---
+
+\word hash_chunk (
+  r 1 L {{2654435761}} add
+  # 0 w 2
+  begin
+    r 2 r 1 lt
+  while
+    dup # 5 shl add r 0 r 2 add ld8 xor
+    r 2 # 1 add w 2
+  repeat
+  dup # 17 shr xor L {{262143}} and
+)
+
+\word word_bytes_eq (
+  TRUE
+  r 12 r 3 # 5 shl add w 4
+  # 0 w 2
+  begin
+    dup if r 2 r 1 lt else FALSE then
+  while
+    r 0 r 2 add ld8  r 4 r 2 add ld8  byte_eq not if drop FALSE then
+    r 2 # 1 add w 2
+  repeat
+)
+
+\word word_eq_r0 (
+  w 3
+  FALSE
+  r 11 r 3 # 3 shl add ld64 r 1 byte_eq if
+    drop word_bytes_eq
+  then
+)
+
+\word alloc_new_word (
+  r 8 w 3
+  r 8 # 1 add w 8
+  # 1 r 10 r 3 # 3 shl add st64
+  r 1 r 11 r 3 # 3 shl add st64
+  r 12 r 3 # 5 shl add w 4
+  r 13 r 3 # 6 shl add w 5
+  # 0 w 2
+  begin
+    r 2 r 1 lt
+  while
+    r 0 r 2 add ld8
+    dup r 4 r 2 add st8
+    r 5 r 2 # 1 shl add st16
+    r 2 # 1 add w 2
+  repeat
+)
+
+\word wht_probe_hit (
+  # 1 sub dup word_eq_r0 if
+    r 10 swap # 3 shl add dup ld64 # 1 add swap st64
+    FALSE
+  else
+    drop r 6 # 1 add L {{262143}} and w 6
+    TRUE
+  then
+)
+
+\word wht_probe_step (
+  r 9 r 6 # 3 shl add ld64
+  dup nonzero64 not if
+    drop
+    r 8 L {{98000}} lt if
+      alloc_new_word
+      r 3 # 1 add r 9 r 6 # 3 shl add st64
+    then
+    FALSE
+  else
+    wht_probe_hit
+  then
+)
+
+\word insert_chunk (
+  w 1 w 0
+  r 1 # 1 gt if
+    hash_chunk w 6
+    begin wht_probe_step while repeat
+  then
+)
+
+// --- Pair Count Matrix Updates (`2048 x 2048` `u64` at `r14`) ---
+
+// `( word_idx signed_delta -- )`
+\word add_word_pairs_step (
+  r 5 r 2 # 1 shl add
+  dup ld16 dup # 11 shl
+  rot # 2 add ld16 add # 3 shl r 14 add
+  dup ld64 r 4 add swap st64
+  # 1 tp # 16 add ld64 rot # 3 shl add st64
+  r 2 # 1 add w 2
+)
+
+\word add_word_pairs (
+  w 4 w 3
+  r 11 r 3 # 3 shl add ld64 w 1
+  r 1 # 1 gt if
+    r 13 r 3 # 6 shl add w 5
+    # 0 w 2
+    begin
+      r 2 # 1 add r 1 lt
+    while
+      add_word_pairs_step
+    repeat
+  then
+)
+
+// --- Dirty-Row Rescan & Global Best Pair Selection ---
+
+\word rescan_row_loop (
+  begin
+    r 3 r 7 lt
+  while
+    r 6 r 3 # 3 shl add ld64
+    dup r 4 gt if w 4 r 3 w 5 else drop then
+    r 3 # 1 add w 3
+  repeat
+)
+
+\word rescan_one_row (
+  # 0 w 4  # 0 w 5
+  r 14 r 2 # 14 shl add w 6
+  tp # 48 add ld64 w 7
+  # 0 w 3
+  rescan_row_loop
+  r 4 tp ld64 r 2 # 3 shl add st64
+  r 5 tp # 8 add ld64 r 2 # 3 shl add st64
+)
+
+\word check_row_best (
+  tp # 16 add ld64 r 2 # 3 shl add
+  dup ld64 nonzero64 if # 0 swap st64 rescan_one_row else drop then
+  tp ld64 r 2 # 3 shl add ld64
+  dup tp # 40 add ld64 gt if
+    tp # 40 add st64
+    r 2 tp # 24 add st64
+    tp # 8 add ld64 r 2 # 3 shl add ld64 tp # 32 add st64 ;
+  then
+  drop
+)
+
+\word find_global_best_pair (
+  # 0 tp # 40 add st64
+  # 0 tp # 24 add st64
+  # 0 tp # 32 add st64
+  # 0 w 2
+  begin
+    r 2 tp # 48 add ld64 lt
+  while
+    check_row_best
+    r 2 # 1 add w 2
+  repeat
+)
+
+// --- Apply Merge `(best_a, best_b) -> new_tok` Across All Words Containing It ---
+
+\word pair_is_best (
+  dup ld16 tp # 24 add ld64 byte_eq
+  swap # 2 add ld16 tp # 32 add ld64 byte_eq and
+)
+
+\word word_scan_best (
+  FALSE
+  r 13 r 3 # 6 shl add w 5
+  # 0 w 2
+  begin
+    dup not if r 2 # 1 add r 1 lt else FALSE then
+  while
+    r 5 r 2 # 1 shl add pair_is_best if drop TRUE then
+    r 2 # 1 add w 2
+  repeat
+)
+
+\word word_has_best (
+  w 3
+  r 11 r 3 # 3 shl add ld64 w 1
+  r 1 # 1 gt if word_scan_best else FALSE then
+)
+
+\word compact_word_step (
+  FALSE
+  r 2 # 1 add r 1 lt if
+    drop r 5 r 2 # 1 shl add pair_is_best
+  then
+  if
+    tp # 56 add ld64 r 5 r 6 # 1 shl add st16
+    r 6 # 1 add w 6
+    r 2 # 2 add w 2 ;
+  then
+  r 5 r 2 # 1 shl add ld16 r 5 r 6 # 1 shl add st16
+  r 6 # 1 add w 6
+  r 2 # 1 add w 2
+)
+
+\word update_one_word (
+  dup w 7 word_has_best if
+    r 7  r 10 r 7 # 3 shl add ld64 neg  add_word_pairs
+    r 11 r 7 # 3 shl add ld64 w 1
+    r 13 r 7 # 6 shl add w 5
+    # 0 w 2  # 0 w 6
+    begin r 2 r 1 lt while compact_word_step repeat
+    r 6 r 11 r 7 # 3 shl add st64
+    r 7  r 10 r 7 # 3 shl add ld64  add_word_pairs
+  then
+)
+
+// --- Record Merge & Decoded Token String into `vocab_buf` (`r15`) ---
+
+\word record_merge_hdr (
+  tp # 24 add ld64 w 3
+  tp # 32 add ld64 w 4
+  tp # 56 add ld64 dup w 5 L {{256}} sub w 2
+  r 15 # 24 add r 2 # 2 shl add
+  r 3 over st16
+  r 4 swap # 2 add st16
+  r 15 L {{7192}} add r 3 # 1 shl add ld16 w 6
+  r 15 L {{7192}} add r 4 # 1 shl add ld16 w 7
+  r 15 L {{11288}} add r 5 # 5 shl add w 0
+)
+
+\word record_merge_tail (
+  r 6 r 7 add dup # 32 gt if drop # 32 then
+  dup r 15 L {{7192}} add r 5 # 1 shl add st16
+  r 6 sub dup # 0 gt if
+    r 15 L {{11288}} add r 4 # 5 shl add  r 0 r 6 add  rot # 0 v
+  else
+    drop
+  then
+)
+
+\word record_vocab_merge (
+  record_merge_hdr
+  r 6 # 0 gt if
+    r 15 L {{11288}} add r 3 # 5 shl add  r 0  r 6 # 0 v
+  then
+  record_merge_tail
+)
+
+\word log_bpe_hdr (
+  S {ls1e - ls1s} :ls1s "[bpe] merge=" :ls1e print_str
+  tp # 56 add ld64 L {{256}} sub # 1 add print_i64
+  S {ls2e - ls2s} :ls2s "/1792 tok=" :ls2e print_str
+  tp # 56 add ld64 print_i64
+  S {ls3e - ls3s} :ls3s " cnt=" :ls3e print_str
+  tp # 40 add ld64 print_i64
+  S {ls4e - ls4s} :ls4s " '" :ls4e print_str
+)
+
+\word print_esc_str (
+  # 0 w 2
+  begin
+    r 2 r 1 lt
+  while
+    r 0 r 2 add ld8 dup # 10 byte_eq if drop # 92 print_char # 'n' print_char else print_char then
+    r 2 # 1 add w 2
+  repeat
+)
+
+\word log_bpe_step (
+  log_bpe_hdr
+  tp # 56 add ld64 w 3
+  r 15 L {{11288}} add r 3 # 5 shl add w 0
+  r 15 L {{7192}}  add r 3 # 1 shl add ld16 w 1
+  print_esc_str
+  # 39 print_char print_nl
+)
+
+\word run_one_merge (
+  find_global_best_pair
+  record_vocab_merge
+  # 0 s6_set
+  begin
+    s6_get r 8 lt
+  while
+    s6_get update_one_word
+    s6_get # 1 add s6_set
+  repeat
+  # 1 tp # 16 add ld64 tp # 56 add ld64 # 3 shl add st64
+  tp # 56 add ld64 L {{255}} sub L {{256}} umod64 # 1 lt if
+    log_bpe_step
+  then
+)
+
+// --- Sample 128 x 64 KiB Slices from `llm/data/wiki_clean.txt` ---
+
+\word skip_slice_line1 (
+  tp # 64 add ld64 w 0
+  tp # 72 add ld64 w 1
+  begin
+    FALSE
+    r 0 r 1 lt if drop r 0 ld8 # 10 byte_eq not then
+  while
+    r 0 # 1 add w 0
+  repeat
+  r 0 # 1 add tp # 64 add st64
+)
+
+\word ingest_slice_buf (
+  skip_slice_line1
+  begin
+    tp # 64 add ld64 tp # 72 add ld64 lt
+  while
+    tp # 64 add ld64 tp # 72 add ld64 next_bpe_chunk
+    rot tp # 64 add st64
+    insert_chunk
+  repeat
+)
+
+\word sample_one_slice (
+  tp # 80 add ld64  s6_get tp # 88 add ld64 imul64  # 0 # 0 # 0 # 0 # 8 # 5 ~ drop
+  tp # 80 add ld64  tp # 96 add ld64  L {{65536}} read_full
+  tp # 96 add ld64 dup tp # 64 add st64 add tp # 72 add st64
+  ingest_slice_buf
+)
+
+// --- Main BPE Training Entry Point ---
+clock_ms hp # 80 add st64
+
+// Allocate tables
+# 0 w 8
+L {{2097152}}  # 3 ~ dup w 9  L {{262144}} vzero
+L {{800000}}   # 3 ~ w 10
+L {{800000}}   # 3 ~ w 11
+L {{3200000}}  # 3 ~ w 12
+L {{6400000}}  # 3 ~ w 13
+L {{33554432}} # 3 ~ dup w 14 L {{4194304}} vzero
+L {{76864}}    # 3 ~ dup w 15 L {{9608}} vzero
+
+L {{16384}} # 3 ~ dup tp        st64 L {{2048}} vzero
+L {{16384}} # 3 ~ dup tp # 8  add st64 L {{2048}} vzero
+L {{16384}} # 3 ~ dup tp # 16 add st64 L {{2048}} vzero
+
+// Initialize base 256 byte tokens in `vocab_buf` (`r15`)
+L {{0x5641524250453031}} r 15 st64
+L {{2048}} r 15 # 8  add st64
+L {{1792}} r 15 # 16 add st64
+# 0 w 0
+begin
+  r 0 L {{256}} lt
+while
+  # 1 r 15 L {{7192}} add r 0 # 1 shl add st16
+  r 0 r 15 L {{11288}} add r 0 # 5 shl add st8
+  r 0 # 1 add w 0
+repeat
+
+// Open `llm/data/wiki_clean.txt` and sample 128 x 64 KiB slices (`8 MiB` total)
+S {wf_e - wf_s} :wf_s "llm/data/wiki_clean.txt\0" :wf_e drop open_ro
+dup # 0 lt if
+  S {we_e - we_s} :we_s "error: cannot open llm/data/wiki_clean.txt\n" :we_e print_str
+  # 1 # 0 ~
+then
+tp # 80 add st64
+tp # 80 add ld64 file_size_fd L {{65536}} sub L {{128}} udiv64 tp # 88 add st64
+L {{65536}} # 3 ~ tp # 96 add st64
+
+# 0 s6_set
+begin
+  s6_get L {{128}} lt
+while
+  sample_one_slice
+  s6_get # 1 add s6_set
+repeat
+tp # 80 add ld64 close_fd
+
+S {st1e - st1s} :st1s "[bpe] sampled 8 MiB -> unique multi-byte words=" :st1e print_str
+r 8 print_i64 print_nl
+
+// Build initial pair counts across all unique words
+# 0 s6_set
+begin
+  s6_get r 8 lt
+while
+  s6_get  r 10 s6_get # 3 shl add ld64  add_word_pairs
+  s6_get # 1 add s6_set
+repeat
+
+// Learn 1,792 merges (`256 .. 2047`)
+L {{256}} tp # 56 add st64
+begin
+  tp # 56 add ld64 L {{2048}} lt
+while
+  tp # 56 add ld64 tp # 48 add st64
+  run_one_merge
+  tp # 56 add ld64 # 1 add tp # 56 add st64
+repeat
+
+// Write `llm/data/bpe_vocab.bin` (`76,824` bytes)
+S {vo_e - vo_s} :vo_s "llm/data/bpe_vocab.bin\0" :vo_e drop open_wo
+dup r 15 L {{76824}} write_full
+close_fd
+
+S {dn1e - dn1s} :dn1s "[bpe] saved llm/data/bpe_vocab.bin (vocab=2048) in ms=" :dn1e print_str
+clock_ms hp # 80 add ld64 sub print_i64 print_nl
+;

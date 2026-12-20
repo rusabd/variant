@@ -1,0 +1,220 @@
+// llm/common.var — Core OS I/O, Timing, Formatting & PRNG for Variant LLM Pipeline
+//
+// Zero-clobber contract: ALL words in `common.var` and scalar `math.var` store their
+// temporaries in reserved 1-byte-offset `heap + 64..255` slots (compiling to 1-insn
+// `[r15 + off]` in the x86-64 JIT!) and preserve ALL 16 VM registers `r 0 .. r 15`!
+//
+// Reserved 1-byte heap scratch map (user `\f64vec` / `\f64mat` start at `heap + 4096`):
+//   heap + 0..63    : `examples/linalg.var` scratch
+//   heap + 64..79   : `clock_ms` timespec / single-char write scratch
+//   heap + 80..103  : 3 file-level global scratch slots (`g0..g2`, untouched by I/O & math)
+//   heap + 104..127 : 24-byte `print_i64` digit formatter buffer
+//   heap + 128..191 : `llm/math.var` 8 scalar IEEE-754 `f64` slots (`m0..m7`)
+//   heap + 192..199 : 64-bit `SplitMix64` PRNG state
+//   heap + 200..255 : 7 integer / I/O scratch slots (`s0..s6`)
+
+\include("../examples/linalg.var")
+
+// Override `forth.var`'s `\meta else` to emit `# 0` + `if` instead of static forward `j <rel8>`,
+// keeping `compile_block_body` inline across non-terminal `if ... else ... then` under `--jit`!
+\meta else (
+  # '#' E # 0 E
+  # '#' E # 0 E # '#' E # 1 E # '-' E # '^' E
+  # '#' E
+  % # 40 + [ # 16 + ]          // heap[16] = if_body_start
+  % # 40 + [ # 24 + ]          // heap[24] = if_patch_off
+  C                            // push else_patch_off
+  # 0 E
+  # '&' E # '#' E # 1 E # 'm' E # 'j' E # 0 E
+  C                            // push else_body_start
+  d % # 40 + [ # 16 + [ -      // else_body_start - if_body_start
+  % # 40 + [ # 24 + [ P        // patch outer `if` to jump to `else_body_start`
+)
+
+\macro byte_eq ( xor # 1 lt )
+\macro bitor   ( not swap not and not )
+\macro rot     ( tor swap fromr swap )
+\macro TRUE    ( # 0 # 1 sub )
+\macro FALSE   ( # 0 )
+
+// 1-byte IVT hooks in unused uppercase ASCII slots ('A'..'D') — frees `\word` 0x80..0xFE slots!
+j {->cmn_hooks}
+:fn_hp   heap ;
+:fn_nz64 dup # 63 shr swap neg # 63 shr bitor ;
+:fn_slt  over over xor # 63 shr if drop # 63 shr else sub # 63 shr then ;
+:fn_ult  L {{0x8000000000000000}} xor swap L {{0x8000000000000000}} xor swap X ;
+:cmn_hooks
+  $ # {$ - 1 - fn_hp}   - # 'A' k
+  $ # {$ - 1 - fn_nz64} - # 'W' k
+  $ # {$ - 1 - fn_slt}  - # 'X' k
+  $ # {$ - 1 - fn_ult}  - # 'Y' k
+
+\macro hp        ( A )
+\macro nonzero64 ( W )
+\macro slt64     ( X )
+\macro ult64     ( Y )
+
+\macro s0_get ( hp # 200 add ld64 )  \macro s0_set ( hp # 200 add st64 )
+\macro s1_get ( hp # 208 add ld64 )  \macro s1_set ( hp # 208 add st64 )
+\macro s2_get ( hp # 216 add ld64 )  \macro s2_set ( hp # 216 add st64 )
+\macro s3_get ( hp # 224 add ld64 )  \macro s3_set ( hp # 224 add st64 )
+\macro s4_get ( hp # 232 add ld64 )  \macro s4_set ( hp # 232 add st64 )
+\macro s5_get ( hp # 240 add ld64 )  \macro s5_set ( hp # 240 add st64 )
+\macro s6_get ( hp # 248 add ld64 )  \macro s6_set ( hp # 248 add st64 )
+
+\macro eq64 ( xor nonzero64 not )
+
+// --- Little-endian u16 / u32 memory helpers (preserve r0..r15) ---
+
+j {->u16_hooks}
+:fn_ld16 dup ld8 swap # 1 add ld8 # 8 shl add ;
+:fn_st16 over # 255 and over st8 swap # 8 shr # 255 and swap # 1 add st8 ;
+:u16_hooks
+  $ # {$ - 1 - fn_ld16} - # 'e' k
+  $ # {$ - 1 - fn_st16} - # 'g' k
+\macro ld16 ( e )
+\macro st16 ( g )
+\macro ld32 ( dup ld16 swap # 2 add ld16 # 16 shl add )
+\macro st32 ( over L {{0xffff}} and over st16 swap # 16 shr L {{0xffff}} and swap # 2 add st16 )
+
+// --- 64-bit Integer Multiply & Unsigned Division (preserve r0..r15) ---
+
+\macro imul64_step (
+  s0_get # 1 and neg if
+    s2_get s1_get add s2_set
+  then
+  s1_get # 1 shl s1_set
+  s0_get # 1 shr L {{0x7fffffffffffffff}} and s0_set
+)
+
+j {->imul_hook}
+:fn_imul s0_set s1_set # 0 s2_set begin s0_get nonzero64 while imul64_step repeat s2_get ;
+:imul_hook
+  $ # {$ - 1 - fn_imul} - # 'h' k
+\macro imul64 ( h )
+
+\word udiv_step_h (
+  s4_get # 1 sub s4_set
+  s0_get # 63 shr # 1 and
+  s0_get # 1 shl s0_set
+  s3_get # 1 shl add s3_set
+  s2_get # 1 shl s2_set
+  s3_get s1_get ult64 not if
+    s3_get s1_get sub s3_set
+    s2_get # 1 add s2_set
+  then
+)
+
+j {->udiv_hook}
+:fn_udiv s1_set s0_set # 0 s2_set # 0 s3_set # 64 s4_set begin s4_get # 0 gt while udiv_step_h repeat s2_get s3_get ;
+:udiv_hook
+  $ # {$ - 1 - fn_udiv} - # 'i' k
+\macro udivmod64 ( i )
+
+\macro udiv64 ( udivmod64 drop )
+\macro umod64 ( udivmod64 swap drop )
+
+// --- Monotonic Clock & Console Output (1-byte hooks 'a','b','c' -> frees 3 \word slots!) ---
+
+j {->io_hooks}
+:fn_pstr  s5_set s6_set # 1 s6_get s5_get # 2 ~ drop ;
+:fn_pchr  heap # 64 add st8 # 1 heap # 64 add # 1 # 2 ~ drop ;
+:fn_clk   # 1 heap # 64 add # 0 # 0 # 0 # 0 # 228 # 5 ~ drop heap # 64 add ld64 L {{1000}} imul64 heap # 72 add ld64 L {{1000000}} udiv64 add ;
+:io_hooks
+  $ # {$ - 1 - fn_pstr} - # 'a' k
+  $ # {$ - 1 - fn_pchr} - # 'b' k
+  $ # {$ - 1 - fn_clk}  - # 'c' k
+
+\macro print_str   ( a )
+\macro print_char  ( b )
+\macro clock_ms    ( c )
+\macro print_nl    ( # 10 print_char )
+\macro print_space ( # 32 print_char )
+
+\macro fmt_u64_step (
+  s5_get # 10 udivmod64
+  swap s5_set
+  # 48 add
+  s6_get # 1 sub dup s6_set st8
+)
+
+\word fmt_u64_digits (
+  s5_get nonzero64 not if
+    s6_get # 1 sub dup s6_set # 48 swap st8
+  else
+    begin s5_get nonzero64 while fmt_u64_step repeat
+  then
+)
+
+// ( val_i64 -- ) : prints signed 64-bit integer without trailing newline
+\word print_i64 (
+  dup # 0 lt if
+    # '-' print_char
+    neg
+  then
+  s5_set
+  heap # 126 add s6_set
+  fmt_u64_digits
+  # 1 s6_get heap # 126 add s6_get sub # 2 ~ drop
+)
+
+// --- File I/O Syscalls (Linux x86-64, preserve r0..r15) ---
+
+\macro open_ro ( # 0 # 0 # 0 # 0 # 0 # 2 # 5 ~ )
+\macro open_wo ( L {{577}} L {{420}} # 0 # 0 # 0 # 2 # 5 ~ )
+\macro close_fd ( # 0 # 0 # 0 # 0 # 0 # 3 # 5 ~ drop )
+
+// ( fd -- size_bytes ) : `lseek(fd, 0, SEEK_END=2)` then rewind (`SYS_lseek = 8`)
+\macro file_size_fd (
+  dup # 0 # 2 # 0 # 0 # 0 # 8 # 5 ~
+  swap # 0 # 0 # 0 # 0 # 0 # 8 # 5 ~ drop
+)
+
+\word io_step_read (
+  s2_get s1_get s0_get # 1 ~
+  dup # 1 lt if
+    drop # 0 s0_set
+  else
+    dup s1_get add s1_set
+    dup s3_get add s3_set
+    s0_get swap sub s0_set
+  then
+)
+
+// ( fd buf len -- total_read )
+\word read_full (
+  s0_set s1_set s2_set
+  # 0 s3_set
+  begin s0_get # 0 gt while io_step_read repeat
+  s3_get
+)
+
+\word io_step_write (
+  s2_get s1_get s0_get # 2 ~
+  dup # 1 lt if
+    drop # 0 s0_set
+  else
+    dup s1_get add s1_set
+    s0_get swap sub s0_set
+  then
+)
+
+// ( fd buf len -- )
+\word write_full (
+  s0_set s1_set s2_set
+  begin s0_get # 0 gt while io_step_write repeat
+)
+
+// --- SplitMix64 PRNG (state at heap + 192, preserves r0..r15) ---
+
+\macro rng_seed ( hp # 192 add st64 )
+
+\word rng_u64 (
+  heap # 192 add ld64 L {{0x9e3779b97f4a7c15}} add
+  dup heap # 192 add st64
+  dup # 30 shr L {{0x3ffffffff}} and xor
+  L {{0xbf58476d1ce4e5b9}} imul64
+  dup # 27 shr L {{0x1fffffffff}} and xor
+  L {{0x94d049bb133111eb}} imul64
+  dup # 31 shr L {{0x1ffffffff}} and xor
+)

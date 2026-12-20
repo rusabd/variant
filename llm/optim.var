@@ -1,0 +1,170 @@
+// llm/optim.var — 16-Core Vectorized AdamW, Cosine LR, Grad Clipping & Checkpointing
+//
+// Assumes `math.var` and `model.var` are included before this file.
+// Uses `heap + 1600 .. 1855` (`op + 0 .. 255`) for optimizer state:
+//   op + 0   : adam_m      (f64[N_PARAMS])
+//   op + 8   : adam_v      (f64[N_PARAMS])
+//   op + 16  : adam_tmp1   (f64[N_PARAMS])
+//   op + 24  : adam_tmp2   (f64[N_PARAMS])
+//   op + 32  : wd_mask     (f64[N_PARAMS]: 1.0 on 2D weights, 0.0 on 1D RMSNorm)
+//   op + 40  : step        (u64)
+//   op + 48  : max_steps   (u64)
+//   op + 56  : warmup_steps(u64)
+//   op + 64  : max_lr      (f64)
+//   op + 72  : min_lr      (f64)
+//   op + 80  : weight_decay(f64)
+//   op + 88  : grad_clip   (f64)
+//   op + 96  : beta1_pow   (f64)
+//   op + 104 : beta2_pow   (f64)
+//   op + 112 : cur_lr      (f64)
+//   op + 120 : cur_gnorm   (f64)
+//   op + 128 : best_val    (f64)
+//   op + 136 : eps_sq_vec  (f64[N_PARAMS]: constant 1e-16 for NaN-free vrsqrt)
+//   op + 192 : 64-byte binary checkpoint header buffer
+
+\include("ckpt_io.var")
+
+\macro fill_const_f64 (
+  // `( ptr count val_f64 -- )`
+  op # 144 add st64  w 1  w 0
+  # 0 w 2
+  begin
+    r 2 r 1 lt
+  while
+    op # 144 add ld64  r 0 r 2 # 3 shl add  st64
+    r 2 # 1 add w 2
+  repeat
+)
+
+\macro zero_layer_rms_wd (
+  // Zero 1D `rms1_w` and `rms2_w` slices in `wd_mask` for layer `r3`
+  mp ld64 mp # 16 add ld64 imul64
+  r 3 mp # 96 add ld64 imul64 add # 3 shl op # 32 add ld64 add
+  dup mp # 16 add ld64 vzero
+  mp # 16 add ld64 dup imul64 # 2 shl mp # 16 add ld64 add # 3 shl add
+  mp # 16 add ld64 vzero
+)
+
+\macro optim_init (
+  mp # 88 add ld64 dup # 3 shl op # 152 add st64
+  op # 152 add ld64 # 3 ~ dup op        st64 over vzero
+  op # 152 add ld64 # 3 ~ dup op # 8  add st64 over vzero
+  op # 152 add ld64 # 3 ~ op # 16 add st64
+  op # 152 add ld64 # 3 ~ op # 24 add st64
+  op # 152 add ld64 # 3 ~ dup op # 32 add st64 over f1 fill_const_f64
+  op # 152 add ld64 # 3 ~ dup op # 136 add st64 swap \f64(1e-16) fill_const_f64
+
+  // Zero 1D RMSNorm slices in `wd_mask` (layers `0..L-1` + final `rms_f_w`)
+  # 0 w 3
+  begin r 3 mp # 8 add ld64 lt while zero_layer_rms_wd r 3 # 1 add w 3 repeat
+  op # 32 add ld64  mp # 88 add ld64 mp # 16 add ld64 sub # 3 shl add
+  mp # 16 add ld64 vzero
+
+  # 0 op # 40 add st64
+  f1 op # 96  add st64
+  f1 op # 104 add st64
+  \f64(999.0) op # 128 add st64
+)
+
+// --- Cosine Learning Rate with Linear Warmup (`step` in `op+40`) ---
+
+\word optim_lr_cosine (
+  op # 56 add ld64 sub i64_to_f64
+  op # 48 add ld64 op # 56 add ld64 sub i64_to_f64 fdiv
+  \f64(3.141592653589793) fmul fcos f1 fadd \f64(0.5) fmul
+  op # 64 add ld64 op # 72 add ld64 fsub fmul
+  op # 72 add ld64 fadd
+  op # 112 add st64
+)
+
+\word optim_compute_lr (
+  op # 40 add ld64 dup op # 56 add ld64 gt not if
+    i64_to_f64 op # 64 add ld64 fmul
+    op # 56 add ld64 i64_to_f64 fdiv
+    op # 112 add st64 ;
+  then
+  dup op # 48 add ld64 lt not if
+    drop op # 72 add ld64 op # 112 add st64 ;
+  then
+  optim_lr_cosine
+)
+
+// --- Global L2 Grad-Norm & Clipping ---
+
+\word optim_clip_grads (
+  mp # 112 add ld64 dup mp # 88 add ld64 vdot_val fsqrt
+  dup op # 120 add st64
+  dup op # 88 add ld64 f64_gt if
+    op # 88 add ld64 swap fdiv
+    mp # 112 add ld64 dup mp # 88 add ld64 vscale_s
+  else
+    drop
+  then
+)
+
+// --- 16-Core Vectorized AdamW Step ---
+
+\word optim_moments (
+  mp # 88 add ld64 w 0
+  \f64(0.9)  op       ld64 dup r 0 vscale_s
+  \f64(0.1)  mp # 112 add ld64  op ld64  r 0 vaxpy_s
+  mp # 112 add ld64 dup  op # 16 add ld64  r 0 vmul
+  \f64(0.95) op # 8 add ld64 dup r 0 vscale_s
+  \f64(0.05) op # 16 add ld64  op # 8 add ld64  r 0 vaxpy_s
+)
+
+\word optim_vhat_rsqrt (
+  mp # 88 add ld64 w 0
+  op # 24 add ld64 w 1
+  op # 96  add ld64 \f64(0.9)  fmul dup op # 96  add st64 f1 swap fsub frcp op # 160 add st64
+  op # 104 add ld64 \f64(0.95) fmul dup op # 104 add st64 f1 swap fsub frcp
+  op # 8 add ld64  r 1  r 0 vscale_s
+  r 1  op # 136 add ld64  r 1  r 0 vadd
+  r 1  op # 16 add ld64  mp # 112 add ld64  r 0 vrsqrt_f64
+)
+
+\word optim_apply_update (
+  mp # 88 add ld64 w 0
+  mp # 104 add ld64  op # 32 add ld64  op # 24 add ld64  r 0 vmul
+  op # 112 add ld64 op # 80 add ld64 fmul f64_neg
+  op # 24 add ld64  mp # 104 add ld64  r 0 vaxpy_s
+
+  op ld64  op # 16 add ld64  op # 24 add ld64  r 0 vmul
+  op # 112 add ld64 op # 160 add ld64 fmul f64_neg
+  op # 24 add ld64  mp # 104 add ld64  r 0 vaxpy_s
+)
+
+\macro optim_step (
+  op # 40 add ld64 # 1 add op # 40 add st64
+  optim_clip_grads
+  optim_compute_lr
+  optim_moments
+  optim_vhat_rsqrt
+  optim_apply_update
+)
+
+// --- Binary Checkpoint Save & Auto-Resume (`"VARLLM01"`) ---
+
+\word ckpt_save_hdr (
+  L {{0x5641524c4c4d3031}} op # 192 add st64
+  op # 40  add ld64 op # 200 add st64
+  op # 128 add ld64 op # 208 add st64
+  op # 96  add ld64 op # 216 add st64
+  op # 104 add ld64 op # 224 add st64
+  mp # 88  add ld64 op # 232 add st64
+  hp # 192 add ld64 op # 240 add st64
+  mp       ld64     op # 248 add st64
+)
+
+// `( cstr_path -- )`
+\word ckpt_save (
+  open_wo dup # 0 lt if drop ; then
+  w 4
+  ckpt_save_hdr
+  mp # 88 add ld64 # 3 shl w 5
+  r 4  op # 192 add  # 64 write_full
+  r 4  mp # 104 add ld64  r 5 write_full
+  r 4  op       ld64      r 5 write_full
+  r 4  op # 8   add ld64  r 5 write_full
+  r 4 close_fd
+)

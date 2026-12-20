@@ -1,0 +1,617 @@
+// llm/model.var — Pure-Variant Llama-Style Decoder Transformer (Forward + Analytic Backward)
+//
+// Architecture:
+//   - Token Embedding `tok_emb[V, D]` (tied with final LM-head projection `X_final @ tok_emb^T`)
+//   - `L` Decoder Layers, each:
+//       1. Pre-Attention `RMSNorm` (`rms1_w[D]`, `eps = 1e-5`)
+//       2. `Wq, Wk, Wv` (`[D, D]` each) + Rotary Position Embeddings (`RoPE`) on `Q, K`
+//       3. Causal Multi-Head Self-Attention (`H` heads x `HD` dim, `1/sqrt(HD)` scale) + `Wo[D, D]`
+//       4. Residual connection + Pre-MLP `RMSNorm` (`rms2_w[D]`)
+//       5. `ReLU^2` Feed-Forward Network (`W1[D, FF]` -> `ReLU(z)^2` -> `W2[FF, D]`) + Residual
+//   - Final `RMSNorm` (`rms_f_w[D]`) -> Tied LM Head (`[BT, V]`) -> Cross-Entropy Loss
+//
+// Assumes `math.var` is included before this file.
+// Disjoint global state blocks in `heap + 768 .. 1535`:
+//   `mp` (`heap + 768`)  : model dimensions, parameter/grad buffers, scratch matrices
+//   `ap` (`heap + 1024`) : forward activation cache base pointers & layer parameter ptrs
+//   `wp` (`heap + 1280`) : layer activation pointers & kernel working arguments
+
+j {->mdl_hooks}
+:fn_mp     hp L {{768}}  add ;
+:fn_ap     hp L {{1024}} add ;
+:fn_wp     hp L {{1280}} add ;
+:fn_mmset  dgemm_set_mnk ;
+:fn_mmacc  dgemm_mnk ;
+:mdl_hooks
+  $ # {$ - 1 - fn_mp}    - # 'B' k
+  $ # {$ - 1 - fn_ap}    - # 'D' k
+  $ # {$ - 1 - fn_wp}    - # 'F' k
+  $ # {$ - 1 - fn_mmset} - # 'T' k
+  $ # {$ - 1 - fn_mmacc} - # 'U' k
+
+\macro mp     ( B )
+\macro ap     ( D )
+\macro wp     ( F )
+\macro mm_set ( T )
+\macro mm_acc ( U )
+
+// --- RoPE Table Precomputation (`rope_cos[MAX_T, HD/2]`, `rope_sin[MAX_T, HD/2]`) ---
+
+\word rope_init_cell (
+  // `r0 = pos`, `r1 = j`, `r2 = HD/2`, `r3 = pair_idx`
+  r 1 # 1 shl i64_to_f64  mp # 32 add ld64 i64_to_f64  fdiv
+  \f64(-9.210340371976184) fmul fexp
+  r 0 i64_to_f64 fmul dup
+  fcos dup wp # 232 add ld64 r 3 # 4 shl add dup w 4 st64  r 4 # 8 add st64
+  fsin dup f64_neg wp # 240 add ld64 r 3 # 4 shl add dup w 4 st64  r 4 # 8 add st64
+  r 3 # 1 add w 3
+)
+
+\macro rope_init_tables (
+  mp # 32 add ld64 # 1 shr w 2
+  # 0 w 3  # 0 w 0
+  begin
+    r 0 mp # 80 add ld64 lt
+  while
+    # 0 w 1
+    begin r 1 r 2 lt while rope_init_cell r 1 # 1 add w 1 repeat
+    r 0 # 1 add w 0
+  repeat
+)
+
+// --- Dynamic Model Allocator & Weight Initializer ---
+// Set `mp+0..56` (`V, L, D, H, HD, FF, B, T`) before calling `model_alloc`!
+
+\macro model_alloc_acts (
+  mp # 8 add ld64 mp # 72 add ld64 imul64 mp # 16 add ld64 imul64 # 3 shl wp st64
+  mp # 8 add ld64 mp # 72 add ld64 imul64 # 3 shl wp # 8 add st64
+  mp # 8 add ld64 mp # 48 add ld64 imul64 mp # 24 add ld64 imul64
+  mp # 80 add ld64 dup imul64 imul64 # 3 shl wp # 16 add st64
+  mp # 8 add ld64 mp # 72 add ld64 imul64 mp # 40 add ld64 imul64 # 3 shl wp # 24 add st64
+  mp # 72 add ld64 mp # 16 add ld64 imul64 # 3 shl wp # 32 add st64
+
+  wp        ld64 # 3 ~ ap        st64
+  wp # 8 add ld64 # 3 ~ ap # 8  add st64
+  wp        ld64 # 3 ~ ap # 16 add st64
+  wp        ld64 # 3 ~ ap # 24 add st64
+  wp        ld64 # 3 ~ ap # 32 add st64
+  wp        ld64 # 3 ~ ap # 40 add st64
+  wp # 16 add ld64 # 3 ~ ap # 48 add st64
+  wp        ld64 # 3 ~ ap # 56 add st64
+  wp        ld64 # 3 ~ ap # 64 add st64
+  wp # 8 add ld64 # 3 ~ ap # 72 add st64
+  wp        ld64 # 3 ~ ap # 80 add st64
+  wp # 24 add ld64 # 3 ~ ap # 88 add st64
+)
+
+\macro model_alloc_scratch (
+  wp # 32 add ld64 # 3 ~ ap # 96  add st64
+  mp # 72 add ld64 # 3 shl # 3 ~ ap # 104 add st64
+  wp # 32 add ld64 # 3 ~ ap # 112 add st64
+  wp # 32 add ld64 # 3 ~ ap # 120 add st64
+  wp # 32 add ld64 # 3 ~ ap # 128 add st64
+  wp # 32 add ld64 # 3 ~ ap # 136 add st64
+  wp # 32 add ld64 # 3 ~ ap # 144 add st64
+  wp # 32 add ld64 # 3 ~ ap # 152 add st64
+
+  mp # 72 add ld64 mp        ld64 imul64
+  mp # 72 add ld64 mp # 40 add ld64 imul64
+  over over lt if swap then drop
+  mp ld64 mp # 16 add ld64 imul64
+  over over lt if swap then drop
+  mp # 80 add ld64 dup imul64
+  over over lt if swap then drop
+  mp # 72 add ld64 mp # 16 add ld64 imul64 # 1 shl
+  over over lt if swap then drop
+  dup wp # 248 add st64
+  # 3 shl dup # 3 ~ mp # 184 add st64
+  dup # 3 ~ mp # 192 add st64
+  dup # 3 ~ mp # 200 add st64
+  dup # 3 ~ mp # 224 add st64
+  # 3 ~ dup wp # 224 add st64  wp # 248 add ld64 fill_ones_f64
+  wp # 32 add ld64 # 3 ~ mp # 208 add st64
+  wp # 32 add ld64 # 3 ~ mp # 216 add st64
+  mp # 80 add ld64 dup imul64 # 3 shl dup # 3 ~ mp # 232 add st64
+  # 3 ~ mp # 240 add st64
+  mp # 80 add ld64 mp # 32 add ld64 imul64 # 3 shl
+  dup # 3 ~ wp # 232 add st64
+  # 3 ~ wp # 240 add st64
+)
+
+\macro model_set_batch_seq (
+  // `( B T -- )` : update active `B, T, BT, inv_BT` (`B*T <= MAX_BT`, `T <= MAX_T`)
+  dup mp # 56 add st64
+  over mp # 48 add st64
+  imul64 dup mp # 64 add st64
+  i64_to_f64 frcp mp # 152 add st64
+)
+
+\macro model_alloc (
+  mp # 48 add ld64 mp # 56 add ld64 imul64 dup mp # 64 add st64 mp # 72 add st64
+  mp # 56 add ld64 mp # 80 add st64
+  mp # 16 add ld64 dup # 1 shl
+  over dup imul64 # 2 shl add
+  swap mp # 40 add ld64 imul64 # 1 shl add
+  dup mp # 96 add st64
+  mp # 8 add ld64 imul64
+  mp ld64 mp # 16 add ld64 imul64 add
+  mp # 16 add ld64 add
+  dup mp # 88 add st64
+  # 3 shl dup # 3 ~ mp # 104 add st64
+  # 3 ~ mp # 112 add st64
+
+  mp # 80 add ld64 mp # 32 add ld64 # 1 shr imul64 # 3 shl
+  dup # 3 ~ mp # 120 add st64
+  # 3 ~ mp # 128 add st64
+
+  mp # 16 add ld64 i64_to_f64 frcp mp # 136 add st64
+  mp # 32 add ld64 i64_to_f64 frsqrt mp # 144 add st64
+  mp # 64 add ld64 i64_to_f64 frcp mp # 152 add st64
+
+  model_alloc_acts
+  model_alloc_scratch
+  rope_init_tables
+)
+
+// --- Set Current Layer Pointers `( l -- )` ---
+
+\word set_lp_1 (
+  mp # 16 add ld64 dup # 3 shl w 1
+  dup dup imul64 # 3 shl w 2
+  mp # 40 add ld64 imul64 # 3 shl w 3
+  mp ld64 mp # 16 add ld64 imul64
+  r 0 mp # 96 add ld64 imul64 add # 3 shl
+  dup mp # 104 add ld64 add w 4
+  mp # 112 add ld64 add w 5
+  r 4 ap # 160 add st64  r 5 ap # 168 add st64  r 4 r 1 add w 4  r 5 r 1 add w 5
+  r 4 ap # 176 add st64  r 5 ap # 184 add st64  r 4 r 2 add w 4  r 5 r 2 add w 5
+)
+
+\word set_lp_2 (
+  r 4 ap # 192 add st64  r 5 ap # 200 add st64  r 4 r 2 add w 4  r 5 r 2 add w 5
+  r 4 ap # 208 add st64  r 5 ap # 216 add st64  r 4 r 2 add w 4  r 5 r 2 add w 5
+  r 4 ap # 224 add st64  r 5 ap # 232 add st64  r 4 r 2 add w 4  r 5 r 2 add w 5
+)
+
+\word set_lp_3 (
+  r 4 wp # 160 add st64  r 5 wp # 168 add st64  r 4 r 1 add w 4  r 5 r 1 add w 5
+  r 4 wp # 176 add st64  r 5 wp # 184 add st64  r 4 r 3 add w 4  r 5 r 3 add w 5
+  r 4 wp # 192 add st64  r 5 wp # 200 add st64
+)
+
+\word set_la_1 (
+  r 0 mp # 64 add ld64 imul64 dup # 3 shl w 1
+  mp # 16 add ld64 imul64 # 3 shl w 2
+  r 0 mp # 48 add ld64 imul64 mp # 24 add ld64 imul64
+  mp # 56 add ld64 dup imul64 imul64 # 3 shl w 3
+  r 0 mp # 64 add ld64 imul64 mp # 40 add ld64 imul64 # 3 shl w 4
+  ap        ld64 r 2 add wp # 80  add st64
+  ap # 8  add ld64 r 1 add wp # 88  add st64
+  ap # 16 add ld64 r 2 add wp # 96  add st64
+)
+
+\word set_la_2 (
+  ap # 24 add ld64 r 2 add wp # 104 add st64
+  ap # 32 add ld64 r 2 add wp # 112 add st64
+  ap # 40 add ld64 r 2 add wp # 120 add st64
+  ap # 48 add ld64 r 3 add wp # 128 add st64
+  ap # 56 add ld64 r 2 add wp # 136 add st64
+  ap # 64 add ld64 r 2 add wp # 144 add st64
+  ap # 72 add ld64 r 1 add wp # 152 add st64
+  ap # 80 add ld64 r 2 add wp # 208 add st64
+  ap # 88 add ld64 r 4 add wp # 216 add st64
+)
+
+\macro set_layer_ptrs (
+  w 0
+  set_lp_1 set_lp_2 set_lp_3
+  set_la_1 set_la_2
+)
+
+// --- Weight Initialization (`tok_emb, Wq, Wk, Wv, W1 ~ N(0, 1/sqrt(d_in))`, `Wo, W2` scaled `1/sqrt(2L)`, RMSNorm = `1.0`) ---
+
+\word fill_randn_scaled (
+  // `( ptr count std_f64 -- )`
+  wp st64  w 1  w 0
+  # 0 w 2
+  begin
+    r 2 r 1 lt
+  while
+    rng_f64_normal wp ld64 fmul
+    r 0 r 2 # 3 shl add st64
+    r 2 # 1 add w 2
+  repeat
+)
+
+\macro fill_ones_f64 (
+  // `( ptr count -- )`
+  w 1 w 0  # 0 w 2
+  begin
+    r 2 r 1 lt
+  while
+    f1 r 0 r 2 # 3 shl add st64
+    r 2 # 1 add w 2
+  repeat
+)
+
+\word init_lw_scales (
+  mp # 16 add ld64 dup w 6 i64_to_f64 frsqrt wp # 8 add st64
+  r 6 r 6 imul64 w 7
+  mp # 8 add ld64 # 1 shl i64_to_f64 frsqrt wp # 16 add st64
+  wp # 8 add ld64 wp # 16 add ld64 fmul wp # 24 add st64
+  mp # 40 add ld64 i64_to_f64 frsqrt wp # 16 add ld64 fmul wp # 32 add st64
+)
+
+\word init_lw_att (
+  ap # 160 add ld64 r 6 fill_ones_f64
+  ap # 176 add ld64 r 7 wp # 8  add ld64 fill_randn_scaled
+  ap # 192 add ld64 r 7 wp # 8  add ld64 fill_randn_scaled
+  ap # 208 add ld64 r 7 wp # 8  add ld64 fill_randn_scaled
+  ap # 224 add ld64 r 7 wp # 24 add ld64 fill_randn_scaled
+)
+
+\word init_lw_mlp (
+  wp # 160 add ld64 r 6 fill_ones_f64
+  r 6 mp # 40 add ld64 imul64 w 5
+  wp # 176 add ld64 r 5 wp # 8  add ld64 fill_randn_scaled
+  wp # 192 add ld64 r 5 wp # 32 add ld64 fill_randn_scaled
+)
+
+\macro init_one_layer_weights (
+  set_layer_ptrs
+  init_lw_scales
+  init_lw_att
+  init_lw_mlp
+)
+
+\macro model_init_weights (
+  // `tok_emb ~ N(0, 0.02)` (standard GPT/Llama tied-embedding scale so initial logits have O(1) variance!)
+  mp # 104 add ld64  mp ld64 mp # 16 add ld64 imul64  \f64(0.02) fill_randn_scaled
+  # 0 wp # 40 add st64
+  begin
+    wp # 40 add ld64 mp # 8 add ld64 lt
+  while
+    wp # 40 add ld64 init_one_layer_weights
+    wp # 40 add ld64 # 1 add wp # 40 add st64
+  repeat
+  // Final RMSNorm weights = 1.0
+  mp # 104 add ld64  mp # 88 add ld64 mp # 16 add ld64 sub # 3 shl add
+  mp # 16 add ld64 fill_ones_f64
+)
+
+// --- Kernel 1: RMSNorm Forward & Backward ---
+// Forward: `( x_in w_ptr x_hat_out rstd_out y_out -- )` over `[BT, D]`
+
+\word rmsnorm_fwd_row (
+  r 0 dup r 6 vdot_val mp # 136 add ld64 fmul \f64(1e-5) fadd frsqrt
+  dup r 3 st64
+  r 0 r 2 r 6 vscale_s
+  r 2 r 1 r 4 r 6 vmul
+  r 0 r 7 add w 0
+  r 2 r 7 add w 2
+  r 3 # 8 add w 3
+  r 4 r 7 add w 4
+)
+
+\word rmsnorm_fwd (
+  w 4 w 3 w 2 w 1 w 0
+  mp # 16 add ld64 dup w 6 # 3 shl w 7
+  # 0 w 5
+  begin
+    r 5 mp # 64 add ld64 lt
+  while
+    rmsnorm_fwd_row
+    r 5 # 1 add w 5
+  repeat
+)
+
+// --- Kernel 2: Head Pack/Unpack `[B, T, H, HD] <-> [B*H, T, HD]` & RoPE ---
+// `wp+0 = src`, `wp+8 = dst`, `wp+16 = dir` (`0` = bthd->bhtd, `1` = bhtd->bthd)
+
+\word perm_heads_inner (
+  r 0 mp # 56 add ld64 imul64 r 1 add mp # 24 add ld64 imul64 r 2 add r 6 imul64 w 4
+  r 0 mp # 24 add ld64 imul64 r 2 add mp # 56 add ld64 imul64 r 1 add r 6 imul64 w 5
+  wp # 16 add ld64 # 1 lt if
+    wp ld64 r 4 add  wp # 8 add ld64 r 5 add  r 6 # 0 v ;
+  then
+  wp ld64 r 5 add  wp # 8 add ld64 r 4 add  r 6 # 0 v
+)
+
+\word perm_heads_t_loop (
+  # 0 w 1
+  begin
+    r 1 mp # 56 add ld64 lt
+  while
+    # 0 w 2
+    begin r 2 mp # 24 add ld64 lt while perm_heads_inner r 2 # 1 add w 2 repeat
+    r 1 # 1 add w 1
+  repeat
+)
+
+\word permute_heads (
+  wp # 16 add st64  wp # 8 add st64  wp st64
+  mp # 32 add ld64 # 3 shl w 6
+  # 0 w 0
+  begin
+    r 0 mp # 48 add ld64 lt
+  while
+    perm_heads_t_loop
+    r 0 # 1 add w 0
+  repeat
+)
+
+// --- Vectorized AVX2/16-Core RoPE & `vexp_neg_f64` (1-byte hooks 'l','n','s','u') ---
+
+j {->vec_hooks1a}
+:fn_swp  w 2 w 1 dup w 0 r 2 # 3 shl add w 2 begin r 0 r 2 lt while r 0 ld64 r 0 # 8 add ld64 r 1 st64 r 1 # 8 add st64 r 0 # 16 add w 0 r 1 # 16 add w 1 repeat ;
+:vec_hooks1a
+  $ # {$ - 1 - fn_swp} - # 's' k
+
+j {->vec_hooks1b}
+:fn_rph  r 1 wp # 232 add ld64 r 1 r 5 vmul r 2 wp # 240 add ld64 r 2 r 5 vmul wp # 8 add ld64 # 1 lt if r 1 r 2 r 1 r 5 vadd else \f64(-1.0) r 2 r 1 r 5 vaxpy_s then ;
+:vec_hooks1b
+  $ # {$ - 1 - fn_rph} - # 'u' k
+
+j {->vec_hooks2}
+:fn_vcl  r 1 r 2 r 3 vcopy \f64(32.0) r 4 r 2 r 3 vaxpy_s r 2 # 0 r 2 r 3 vrelu \f64(0.0009765625) r 2 dup r 3 vscale_s \f64(-0.03125) r 4 r 2 r 3 vaxpy_s ;
+:vec_hooks2
+  $ # {$ - 1 - fn_vcl} - # 'l' k
+
+j {->vec_hooks3}
+:fn_vhp  \f64(0.008333333333333333) r 2 r 1 r 3 vscale_s \f64(0.041666666666666664) r 4 r 1 r 3 vaxpy_s r 1 r 2 r 1 r 3 vmul \f64(0.16666666666666666) r 4 r 1 r 3 vaxpy_s r 1 r 2 r 1 r 3 vmul \f64(0.5) r 4 r 1 r 3 vaxpy_s ;
+:vec_hooks3
+  $ # {$ - 1 - fn_vhp} - # 'n' k
+
+\macro swap_adj_pairs ( s )
+\macro rope_head_vec  ( u )
+\macro vexp_clamp_u   ( l )
+\macro vexp_horner_p5 ( n )
+
+\word rope_bhtd_inplace (
+  wp # 8 add st64  dup wp st64
+  mp # 184 add ld64
+  mp # 64 add ld64 mp # 16 add ld64 imul64 swap_adj_pairs
+  wp ld64 w 1
+  mp # 184 add ld64 w 2
+  mp # 48 add ld64 mp # 24 add ld64 imul64 w 4
+  mp # 56 add ld64 mp # 32 add ld64 imul64 dup w 5 # 3 shl w 6
+  # 0 w 0
+  begin
+    r 0 r 4 lt
+  while
+    rope_head_vec
+    r 1 r 6 add w 1
+    r 2 r 6 add w 2
+    r 0 # 1 add w 0
+  repeat
+)
+
+\word vexp_neg_f64 (
+  w 3 w 2 w 1
+  wp # 224 add ld64 w 4
+  vexp_clamp_u
+  vexp_horner_p5
+  r 1 r 2 r 1 r 3 vmul  r 1 r 4 r 1 r 3 vadd
+  r 1 r 2 r 1 r 3 vmul  r 1 r 4 r 1 r 3 vadd
+  # 0 w 0
+  begin
+    r 0 # 10 lt
+  while
+    r 1 dup r 1 r 3 vmul
+    r 0 # 1 add w 0
+  repeat
+)
+
+// --- Kernel 3: Vectorized Causal Softmax Forward & Backward on `[T, T]` ---
+
+\macro f64_ukey63 (
+  dup # 63 shr r 10 and r 10 add # 1 add xor # 1 shr r 10 and
+)
+
+\word causal_sm_max_loop (
+  begin
+    r 4 r 7 lt
+  while
+    r 4 ld64 dup f64_ukey63
+    dup r 9 gt if w 9 w 6 else drop drop then
+    r 4 # 8 add w 4
+  repeat
+)
+
+\macro causal_sm_max (
+  L {{0x7fffffffffffffff}} w 10
+  r 1 ld64 dup w 6 f64_ukey63 w 9
+  r 1 # 8 add w 4
+  r 1 r 3 # 3 shl add w 7
+  causal_sm_max_loop
+)
+
+\word causal_sm_sub_row (
+  r 0 # 1 add w 3
+  causal_sm_max
+  r 1 r 2 r 3 vcopy
+  r 6 f64_neg  wp # 224 add ld64  r 2  r 3 vaxpy_s
+  r 1 r 8 add w 1
+  r 2 r 8 add w 2
+)
+
+\word causal_sm_norm_row (
+  r 0 # 1 add w 3
+  r 5 r 3 sub dup # 0 gt if
+    r 2 r 3 # 3 shl add swap vzero
+  else
+    drop
+  then
+  r 2  wp # 224 add ld64  r 3 vdot_val frcp
+  r 2  dup  r 3 vscale_s
+  r 2 r 8 add w 2
+)
+
+\word causal_softmax_fwd (
+  dup wp # 40 add st64 w 2  w 1
+  mp # 56 add ld64 dup w 5 # 3 shl w 8
+  # 0 w 0
+  begin r 0 r 5 lt while causal_sm_sub_row r 0 # 1 add w 0 repeat
+  wp # 40 add ld64  mp # 240 add ld64  r 5 dup imul64  vexp_neg_f64
+  wp # 40 add ld64 w 2
+  # 0 w 0
+  begin r 0 r 5 lt while causal_sm_norm_row r 0 # 1 add w 0 repeat
+)
+
+// --- Kernel 4: Multi-Head Causal Attention Forward & Backward Across `B * H` Heads ---
+
+\macro att_head_offsets (
+  mp # 56 add ld64 dup w 12 mp # 32 add ld64 dup w 13 imul64 # 3 shl r 11 imul64 w 14
+  r 12 r 12 imul64 dup w 15 # 3 shl r 11 imul64 wp # 48 add st64
+)
+
+\word att_fwd_qk (
+  att_head_offsets
+  wp # 112 add ld64 r 14 add  mp # 240 add ld64  r 12 r 13 mat_transpose_f64
+  wp # 104 add ld64 r 14 add  mp # 240 add ld64  mp # 232 add ld64  r 12 r 12 r 13 mm_set
+  mp # 144 add ld64  mp # 232 add ld64  dup  r 15 vscale_s
+)
+
+\word att_fwd_one_head (
+  att_fwd_qk
+  mp # 232 add ld64  wp # 128 add ld64 wp # 48 add ld64 add  causal_softmax_fwd
+  wp # 128 add ld64 wp # 48 add ld64 add
+  wp # 120 add ld64 r 14 add
+  mp # 192 add ld64 r 14 add
+  r 12 r 13 r 12 mm_set
+)
+
+// --- Full Transformer Layer Forward (`x_cur` in `mp+216`, length `BT*D`) ---
+
+\word fwd_att_qkv (
+  mp # 216 add ld64  ap # 160 add ld64  wp # 80 add ld64  wp # 88 add ld64  wp # 96 add ld64  rmsnorm_fwd
+  mp # 64 add ld64 w 12  mp # 16 add ld64 w 13
+  wp # 96 add ld64  ap # 176 add ld64  mp # 192 add ld64  r 12 r 13 r 13 mm_set
+  wp # 96 add ld64  ap # 192 add ld64  mp # 200 add ld64  r 12 r 13 r 13 mm_set
+  wp # 96 add ld64  ap # 208 add ld64  mp # 208 add ld64  r 12 r 13 r 13 mm_set
+)
+
+\word fwd_att_rope_heads (
+  mp # 192 add ld64  wp # 104 add ld64  # 0 permute_heads
+  mp # 200 add ld64  wp # 112 add ld64  # 0 permute_heads
+  mp # 208 add ld64  wp # 120 add ld64  # 0 permute_heads
+  wp # 104 add ld64 # 0 rope_bhtd_inplace
+  wp # 112 add ld64 # 0 rope_bhtd_inplace
+  mp # 48 add ld64 mp # 24 add ld64 imul64 wp # 56 add st64
+  # 0 w 11
+  begin r 11 wp # 56 add ld64 lt while att_fwd_one_head r 11 # 1 add w 11 repeat
+)
+
+\word fwd_att_out_proj (
+  mp # 192 add ld64  wp # 136 add ld64  # 1 permute_heads
+  wp # 136 add ld64  ap # 224 add ld64  mp # 192 add ld64
+  mp # 64 add ld64  mp # 16 add ld64  dup  mm_set
+  mp # 216 add ld64  mp # 192 add ld64  mp # 216 add ld64
+  mp # 64 add ld64 mp # 16 add ld64 imul64  vadd
+)
+
+\word fwd_mlp_1 (
+  mp # 216 add ld64  wp # 160 add ld64  wp # 144 add ld64  wp # 152 add ld64  wp # 208 add ld64  rmsnorm_fwd
+  mp # 64 add ld64 w 12  mp # 16 add ld64 w 13  mp # 40 add ld64 w 14
+  r 12 r 14 imul64 w 15
+  wp # 208 add ld64  wp # 176 add ld64  mp # 192 add ld64  r 12 r 14 r 13 mm_set
+  mp # 192 add ld64  # 0  wp # 216 add ld64  r 15 vrelu
+)
+
+\word fwd_mlp_2 (
+  wp # 216 add ld64  dup  mp # 192 add ld64  r 15 vmul
+  mp # 192 add ld64  wp # 192 add ld64  mp # 200 add ld64  r 12 r 13 r 14 mm_set
+  mp # 216 add ld64  mp # 200 add ld64  mp # 216 add ld64  r 12 r 13 imul64 vadd
+)
+
+\macro forward_one_layer (
+  set_layer_ptrs
+  fwd_att_qkv  fwd_att_rope_heads  fwd_att_out_proj
+  fwd_mlp_1    fwd_mlp_2
+)
+
+// --- Embedding Gather & Output Cross-Entropy Softmax ---
+
+\word embed_fwd_gather (
+  mp # 16 add ld64 # 3 shl w 2
+  mp # 160 add ld64 w 3
+  mp # 104 add ld64 w 4
+  mp # 216 add ld64 w 5
+  # 0 w 0
+  begin
+    r 0 mp # 64 add ld64 lt
+  while
+    r 3 r 0 # 1 shl add ld16 r 2 imul64 r 4 add
+    r 5 r 0 r 2 imul64 add
+    r 2 # 0 v
+    r 0 # 1 add w 0
+  repeat
+)
+
+\word ce_sub_max_row (
+  r 5 w 3 causal_sm_max
+  r 6 f64_neg  wp # 224 add ld64  r 1  r 5 vaxpy_s
+  r 1 r 8 add w 1
+)
+
+\word ce_one_row_grad (
+  mp # 152 add ld64 r 7 fdiv  r 1  dup  r 5 vscale_s
+  r 1 r 3 # 3 shl add dup ld64 mp # 152 add ld64 fsub swap st64
+  r 1 r 8 add w 1
+)
+
+\word ce_one_row (
+  r 1  wp # 224 add ld64  r 5 vdot_val w 7
+  r 2 r 0 # 1 shl add ld16 w 3
+  r 1 r 3 # 3 shl add ld64 r 7 fdiv
+  dup \f64(1e-30) f64_lt if drop \f64(1e-30) then
+  fln wp # 64 add ld64 swap fsub wp # 64 add st64
+  ce_one_row_grad
+)
+
+\word ce_sub_all_rows (
+  mp ld64 dup w 5 # 3 shl w 8
+  mp # 224 add ld64 w 1
+  # 0 w 0
+  begin r 0 mp # 64 add ld64 lt while ce_sub_max_row r 0 # 1 add w 0 repeat
+  mp # 224 add ld64  mp # 184 add ld64  mp # 64 add ld64 r 5 imul64  vexp_neg_f64
+)
+
+\word ce_loss_and_dlogits (
+  ce_sub_all_rows
+  mp # 224 add ld64 w 1
+  mp # 168 add ld64 w 2
+  # 0 wp # 64 add st64
+  # 0 w 0
+  begin r 0 mp # 64 add ld64 lt while ce_one_row r 0 # 1 add w 0 repeat
+  wp # 64 add ld64 mp # 152 add ld64 fmul mp # 176 add st64
+)
+
+// --- Top-Level `model_forward` & `model_backward` ---
+
+\word fwd_final_head (
+  mp # 104 add ld64  mp # 88 add ld64 mp # 16 add ld64 sub # 3 shl add
+  mp # 216 add ld64 swap  ap # 96 add ld64  ap # 104 add ld64  ap # 112 add ld64  rmsnorm_fwd
+  mp # 104 add ld64  mp # 184 add ld64  mp ld64  mp # 16 add ld64  mat_transpose_f64
+  ap # 112 add ld64  mp # 184 add ld64  mp # 224 add ld64
+  mp # 64 add ld64   mp        ld64     mp # 16 add ld64  mm_set
+)
+
+// `( inputs_u16 targets_u16_or_0 -- loss_or_0 )`
+\word model_forward (
+  mp # 168 add st64  mp # 160 add st64
+  embed_fwd_gather
+  # 0 wp # 72 add st64
+  begin
+    wp # 72 add ld64 mp # 8 add ld64 lt
+  while
+    wp # 72 add ld64 forward_one_layer
+    wp # 72 add ld64 # 1 add wp # 72 add st64
+  repeat
+  fwd_final_head
+  mp # 168 add ld64 nonzero64 if
+    ce_loss_and_dlogits
+    mp # 176 add ld64 ;
+  then
+  # 0
+)

@@ -1,0 +1,110 @@
+// llm/gradcheck.var — Exhaustive Analytic vs Central Finite-Difference Gradient Verifier
+//
+// Instantiates a 2-layer, 2-head Llama Transformer (`V=12, L=2, D=8, H=2, HD=4, FF=16, B=2, T=5`,
+// `N_PARAMS = 1,192`) using the EXACT `llm/model.var` forward and backward kernels, perturbs ALL
+// parameters (including RMSNorm scales, RoPE Q/K projections, causal attention, ReLU^2 MLP, and
+// tied input/output embeddings), and verifies every single analytic gradient against
+// `(L(theta + 1e-5) - L(theta - 1e-5)) / (2e-5)` (`max_abs_err < 1e-6`).
+
+\include("math.var")
+\include("model.var")
+\include("model_bwd.var")
+
+\word gp ( hp L {{1600}} add )
+
+\word fd_eval_param (
+  gp # 112 add ld64 # 3 shl w 14
+  gp ld64 r 14 add ld64 gp # 24 add st64
+  mp # 104 add ld64 r 14 add dup gp # 32 add st64
+  ld64 gp # 40 add st64
+  gp # 40 add ld64 \f64(1e-5) fadd gp # 32 add ld64 st64
+  gp # 8 add ld64  gp # 16 add ld64  model_forward gp # 48 add st64
+  gp # 40 add ld64 \f64(1e-5) fsub gp # 32 add ld64 st64
+  gp # 8 add ld64  gp # 16 add ld64  model_forward gp # 56 add st64
+  gp # 40 add ld64 gp # 32 add ld64 st64
+)
+
+\word check_one_param_grad (
+  fd_eval_param
+  gp # 48 add ld64 gp # 56 add ld64 fsub \f64(50000.0) fmul
+  dup gp # 64 add st64
+  gp # 24 add ld64 fsub f64_abs
+  dup gp # 72 add ld64 f64_gt if
+    gp # 72 add st64
+    gp # 112 add ld64 gp # 80 add st64
+    gp # 24 add ld64 gp # 88 add st64
+    gp # 64 add ld64 gp # 96 add st64 ;
+  then
+  drop
+)
+
+// --- Setup Tiny Multi-Layer Config (`V=12, L=2, D=8, H=2, HD=4, FF=16, B=2, T=5`) ---
+# 12 mp        st64
+# 2  mp # 8  add st64
+# 8  mp # 16 add st64
+# 2  mp # 24 add st64
+# 4  mp # 32 add st64
+# 16 mp # 40 add st64
+# 2  mp # 48 add st64
+# 5  mp # 56 add st64
+
+L {{424242}} rng_seed
+model_alloc
+
+// Initialize ALL `N_PARAMS` (`1,192`) with random N(0, 0.35) so RMSNorm weights != 1.0
+// and ReLU^2 sees active positive & negative pre-activations!
+mp # 104 add ld64  mp # 88 add ld64  \f64(0.35) fill_randn_scaled
+
+// Allocate synthetic batch `inputs[10]` and `targets[10]` (with repeated tokens to test tied scatter+head!)
+# 64 # 3 ~ gp # 8  add st64
+# 64 # 3 ~ gp # 16 add st64
+# 0 w 0
+begin
+  r 0 # 10 lt
+while
+  r 0 # 3 imul64 # 1 add # 12 umod64  gp # 8  add ld64 r 0 # 1 shl add st16
+  r 0 # 5 imul64 # 2 add # 12 umod64  gp # 16 add ld64 r 0 # 1 shl add st16
+  r 0 # 1 add w 0
+repeat
+
+// Run analytic forward + backward once and snapshot `grads` into `analytic_grads` (`gp+0`)
+mp # 88 add ld64 # 3 shl # 3 ~ gp st64
+gp # 8 add ld64  gp # 16 add ld64  model_forward gp # 104 add st64
+model_backward
+mp # 112 add ld64  gp ld64  mp # 88 add ld64  vcopy
+
+S {g1e - g1s} :g1s "[gradcheck] N_PARAMS=" :g1e print_str
+mp # 88 add ld64 print_i64
+S {g2e - g2s} :g2s " loss=" :g2e print_str
+gp # 104 add ld64 print_f64 print_nl
+
+// Exhaustively check ALL 1,192 parameters!
+# 0 gp # 72 add st64
+# 0 gp # 80 add st64
+# 0 gp # 112 add st64
+begin
+  gp # 112 add ld64 mp # 88 add ld64 lt
+while
+  check_one_param_grad
+  gp # 112 add ld64 # 1 add gp # 112 add st64
+repeat
+
+S {g3e - g3s} :g3s "[gradcheck] checked all " :g3e print_str
+mp # 88 add ld64 print_i64
+S {g4e - g4s} :g4s " params! worst_idx=" :g4e print_str
+gp # 80 add ld64 print_i64
+S {g5e - g5s} :g5s " analytic=" :g5e print_str
+gp # 88 add ld64 print_f64
+S {g6e - g6s} :g6s " num_fd=" :g6e print_str
+gp # 96 add ld64 print_f64
+S {g7e - g7s} :g7s " max_err_x1e9=" :g7e print_str
+gp # 72 add ld64 \f64(1000000000.0) fmul f64_round_i64 print_i64
+print_nl
+
+gp # 72 add ld64 \f64(1e-6) f64_lt if
+  S {ok_e - ok_s} :ok_s "[gradcheck] PASS (max absolute gradient error < 1e-6 across all tensors!)\n" :ok_e print_str
+else
+  S {er_e - er_s} :er_s "[gradcheck] FAIL: gradient error >= 1e-6!\n" :er_e print_str
+  # 1 # 0 ~
+then
+;

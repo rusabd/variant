@@ -1,0 +1,274 @@
+// llm/train.var — Pure-Variant 3.67M Llama Transformer Trainer on Simple English Wikipedia
+//
+// Model: `VOCAB=2048, LAYERS=4, D_MODEL=256, N_HEADS=4, HEAD_DIM=64, D_FF=1024, SEQ_LEN=256`
+//        (`3,672,320` tied parameters, `BATCH=8` -> `2,048` tokens/step)
+// Optimizer: 16-core AVX2 AdamW (`beta1=0.9, beta2=0.95, wd=0.1, grad_clip=1.0`),
+//            linear warmup + cosine LR decay, periodic validation loss/perplexity,
+//            auto-resume & binary checkpointing (`llm/checkpoints/`), and live samples.
+
+\include("math.var")
+\include("model.var")
+\include("model_bwd.var")
+\include("optim.var")
+
+// Lightweight BPE Vocab Decoder (`0` IVT `\word` slots — loads `bpe_vocab.bin` for live samples!)
+\macro bp_v ( hp L {{256}} add )
+\macro bpe_load_decoder (
+  L {{76864}} # 3 ~ bp_v st64
+  S {bv_e - bv_s} :bv_s "llm/data/bpe_vocab.bin\0" :bv_e drop open_ro
+  dup # 0 lt if
+    S {be_e - be_s} :be_s "error: cannot open llm/data/bpe_vocab.bin\n" :be_e print_str
+    # 1 # 0 ~
+  then
+  dup bp_v ld64 L {{76824}} read_full drop
+  close_fd
+)
+\macro bpe_decode_tok (
+  dup bp_v ld64 L {{11288}} add swap # 5 shl add
+  swap bp_v ld64 L {{7192}} add swap # 1 shl add ld16
+)
+\macro bpe_print_tok ( bpe_decode_tok print_str )
+
+\include("sampler.var")
+
+j {->tr_hooks}
+:fn_trp hp L {{2048}} add ;
+:tr_hooks
+  $ # {$ - 1 - fn_trp} - # 'C' k
+\macro trp ( C )
+
+// `trp` map:
+//   +0  : train_ptr (`u16*`)      +8  : n_train_toks
+//   +16 : val_ptr   (`u16*`)      +24 : n_val_toks
+//   +32 : batch_x   (`u16[BT]`)   +40 : batch_y (`u16[BT]`)
+//   +48 : gen_buf   (`u16[512]`)  +56 : t0_ms (training start clock_ms)
+//   +64 : steps_since_start       +72 : train_loss_ema
+//   +80 : log_every               +88 : eval_every
+
+\macro load_tok_split (
+  // `( cstr_path -- buf_ptr n_toks )`
+  open_ro dup # 0 lt if
+    S {te_e - te_s} :te_s "error: cannot open tokenized data split\n" :te_e print_str
+    # 1 # 0 ~
+  then
+  w 3
+  r 3 file_size_fd w 4
+  r 4 # 64 add # 3 ~ w 5
+  r 3 r 5 r 4 read_full drop
+  r 3 close_fd
+  r 5  r 4 # 1 shr
+)
+
+\word copy_batch_seq (
+  r 0 r 2 imul64 w 5
+  r 4         trp # 32 add ld64 r 5 add  r 2 # 0 v
+  r 4 # 2 add trp # 40 add ld64 r 5 add  r 2 # 0 v
+)
+
+\word sample_train_batch (
+  mp # 56 add ld64 dup w 1 # 1 shl w 2
+  trp # 8 add ld64 r 1 sub # 2 sub w 3
+  # 0 w 0
+  begin
+    r 0 mp # 48 add ld64 lt
+  while
+    rng_u64 r 3 umod64 # 1 shl trp ld64 add w 4
+    copy_batch_seq
+    r 0 # 1 add w 0
+  repeat
+)
+
+\word fill_val_batch (
+  mp # 56 add ld64 dup w 1 # 1 shl w 2
+  trp # 24 add ld64 L {{80}} udiv64 w 3
+  # 0 w 0
+  begin
+    r 0 mp # 48 add ld64 lt
+  while
+    r 6 mp # 48 add ld64 imul64 r 0 add r 3 imul64 # 1 shl trp # 16 add ld64 add w 4
+    copy_batch_seq
+    r 0 # 1 add w 0
+  repeat
+)
+
+\word eval_val_loss (
+  trp w 7
+  # 0 r 7 # 96 add st64
+  # 0 r 7 # 104 add st64
+  begin
+    trp # 104 add ld64 # 8 lt
+  while
+    trp # 104 add ld64 w 6
+    fill_val_batch
+    trp w 7
+    r 7 # 32 add ld64  r 7 # 40 add ld64  model_forward
+    trp w 7
+    r 7 # 96 add ld64 fadd r 7 # 96 add st64
+    r 7 # 104 add ld64 # 1 add r 7 # 104 add st64
+  repeat
+  trp # 96 add ld64 \f64(0.125) fmul
+)
+
+\word log_train_step_p1 (
+  S {l1e - l1s} :l1s "[step " :l1e print_str
+  op # 40 add ld64 print_i64
+  # '/' print_char
+  op # 48 add ld64 print_i64
+  S {l2e - l2s} :l2s "] loss=" :l2e print_str
+  mp # 176 add ld64 print_f64
+  S {l3e - l3s} :l3s " ppl=" :l3e print_str
+  mp # 176 add ld64 fexp print_f64
+)
+
+\word log_train_lr_gn (
+  S {l4e - l4s} :l4s " lr=" :l4e print_str
+  op # 112 add ld64 print_f64
+  S {l5e - l5s} :l5s " gnorm=" :l5e print_str
+  op # 120 add ld64 print_f64
+)
+
+\word log_train_perf (
+  clock_ms trp # 56 add ld64 sub dup # 1 lt if drop # 1 then w 6
+  S {l6e - l6s} :l6s " tok/s=" :l6e print_str
+  trp # 64 add ld64 mp # 64 add ld64 imul64 L {{1000}} imul64 r 6 udiv64 print_i64
+  S {l7e - l7s} :l7s " elapsed_s=" :l7e print_str
+  r 6 L {{1000}} udiv64 print_i64
+  print_nl
+)
+
+\word run_live_sample (
+  S {sp1e - sp1s} :sp1s "  [sample] # April  April" :sp1e print_str
+  trp ld64  trp # 48 add ld64  # 10 # 0 v
+  trp # 48 add ld64  # 5  # 40  \f64(0.8)  # 40  generate_stream drop
+  print_nl
+)
+
+\word save_best_ckpt (
+  trp # 112 add ld64 op # 128 add ld64 f64_lt if
+    trp # 112 add ld64 op # 128 add st64
+    S {ck2e - ck2s} :ck2s "llm/checkpoints/ckpt_best.bin\0" :ck2e drop ckpt_save
+    S {nb_e - nb_s} :nb_s "  [ckpt] saved best checkpoint\n" :nb_e print_str
+  then
+)
+
+\word run_eval_and_ckpt (
+  eval_val_loss dup trp # 112 add st64
+  S {v1e - v1s} :v1s ">>> [eval step " :v1e print_str
+  op # 40 add ld64 print_i64
+  S {v2e - v2s} :v2s "] val_loss=" :v2e print_str
+  dup print_f64
+  S {v3e - v3s} :v3s " val_ppl=" :v3e print_str
+  fexp print_f64 print_nl
+  save_best_ckpt
+  S {ck1e - ck1s} :ck1s "llm/checkpoints/ckpt_latest.bin\0" :ck1e drop ckpt_save
+  run_live_sample
+)
+
+\word train_step_checks (
+  trp # 64 add ld64 # 1 add trp # 64 add st64
+  op # 40 add ld64 trp # 80 add ld64 umod64 # 1 lt if
+    log_train_step_p1  log_train_lr_gn  log_train_perf
+  then
+  op # 40 add ld64 trp # 88 add ld64 umod64 # 1 lt if
+    run_eval_and_ckpt
+  then
+)
+
+\word train_one_step (
+  sample_train_batch
+  trp # 32 add ld64  trp # 40 add ld64  model_forward drop
+  model_backward
+  optim_step
+  train_step_checks
+)
+
+// --- Main Training Entry Point ---
+L {{2048}} mp        st64   // VOCAB
+# 4        mp # 8  add st64 // LAYERS
+L {{256}}  mp # 16 add st64 // D_MODEL
+# 4        mp # 24 add st64 // N_HEADS
+# 64       mp # 32 add st64 // HEAD_DIM
+L {{1024}} mp # 40 add st64 // D_FF
+# 8        mp # 48 add st64 // BATCH
+L {{256}}  mp # 56 add st64 // SEQ_LEN
+
+L {{1337}} rng_seed
+bpe_load_decoder
+model_alloc
+optim_init
+
+// Training schedule defaults (`1,500` steps x `2,048` tok/step = `3.07M` tokens; adjustable)
+// Production training schedule: 1,000 steps x 2,048 tok/step = 2,048,000 BPE tokens (~22 min on 16 cores)
+L {{1000}}         op # 48 add st64  // max_steps = 1000
+# 50               op # 56 add st64  // warmup_steps = 50
+\f64(0.002)        op # 64 add st64  // max_lr = 2.0e-3
+\f64(0.0002)       op # 72 add st64  // min_lr = 2.0e-4
+\f64(0.1)          op # 80 add st64  // weight_decay = 0.1
+\f64(1.0)          op # 88 add st64  // grad_clip = 1.0
+# 25               trp # 80 add st64 // log_every = 25
+# 100              trp # 88 add st64 // eval_every = 100
+
+// Load tokenized train & val splits
+S {tf_e - tf_s} :tf_s "llm/data/train_tokens.bin\0" :tf_e drop load_tok_split
+trp # 8 add st64  trp st64
+S {vf_e - vf_s} :vf_s "llm/data/val_tokens.bin\0" :vf_e drop load_tok_split
+trp # 24 add st64  trp # 16 add st64
+
+mp # 64 add ld64 # 1 shl dup # 3 ~ trp # 32 add st64
+# 3 ~ trp # 40 add st64
+L {{4096}} # 3 ~ trp # 48 add st64
+
+S {hd1e - hd1s} :hd1s "[train] Variant 3.67M Llama | params=" :hd1e print_str
+mp # 88 add ld64 print_i64
+S {hd2e - hd2s} :hd2s " | train_toks=" :hd2e print_str
+trp # 8 add ld64 print_i64
+S {hd3e - hd3s} :hd3s " | val_toks=" :hd3e print_str
+trp # 24 add ld64 print_i64 print_nl
+
+\word log_fresh_eval0 (
+  S {fr_e - fr_s} :fr_s "[train] fresh init; step-0 eval: val_loss=" :fr_e print_str
+  eval_val_loss dup print_f64
+  S {v0_2e - v0_2s} :v0_2s " val_ppl=" :v0_2e print_str
+  fexp print_f64 print_nl
+)
+
+// Auto-resume from `llm/checkpoints/ckpt_latest.bin` if present, else fresh init (no >127B branch!)
+S {rs_e - rs_s} :rs_s "llm/checkpoints/ckpt_latest.bin\0" :rs_e drop ckpt_load
+dup trp # 120 add st64 if
+  S {ar1e - ar1s} :ar1s "[train] auto-resumed checkpoint at step=" :ar1e print_str
+  op # 40 add ld64 print_i64
+  S {ar2e - ar2s} :ar2s " best_val_loss=" :ar2e print_str
+  op # 128 add ld64 print_f64 print_nl
+then
+trp # 120 add ld64 not if
+  mp # 104 add ld64  mp ld64 mp # 16 add ld64 imul64  \f64(0.02) fill_randn_scaled
+then
+trp # 120 add ld64 not if
+  # 0 wp # 40 add st64
+  begin
+    wp # 40 add ld64 mp # 8 add ld64 lt
+  while
+    wp # 40 add ld64 init_one_layer_weights
+    wp # 40 add ld64 # 1 add wp # 40 add st64
+  repeat
+then
+trp # 120 add ld64 not if
+  mp # 104 add ld64  mp # 88 add ld64 mp # 16 add ld64 sub # 3 shl add
+  mp # 16 add ld64 fill_ones_f64
+  log_fresh_eval0
+then
+
+clock_ms trp # 56 add st64
+# 0 trp # 64 add st64
+
+begin
+  op # 40 add ld64 op # 48 add ld64 lt
+while
+  train_one_step
+repeat
+
+S {fn_e - fn_s} :fn_s "[train] training complete! best_val_loss=" :fn_e print_str
+op # 128 add ld64 dup print_f64
+S {fp_e - fp_s} :fp_s " best_val_ppl=" :fp_e print_str
+fexp print_f64 print_nl
+;
