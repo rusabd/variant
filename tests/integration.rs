@@ -2321,3 +2321,153 @@ fn test_vec_sum_and_max_f64_f32_1t_16t_and_jit_parity() {
         assert_eq!(f32::from_bits(st[6] as u32), f32::NEG_INFINITY);
     }
 }
+
+#[test]
+fn test_inline_jit_f32_and_reduction_avx2_all_tail_lengths_and_reg_preservation() {
+    // Exhaustively test inline JIT AVX2+FMA emission for:
+    //   - f32 elementwise & FMA/dot ops: `saxpy (7)`, `sdot (8)`, `sadd (12)`, `smul (13)`, `sscale (14)`, `srelu (15)`
+    //   - f64 & f32 reductions: `vsum (18)`, `vmax (19)`, `ssum (20)`, `smax (21)`
+    // across BOTH register-direct (`r 0 r 1 r 2 r 3 # <op> V`) and stack-based (`... # <op> V`)
+    // callsites, across every SIMD boundary/tail length (0, 1, 3, 4, 7, 8, 15, 16, 31, 32, 33, 63, 64, 99),
+    // AND verifying hw-pinned `r0..r3` (`R8..R11`) + live `RBP` TOS preservation!
+    let max_n = 128usize;
+    let a32: Vec<f32> = (0..max_n)
+        .map(|i| -12.5 + ((i * 29 + 5) % 97) as f32 * 0.25)
+        .collect();
+    let b32: Vec<f32> = (0..max_n)
+        .map(|i| -8.0 + ((i * 17 + 11) % 83) as f32 * 0.125)
+        .collect();
+    let neg32: Vec<f32> = (0..max_n)
+        .map(|i| -200.0 - ((i * 43 + 7) % 113) as f32 * 0.5)
+        .collect();
+    let neg64: Vec<f64> = (0..max_n)
+        .map(|i| -300.0 - ((i * 53 + 9) % 127) as f64 * 0.25)
+        .collect();
+    let alpha32: f32 = 1.75;
+
+    let src = r#"
+        \include("linalg.var")
+
+        // Pure-return fast_block exercising register-direct AND stack-based inline AVX2 ops
+        // Inputs in r0=a32, r1=b32, r2=dst32, r3=len, r4=&alpha32, r5=neg32, r6=neg64, r7=out_scalar
+        \proc run_all_inline_ops (
+            // Keep a live sentinel on TOS (`RBP`) across register-direct inline AVX2 calls!
+            L {{0x13579bdf2468ace0}}
+
+            // 1. Register-direct `sadd` (12), `smul` (13), `sscale` (14), `saxpy` (7), `srelu` (15)
+            r 0 r 1 r 2 r 3 sadd
+            r 2 r 1 r 2 r 3 smul
+            r 4 r 0 r 8 r 3 sscale
+            r 4 r 1 r 2 r 3 saxpy
+            r 8 r 1 r 9 r 3 srelu
+
+            // 2. Stack-based `sdot` (8), `ssum` (20), `smax` (21), `vsum` (18), `vmax` (19)
+            r 0 r 1 r 7 r 3 sdot
+            r 5 # 0 r 7 # 4 add r 3 ssum
+            r 5 # 0 r 7 # 8 add r 3 smax
+            r 6 # 0 r 7 # 16 add r 3 vsum
+            r 6 # 0 r 7 # 24 add r 3 vmax
+
+            // Verify r0..r3 and TOS sentinel survived untouched!
+            r 3 xor
+        )
+
+        run_all_inline_ops
+        ;
+    "#;
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let code = assemble_str(src, Some(&base)).expect("assemble inline f32 avx2 test");
+
+    for &len in &[0usize, 1, 3, 4, 7, 8, 15, 16, 31, 32, 33, 63, 64, 99] {
+        let mut dst_interp = vec![-777.0f32; max_n];
+        let mut scale_interp = vec![-777.0f32; max_n];
+        let mut relu_interp = vec![-777.0f32; max_n];
+        let mut sc_interp = [0u64; 4];
+
+        let mut dst_jit = vec![-777.0f32; max_n];
+        let mut scale_jit = vec![-777.0f32; max_n];
+        let mut relu_jit = vec![-777.0f32; max_n];
+        let mut sc_jit = [0u64; 4];
+
+        for use_jit in [false, true] {
+            let mut vm = Vm::new();
+            let entry = vm.load_chunk(&code).expect("load");
+            vm.ctx.regs[0] = a32.as_ptr() as u64;
+            vm.ctx.regs[1] = b32.as_ptr() as u64;
+            vm.ctx.regs[2] = if use_jit {
+                dst_jit.as_mut_ptr() as u64
+            } else {
+                dst_interp.as_mut_ptr() as u64
+            };
+            vm.ctx.regs[3] = len as u64;
+            vm.ctx.regs[4] = (&alpha32 as *const f32) as u64;
+            vm.ctx.regs[5] = neg32.as_ptr() as u64;
+            vm.ctx.regs[6] = neg64.as_ptr() as u64;
+            vm.ctx.regs[7] = if use_jit {
+                sc_jit.as_mut_ptr() as u64
+            } else {
+                sc_interp.as_mut_ptr() as u64
+            };
+            vm.ctx.regs[8] = if use_jit {
+                scale_jit.as_mut_ptr() as u64
+            } else {
+                scale_interp.as_mut_ptr() as u64
+            };
+            vm.ctx.regs[9] = if use_jit {
+                relu_jit.as_mut_ptr() as u64
+            } else {
+                relu_interp.as_mut_ptr() as u64
+            };
+
+            let res = if use_jit {
+                let mut jit = JitEngine::new(&mut vm);
+                jit.run(&mut vm, entry)
+            } else {
+                vm.run_from(entry)
+            };
+            assert!(matches!(res, HaltReason::Returned(_)), "len={len} jit={use_jit}");
+            assert_eq!(
+                vm.stack_slice(),
+                &[0x1357_9bdf_2468_ace0u64 ^ (len as u64)],
+                "TOS/r3 clobbered at len={len} jit={use_jit}"
+            );
+            assert_eq!(vm.ctx.regs[0], a32.as_ptr() as u64);
+            assert_eq!(vm.ctx.regs[1], b32.as_ptr() as u64);
+            assert_eq!(vm.ctx.regs[3], len as u64);
+        }
+
+        for i in 0..max_n {
+            assert!(
+                (dst_jit[i] - dst_interp[i]).abs() <= 1e-5,
+                "dst mismatch len={len} i={i}: jit={} interp={}",
+                dst_jit[i],
+                dst_interp[i]
+            );
+            assert_eq!(scale_jit[i], scale_interp[i], "sscale mismatch len={len} i={i}");
+            assert_eq!(relu_jit[i], relu_interp[i], "srelu mismatch len={len} i={i}");
+        }
+        let sc_i_32 = unsafe { std::slice::from_raw_parts(sc_interp.as_ptr() as *const f32, 3) };
+        let sc_j_32 = unsafe { std::slice::from_raw_parts(sc_jit.as_ptr() as *const f32, 3) };
+        assert!((sc_j_32[0] - sc_i_32[0]).abs() <= 1e-3, "sdot mismatch len={len}");
+        assert!((sc_j_32[1] - sc_i_32[1]).abs() <= 1e-3, "ssum mismatch len={len}");
+        assert_eq!(
+            sc_j_32[2].to_bits(),
+            sc_i_32[2].to_bits(),
+            "smax mismatch len={len}: jit={} interp={}",
+            sc_j_32[2],
+            sc_i_32[2]
+        );
+        let vsum_i = f64::from_bits(sc_interp[2]);
+        let vsum_j = f64::from_bits(sc_jit[2]);
+        let vmax_i = f64::from_bits(sc_interp[3]);
+        let vmax_j = f64::from_bits(sc_jit[3]);
+        assert!((vsum_j - vsum_i).abs() <= 1e-9, "vsum mismatch len={len}");
+        assert_eq!(
+            vmax_j.to_bits(),
+            vmax_i.to_bits(),
+            "vmax mismatch len={len}: jit={} interp={}",
+            vmax_j,
+            vmax_i
+        );
+    }
+}

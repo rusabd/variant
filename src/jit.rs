@@ -14,7 +14,9 @@ use crate::vm::{
     PRIM_VIRAL, PRIM_XOR, REG_INDEX_MASK, Vm, VmCtx, viral_copy_xor,
 };
 use variant_core::{
-    VEC_F64_ADD, VEC_F64_AXPY, VEC_F64_DOT, VEC_F64_MUL, VEC_F64_RELU, VEC_F64_SCALE,
+    VEC_F32_ADD, VEC_F32_AXPY, VEC_F32_DOT, VEC_F32_MAX, VEC_F32_MUL, VEC_F32_RELU, VEC_F32_SCALE,
+    VEC_F32_SUM, VEC_F64_ADD, VEC_F64_AXPY, VEC_F64_DOT, VEC_F64_MAX, VEC_F64_MUL, VEC_F64_RELU,
+    VEC_F64_SCALE, VEC_F64_SUM,
 };
 use variant_core::guard::{
     MAX_HOIST_SPAN, StoreKind, VMCTX_REGS_OFFSET, VMCTX_SIZE, after_fast_call_tos_in_rbp,
@@ -1329,7 +1331,7 @@ impl JitEngine {
                             let imm = unsafe { *((ip + 1) as *const u8) };
                             let next_b = unsafe { *((ip + 2) as *const u8) };
                             if self.has_avx2_fma
-                                && imm <= 5
+                                && is_inline_avx2_vec_op(imm as u64)
                                 && vm.ctx.ivt[next_b as usize] == PRIM_VEC
                             {
                                 // Inline AVX2+FMA `# <op> V` (zero C calls, pops 4 args!)
@@ -3495,7 +3497,9 @@ impl JitEngine {
                                     cur_ip = end_ip;
                                     continue;
                                 }
-                                if self.has_avx2_fma && vec_op <= 5 && (len_is_reg || n_imm < 65_536)
+                                if self.has_avx2_fma
+                                    && is_inline_avx2_vec_op(vec_op)
+                                    && (len_is_reg || n_imm < 65_536)
                                 {
                                     emit_reg_load_to(&mut e, RAX, idx);
                                     emit_reg_load_to(&mut e, RSI, rb);
@@ -3505,7 +3509,7 @@ impl JitEngine {
                                     } else {
                                         e.mov_r32_imm32(RCX, n_imm as u32);
                                     }
-                                    emit_inline_vec_f64(&mut e, vec_op, len_is_reg);
+                                    emit_inline_vec_avx2(&mut e, vec_op, len_is_reg);
                                     cur_ip = end_ip;
                                     continue;
                                 }
@@ -5090,7 +5094,10 @@ impl JitEngine {
                             }
                         }
                         // `# <const_op> V` (inline 4x-unrolled AVX2+FMA `f64` vector kernel, zero C calls!)
-                        if self.has_avx2_fma && entry2 == PRIM_VEC && imm <= 5 {
+                        if self.has_avx2_fma
+                            && entry2 == PRIM_VEC
+                            && is_inline_avx2_vec_op(imm as u64)
+                        {
                             self.mark_all_bytes(cur_ip, 3);
                             self.operand_addrs.insert(imm_addr);
                             self.ensure_depth(&mut e, &mut st, 4);
@@ -5105,7 +5112,7 @@ impl JitEngine {
                             e.mov_r64_mem(RAX, R13, -24); // a
                             e.sub_r64_imm8(R13, 32);
                             st.known_depth = (st.known_depth - 4).max(0);
-                            emit_inline_vec_f64(&mut e, imm as u64, true);
+                            emit_inline_vec_avx2(&mut e, imm as u64, true);
                             cur_ip += 3;
                             continue;
                         }
@@ -8801,11 +8808,35 @@ extern "C" fn jit_helper_vec(a: u64, b: u64, dst: u64, len: u64, op: u64) {
     }
 }
 
-/// Emit direct inline 4x-unrolled AVX2+FMA x86-64 code for `V` (`op` in `0..=5`):
-/// Inputs: `RAX = a`, `RSI = b`, `RDX = dst`, `RCX = len` (f64 count).
-/// Preserves `RBP`, `RBX`, `R8..R15` (zero C-ABI call for `len < 65_536`; dispatches to
-/// multi-threaded `jit_helper_vec` when `check_mt && len >= 65_536`).
-fn emit_inline_vec_f64(e: &mut Emitter, op: u64, check_mt: bool) {
+#[inline(always)]
+fn is_inline_avx2_vec_op(op: u64) -> bool {
+    matches!(
+        op,
+        VEC_F64_ADD
+            | VEC_F64_MUL
+            | VEC_F64_AXPY
+            | VEC_F64_DOT
+            | VEC_F64_SCALE
+            | VEC_F64_RELU
+            | VEC_F32_AXPY
+            | VEC_F32_DOT
+            | VEC_F32_ADD
+            | VEC_F32_MUL
+            | VEC_F32_SCALE
+            | VEC_F32_RELU
+            | VEC_F64_SUM
+            | VEC_F64_MAX
+            | VEC_F32_SUM
+            | VEC_F32_MAX
+    )
+}
+
+/// Emit direct inline 4x-unrolled AVX2+FMA x86-64 code for `V` across `f64` (`0..=5`, `18..=19`)
+/// and `f32` (`7..=8`, `12..=15`, `20..=21`) modes:
+/// Inputs: `RAX = a`, `RSI = b`, `RDX = dst`, `RCX = len` (element count).
+/// Preserves `RBP`, `RBX`, `R8..R15` (zero C-ABI call and zero GPR spills for `len < 65_536`;
+/// dispatches to multi-threaded `jit_helper_vec` when `check_mt && len >= 65_536`).
+fn emit_inline_vec_avx2(e: &mut Emitter, op: u64, check_mt: bool) {
     let j_mt = if check_mt {
         e.cmp_r64_imm32(RCX, 65_536);
         Some(e.jae_rel32_placeholder())
@@ -9099,6 +9130,532 @@ fn emit_inline_vec_f64(e: &mut Emitter, op: u64, check_mt: bool) {
 
             let done_pos = e.pos;
             e.patch_rel32(j_done, done_pos);
+            e.vzeroupper();
+        }
+        VEC_F32_ADD | VEC_F32_MUL => {
+            let is_add = op == VEC_F32_ADD;
+            e.cmp_r64_imm8(RCX, 32);
+            let j_t8 = e.jb_rel32_placeholder();
+            while e.pos % 16 != 0 {
+                e.u8(0x90);
+            }
+            let l32 = e.pos;
+            for u in 0..4 {
+                let d = (u * 32) as i32;
+                let y = u as u8;
+                e.vmovups_ymm_mem(y, RAX, d);
+                if is_add {
+                    e.vaddps_ymm_mem(y, y, RSI, d);
+                } else {
+                    e.vmulps_ymm_mem(y, y, RSI, d);
+                }
+                e.vmovups_mem_ymm(RDX, d, y);
+            }
+            e.add_r64_imm32(RAX, 128);
+            e.add_r64_imm32(RSI, 128);
+            e.add_r64_imm32(RDX, 128);
+            e.sub_r64_imm8(RCX, 32);
+            e.cmp_r64_imm8(RCX, 32);
+            e.jae_rel32_to(l32);
+
+            let t8_pos = e.pos;
+            e.patch_rel32(j_t8, t8_pos);
+            e.cmp_r64_imm8(RCX, 8);
+            let j_t1 = e.jb_rel32_placeholder();
+            let l8 = e.pos;
+            e.vmovups_ymm_mem(0, RAX, 0);
+            if is_add {
+                e.vaddps_ymm_mem(0, 0, RSI, 0);
+            } else {
+                e.vmulps_ymm_mem(0, 0, RSI, 0);
+            }
+            e.vmovups_mem_ymm(RDX, 0, 0);
+            e.add_r64_imm8(RAX, 32);
+            e.add_r64_imm8(RSI, 32);
+            e.add_r64_imm8(RDX, 32);
+            e.sub_r64_imm8(RCX, 8);
+            e.cmp_r64_imm8(RCX, 8);
+            e.jae_rel32_to(l8);
+
+            let t1_pos = e.pos;
+            e.patch_rel32(j_t1, t1_pos);
+            e.test_r64_r64(RCX, RCX);
+            let j_done = e.jz_rel32_placeholder();
+            let l1 = e.pos;
+            e.vmovss_xmm_mem(0, RAX, 0);
+            if is_add {
+                e.vaddss_xmm_mem(0, 0, RSI, 0);
+            } else {
+                e.vmulss_xmm_mem(0, 0, RSI, 0);
+            }
+            e.vmovss_mem_xmm(RDX, 0, 0);
+            e.add_r64_imm8(RAX, 4);
+            e.add_r64_imm8(RSI, 4);
+            e.add_r64_imm8(RDX, 4);
+            e.sub_r64_imm8(RCX, 1);
+            let j_back = e.jne_rel32_placeholder();
+            e.patch_rel32(j_back, l1);
+
+            let done_pos = e.pos;
+            e.patch_rel32(j_done, done_pos);
+            e.vzeroupper();
+        }
+        VEC_F32_AXPY => {
+            // dst[i] += (*a) * b[i] (f32)
+            e.vbroadcastss_ymm_mem(0, RAX, 0);
+            e.cmp_r64_imm8(RCX, 32);
+            let j_t8 = e.jb_rel32_placeholder();
+            while e.pos % 16 != 0 {
+                e.u8(0x90);
+            }
+            let l32 = e.pos;
+            for u in 0..4 {
+                let d = (u * 32) as i32;
+                let y = (u + 1) as u8;
+                e.vmovups_ymm_mem(y, RDX, d);
+                e.vfmadd231ps_ymm_mem(y, 0, RSI, d);
+                e.vmovups_mem_ymm(RDX, d, y);
+            }
+            e.add_r64_imm32(RSI, 128);
+            e.add_r64_imm32(RDX, 128);
+            e.sub_r64_imm8(RCX, 32);
+            e.cmp_r64_imm8(RCX, 32);
+            e.jae_rel32_to(l32);
+
+            let t8_pos = e.pos;
+            e.patch_rel32(j_t8, t8_pos);
+            e.cmp_r64_imm8(RCX, 8);
+            let j_t1 = e.jb_rel32_placeholder();
+            let l8 = e.pos;
+            e.vmovups_ymm_mem(1, RDX, 0);
+            e.vfmadd231ps_ymm_mem(1, 0, RSI, 0);
+            e.vmovups_mem_ymm(RDX, 0, 1);
+            e.add_r64_imm8(RSI, 32);
+            e.add_r64_imm8(RDX, 32);
+            e.sub_r64_imm8(RCX, 8);
+            e.cmp_r64_imm8(RCX, 8);
+            e.jae_rel32_to(l8);
+
+            let t1_pos = e.pos;
+            e.patch_rel32(j_t1, t1_pos);
+            e.test_r64_r64(RCX, RCX);
+            let j_done = e.jz_rel32_placeholder();
+            let l1 = e.pos;
+            e.vmovss_xmm_mem(1, RDX, 0);
+            e.vfmadd231ss_xmm_mem(1, 0, RSI, 0);
+            e.vmovss_mem_xmm(RDX, 0, 1);
+            e.add_r64_imm8(RSI, 4);
+            e.add_r64_imm8(RDX, 4);
+            e.sub_r64_imm8(RCX, 1);
+            let j_back = e.jne_rel32_placeholder();
+            e.patch_rel32(j_back, l1);
+
+            let done_pos = e.pos;
+            e.patch_rel32(j_done, done_pos);
+            e.vzeroupper();
+        }
+        VEC_F32_DOT => {
+            // *dst = sum_{i=0..len-1} a[i] * b[i] (f32, 4 independent YMM accumulators = 32 floats/iter)
+            e.vxorps_ymm(0, 0, 0);
+            e.vxorps_ymm(1, 1, 1);
+            e.vxorps_ymm(2, 2, 2);
+            e.vxorps_ymm(3, 3, 3);
+            e.cmp_r64_imm8(RCX, 32);
+            let j_t8 = e.jb_rel32_placeholder();
+            while e.pos % 16 != 0 {
+                e.u8(0x90);
+            }
+            let l32 = e.pos;
+            for u in 0..4 {
+                let d = (u * 32) as i32;
+                let acc = u as u8;
+                let tmp = (u + 4) as u8;
+                e.vmovups_ymm_mem(tmp, RAX, d);
+                e.vfmadd231ps_ymm_mem(acc, tmp, RSI, d);
+            }
+            e.add_r64_imm32(RAX, 128);
+            e.add_r64_imm32(RSI, 128);
+            e.sub_r64_imm8(RCX, 32);
+            e.cmp_r64_imm8(RCX, 32);
+            e.jae_rel32_to(l32);
+
+            let t8_pos = e.pos;
+            e.patch_rel32(j_t8, t8_pos);
+            e.vaddps_ymm(0, 0, 1);
+            e.vaddps_ymm(2, 2, 3);
+            e.vaddps_ymm(0, 0, 2);
+
+            e.cmp_r64_imm8(RCX, 8);
+            let j_hsum = e.jb_rel32_placeholder();
+            let l8 = e.pos;
+            e.vmovups_ymm_mem(4, RAX, 0);
+            e.vfmadd231ps_ymm_mem(0, 4, RSI, 0);
+            e.add_r64_imm8(RAX, 32);
+            e.add_r64_imm8(RSI, 32);
+            e.sub_r64_imm8(RCX, 8);
+            e.cmp_r64_imm8(RCX, 8);
+            e.jae_rel32_to(l8);
+
+            let hsum_pos = e.pos;
+            e.patch_rel32(j_hsum, hsum_pos);
+            e.vextractf128_xmm_ymm(1, 0, 1);
+            e.vaddps_xmm(0, 0, 1);
+            e.vhaddps_xmm(0, 0, 0);
+            e.vhaddps_xmm(0, 0, 0);
+
+            e.test_r64_r64(RCX, RCX);
+            let j_done = e.jz_rel32_placeholder();
+            let l1 = e.pos;
+            e.vmovss_xmm_mem(1, RAX, 0);
+            e.vfmadd231ss_xmm_mem(0, 1, RSI, 0);
+            e.add_r64_imm8(RAX, 4);
+            e.add_r64_imm8(RSI, 4);
+            e.sub_r64_imm8(RCX, 1);
+            let j_back = e.jne_rel32_placeholder();
+            e.patch_rel32(j_back, l1);
+
+            let done_pos = e.pos;
+            e.patch_rel32(j_done, done_pos);
+            e.vmovss_mem_xmm(RDX, 0, 0);
+            e.vzeroupper();
+        }
+        VEC_F32_SCALE => {
+            // dst[i] = (*a) * b[i] (f32)
+            e.vbroadcastss_ymm_mem(0, RAX, 0);
+            e.cmp_r64_imm8(RCX, 32);
+            let j_t8 = e.jb_rel32_placeholder();
+            while e.pos % 16 != 0 {
+                e.u8(0x90);
+            }
+            let l32 = e.pos;
+            for u in 0..4 {
+                let d = (u * 32) as i32;
+                let y = (u + 1) as u8;
+                e.vmulps_ymm_mem(y, 0, RSI, d);
+                e.vmovups_mem_ymm(RDX, d, y);
+            }
+            e.add_r64_imm32(RSI, 128);
+            e.add_r64_imm32(RDX, 128);
+            e.sub_r64_imm8(RCX, 32);
+            e.cmp_r64_imm8(RCX, 32);
+            e.jae_rel32_to(l32);
+
+            let t8_pos = e.pos;
+            e.patch_rel32(j_t8, t8_pos);
+            e.cmp_r64_imm8(RCX, 8);
+            let j_t1 = e.jb_rel32_placeholder();
+            let l8 = e.pos;
+            e.vmulps_ymm_mem(1, 0, RSI, 0);
+            e.vmovups_mem_ymm(RDX, 0, 1);
+            e.add_r64_imm8(RSI, 32);
+            e.add_r64_imm8(RDX, 32);
+            e.sub_r64_imm8(RCX, 8);
+            e.cmp_r64_imm8(RCX, 8);
+            e.jae_rel32_to(l8);
+
+            let t1_pos = e.pos;
+            e.patch_rel32(j_t1, t1_pos);
+            e.test_r64_r64(RCX, RCX);
+            let j_done = e.jz_rel32_placeholder();
+            let l1 = e.pos;
+            e.vmulss_xmm_mem(1, 0, RSI, 0);
+            e.vmovss_mem_xmm(RDX, 0, 1);
+            e.add_r64_imm8(RSI, 4);
+            e.add_r64_imm8(RDX, 4);
+            e.sub_r64_imm8(RCX, 1);
+            let j_back = e.jne_rel32_placeholder();
+            e.patch_rel32(j_back, l1);
+
+            let done_pos = e.pos;
+            e.patch_rel32(j_done, done_pos);
+            e.vzeroupper();
+        }
+        VEC_F32_RELU => {
+            // dst[i] = max(0.0f32, a[i])
+            e.vxorps_ymm(0, 0, 0);
+            e.cmp_r64_imm8(RCX, 32);
+            let j_t8 = e.jb_rel32_placeholder();
+            while e.pos % 16 != 0 {
+                e.u8(0x90);
+            }
+            let l32 = e.pos;
+            for u in 0..4 {
+                let d = (u * 32) as i32;
+                let y = (u + 1) as u8;
+                e.vmaxps_ymm_mem(y, 0, RAX, d);
+                e.vmovups_mem_ymm(RDX, d, y);
+            }
+            e.add_r64_imm32(RAX, 128);
+            e.add_r64_imm32(RDX, 128);
+            e.sub_r64_imm8(RCX, 32);
+            e.cmp_r64_imm8(RCX, 32);
+            e.jae_rel32_to(l32);
+
+            let t8_pos = e.pos;
+            e.patch_rel32(j_t8, t8_pos);
+            e.cmp_r64_imm8(RCX, 8);
+            let j_t1 = e.jb_rel32_placeholder();
+            let l8 = e.pos;
+            e.vmaxps_ymm_mem(1, 0, RAX, 0);
+            e.vmovups_mem_ymm(RDX, 0, 1);
+            e.add_r64_imm8(RAX, 32);
+            e.add_r64_imm8(RDX, 32);
+            e.sub_r64_imm8(RCX, 8);
+            e.cmp_r64_imm8(RCX, 8);
+            e.jae_rel32_to(l8);
+
+            let t1_pos = e.pos;
+            e.patch_rel32(j_t1, t1_pos);
+            e.test_r64_r64(RCX, RCX);
+            let j_done = e.jz_rel32_placeholder();
+            let l1 = e.pos;
+            e.vmaxss_xmm_mem(1, 0, RAX, 0);
+            e.vmovss_mem_xmm(RDX, 0, 1);
+            e.add_r64_imm8(RAX, 4);
+            e.add_r64_imm8(RDX, 4);
+            e.sub_r64_imm8(RCX, 1);
+            let j_back = e.jne_rel32_placeholder();
+            e.patch_rel32(j_back, l1);
+
+            let done_pos = e.pos;
+            e.patch_rel32(j_done, done_pos);
+            e.vzeroupper();
+        }
+        VEC_F64_SUM => {
+            // *dst = sum_{i=0..len-1} a[i] (f64)
+            e.vxorpd_ymm(0, 0, 0);
+            e.vxorpd_ymm(1, 1, 1);
+            e.vxorpd_ymm(2, 2, 2);
+            e.vxorpd_ymm(3, 3, 3);
+            e.cmp_r64_imm8(RCX, 16);
+            let j_t4 = e.jb_rel32_placeholder();
+            while e.pos % 16 != 0 {
+                e.u8(0x90);
+            }
+            let l16 = e.pos;
+            for u in 0..4 {
+                let d = (u * 32) as i32;
+                let acc = u as u8;
+                e.vaddpd_ymm_mem(acc, acc, RAX, d);
+            }
+            e.add_r64_imm32(RAX, 128);
+            e.sub_r64_imm8(RCX, 16);
+            e.cmp_r64_imm8(RCX, 16);
+            e.jae_rel32_to(l16);
+
+            let t4_pos = e.pos;
+            e.patch_rel32(j_t4, t4_pos);
+            e.vaddpd_ymm(0, 0, 1);
+            e.vaddpd_ymm(2, 2, 3);
+            e.vaddpd_ymm(0, 0, 2);
+
+            e.cmp_r64_imm8(RCX, 4);
+            let j_hsum = e.jb_rel32_placeholder();
+            let l4 = e.pos;
+            e.vaddpd_ymm_mem(0, 0, RAX, 0);
+            e.add_r64_imm8(RAX, 32);
+            e.sub_r64_imm8(RCX, 4);
+            e.cmp_r64_imm8(RCX, 4);
+            e.jae_rel32_to(l4);
+
+            let hsum_pos = e.pos;
+            e.patch_rel32(j_hsum, hsum_pos);
+            e.vextractf128_xmm_ymm(1, 0, 1);
+            e.vaddpd_xmm(0, 0, 1);
+            e.vhaddpd_xmm(0, 0, 0);
+
+            e.test_r64_r64(RCX, RCX);
+            let j_done = e.jz_rel32_placeholder();
+            let l1 = e.pos;
+            e.vaddsd_xmm_mem(0, 0, RAX, 0);
+            e.add_r64_imm8(RAX, 8);
+            e.sub_r64_imm8(RCX, 1);
+            let j_back = e.jne_rel32_placeholder();
+            e.patch_rel32(j_back, l1);
+
+            let done_pos = e.pos;
+            e.patch_rel32(j_done, done_pos);
+            e.vmovsd_mem_xmm(RDX, 0, 0);
+            e.vzeroupper();
+        }
+        VEC_F64_MAX => {
+            // *dst = max_{i=0..len-1} a[i] (-inf when len == 0)
+            e.mov_r64_imm64(RSI, f64::NEG_INFINITY.to_bits());
+            e.vmovq_xmm_r64(0, RSI);
+            e.vbroadcastsd_ymm_xmm(0, 0);
+            e.vbroadcastsd_ymm_xmm(1, 0);
+            e.vbroadcastsd_ymm_xmm(2, 0);
+            e.vbroadcastsd_ymm_xmm(3, 0);
+            e.cmp_r64_imm8(RCX, 16);
+            let j_t4 = e.jb_rel32_placeholder();
+            while e.pos % 16 != 0 {
+                e.u8(0x90);
+            }
+            let l16 = e.pos;
+            for u in 0..4 {
+                let d = (u * 32) as i32;
+                let acc = u as u8;
+                e.vmaxpd_ymm_mem(acc, acc, RAX, d);
+            }
+            e.add_r64_imm32(RAX, 128);
+            e.sub_r64_imm8(RCX, 16);
+            e.cmp_r64_imm8(RCX, 16);
+            e.jae_rel32_to(l16);
+
+            let t4_pos = e.pos;
+            e.patch_rel32(j_t4, t4_pos);
+            e.vmaxpd_ymm(0, 0, 1);
+            e.vmaxpd_ymm(2, 2, 3);
+            e.vmaxpd_ymm(0, 0, 2);
+
+            e.cmp_r64_imm8(RCX, 4);
+            let j_hmax = e.jb_rel32_placeholder();
+            let l4 = e.pos;
+            e.vmaxpd_ymm_mem(0, 0, RAX, 0);
+            e.add_r64_imm8(RAX, 32);
+            e.sub_r64_imm8(RCX, 4);
+            e.cmp_r64_imm8(RCX, 4);
+            e.jae_rel32_to(l4);
+
+            let hmax_pos = e.pos;
+            e.patch_rel32(j_hmax, hmax_pos);
+            e.vextractf128_xmm_ymm(1, 0, 1);
+            e.vmaxpd_xmm(0, 0, 1);
+            e.vunpckhpd_xmm(1, 0, 0);
+            e.vmaxsd_xmm(0, 0, 1);
+
+            e.test_r64_r64(RCX, RCX);
+            let j_done = e.jz_rel32_placeholder();
+            let l1 = e.pos;
+            e.vmaxsd_xmm_mem(0, 0, RAX, 0);
+            e.add_r64_imm8(RAX, 8);
+            e.sub_r64_imm8(RCX, 1);
+            let j_back = e.jne_rel32_placeholder();
+            e.patch_rel32(j_back, l1);
+
+            let done_pos = e.pos;
+            e.patch_rel32(j_done, done_pos);
+            e.vmovsd_mem_xmm(RDX, 0, 0);
+            e.vzeroupper();
+        }
+        VEC_F32_SUM => {
+            // *dst = sum_{i=0..len-1} a[i] (f32)
+            e.vxorps_ymm(0, 0, 0);
+            e.vxorps_ymm(1, 1, 1);
+            e.vxorps_ymm(2, 2, 2);
+            e.vxorps_ymm(3, 3, 3);
+            e.cmp_r64_imm8(RCX, 32);
+            let j_t8 = e.jb_rel32_placeholder();
+            while e.pos % 16 != 0 {
+                e.u8(0x90);
+            }
+            let l32 = e.pos;
+            for u in 0..4 {
+                let d = (u * 32) as i32;
+                let acc = u as u8;
+                e.vaddps_ymm_mem(acc, acc, RAX, d);
+            }
+            e.add_r64_imm32(RAX, 128);
+            e.sub_r64_imm8(RCX, 32);
+            e.cmp_r64_imm8(RCX, 32);
+            e.jae_rel32_to(l32);
+
+            let t8_pos = e.pos;
+            e.patch_rel32(j_t8, t8_pos);
+            e.vaddps_ymm(0, 0, 1);
+            e.vaddps_ymm(2, 2, 3);
+            e.vaddps_ymm(0, 0, 2);
+
+            e.cmp_r64_imm8(RCX, 8);
+            let j_hsum = e.jb_rel32_placeholder();
+            let l8 = e.pos;
+            e.vaddps_ymm_mem(0, 0, RAX, 0);
+            e.add_r64_imm8(RAX, 32);
+            e.sub_r64_imm8(RCX, 8);
+            e.cmp_r64_imm8(RCX, 8);
+            e.jae_rel32_to(l8);
+
+            let hsum_pos = e.pos;
+            e.patch_rel32(j_hsum, hsum_pos);
+            e.vextractf128_xmm_ymm(1, 0, 1);
+            e.vaddps_xmm(0, 0, 1);
+            e.vhaddps_xmm(0, 0, 0);
+            e.vhaddps_xmm(0, 0, 0);
+
+            e.test_r64_r64(RCX, RCX);
+            let j_done = e.jz_rel32_placeholder();
+            let l1 = e.pos;
+            e.vaddss_xmm_mem(0, 0, RAX, 0);
+            e.add_r64_imm8(RAX, 4);
+            e.sub_r64_imm8(RCX, 1);
+            let j_back = e.jne_rel32_placeholder();
+            e.patch_rel32(j_back, l1);
+
+            let done_pos = e.pos;
+            e.patch_rel32(j_done, done_pos);
+            e.vmovss_mem_xmm(RDX, 0, 0);
+            e.vzeroupper();
+        }
+        VEC_F32_MAX => {
+            // *dst = max_{i=0..len-1} a[i] (-inf when len == 0)
+            e.mov_r32_imm32(RSI, f32::NEG_INFINITY.to_bits());
+            e.vmovd_xmm_r32(0, RSI);
+            e.vbroadcastss_ymm_xmm(0, 0);
+            e.vbroadcastss_ymm_xmm(1, 0);
+            e.vbroadcastss_ymm_xmm(2, 0);
+            e.vbroadcastss_ymm_xmm(3, 0);
+            e.cmp_r64_imm8(RCX, 32);
+            let j_t8 = e.jb_rel32_placeholder();
+            while e.pos % 16 != 0 {
+                e.u8(0x90);
+            }
+            let l32 = e.pos;
+            for u in 0..4 {
+                let d = (u * 32) as i32;
+                let acc = u as u8;
+                e.vmaxps_ymm_mem(acc, acc, RAX, d);
+            }
+            e.add_r64_imm32(RAX, 128);
+            e.sub_r64_imm8(RCX, 32);
+            e.cmp_r64_imm8(RCX, 32);
+            e.jae_rel32_to(l32);
+
+            let t8_pos = e.pos;
+            e.patch_rel32(j_t8, t8_pos);
+            e.vmaxps_ymm(0, 0, 1);
+            e.vmaxps_ymm(2, 2, 3);
+            e.vmaxps_ymm(0, 0, 2);
+
+            e.cmp_r64_imm8(RCX, 8);
+            let j_hmax = e.jb_rel32_placeholder();
+            let l8 = e.pos;
+            e.vmaxps_ymm_mem(0, 0, RAX, 0);
+            e.add_r64_imm8(RAX, 32);
+            e.sub_r64_imm8(RCX, 8);
+            e.cmp_r64_imm8(RCX, 8);
+            e.jae_rel32_to(l8);
+
+            let hmax_pos = e.pos;
+            e.patch_rel32(j_hmax, hmax_pos);
+            e.vextractf128_xmm_ymm(1, 0, 1);
+            e.vmaxps_xmm(0, 0, 1);
+            e.vshufps_xmm(1, 0, 0, 0x4E);
+            e.vmaxps_xmm(0, 0, 1);
+            e.vshufps_xmm(1, 0, 0, 0xB1);
+            e.vmaxss_xmm(0, 0, 1);
+
+            e.test_r64_r64(RCX, RCX);
+            let j_done = e.jz_rel32_placeholder();
+            let l1 = e.pos;
+            e.vmaxss_xmm_mem(0, 0, RAX, 0);
+            e.add_r64_imm8(RAX, 4);
+            e.sub_r64_imm8(RCX, 1);
+            let j_back = e.jne_rel32_placeholder();
+            e.patch_rel32(j_back, l1);
+
+            let done_pos = e.pos;
+            e.patch_rel32(j_done, done_pos);
+            e.vmovss_mem_xmm(RDX, 0, 0);
             e.vzeroupper();
         }
         _ => unreachable!(),
@@ -10172,5 +10729,168 @@ impl Emitter {
         self.vex3(1, false, dst, 0, b, a, false, 1);
         self.u8(0x7C);
         self.u8(0xC0 | ((dst & 7) << 3) | (b & 7));
+    }
+
+    fn vmaxpd_xmm(&mut self, dst: u8, a: u8, b: u8) {
+        self.vex3(1, false, dst, 0, b, a, false, 1);
+        self.u8(0x5F);
+        self.u8(0xC0 | ((dst & 7) << 3) | (b & 7));
+    }
+
+    fn vunpckhpd_xmm(&mut self, dst: u8, a: u8, b: u8) {
+        self.vex3(1, false, dst, 0, b, a, false, 1);
+        self.u8(0x15);
+        self.u8(0xC0 | ((dst & 7) << 3) | (b & 7));
+    }
+
+    fn vmovd_xmm_r32(&mut self, dst: u8, src: u8) {
+        self.vex3(1, false, dst, 0, src, 0, false, 1);
+        self.u8(0x6E);
+        self.u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
+    fn vmovq_xmm_r64(&mut self, dst: u8, src: u8) {
+        self.vex3(1, true, dst, 0, src, 0, false, 1);
+        self.u8(0x6E);
+        self.u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
+    fn vbroadcastsd_ymm_xmm(&mut self, dst: u8, src: u8) {
+        self.vex3(2, false, dst, 0, src, 0, true, 1);
+        self.u8(0x19);
+        self.u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
+    fn vbroadcastss_ymm_xmm(&mut self, dst: u8, src: u8) {
+        self.vex3(2, false, dst, 0, src, 0, true, 1);
+        self.u8(0x18);
+        self.u8(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
+    fn vbroadcastss_ymm_mem(&mut self, dst: u8, base: u8, disp: i32) {
+        self.vex3(2, false, dst, 0, base, 0, true, 1);
+        self.u8(0x18);
+        self.emit_modrm_disp(dst, base, disp);
+    }
+
+    fn vmovups_ymm_mem(&mut self, dst: u8, base: u8, disp: i32) {
+        self.vex3(1, false, dst, 0, base, 0, true, 0);
+        self.u8(0x10);
+        self.emit_modrm_disp(dst, base, disp);
+    }
+
+    fn vmovups_mem_ymm(&mut self, base: u8, disp: i32, src: u8) {
+        self.vex3(1, false, src, 0, base, 0, true, 0);
+        self.u8(0x11);
+        self.emit_modrm_disp(src, base, disp);
+    }
+
+    fn vmovss_xmm_mem(&mut self, dst: u8, base: u8, disp: i32) {
+        self.vex3(1, false, dst, 0, base, 0, false, 2);
+        self.u8(0x10);
+        self.emit_modrm_disp(dst, base, disp);
+    }
+
+    fn vmovss_mem_xmm(&mut self, base: u8, disp: i32, src: u8) {
+        self.vex3(1, false, src, 0, base, 0, false, 2);
+        self.u8(0x11);
+        self.emit_modrm_disp(src, base, disp);
+    }
+
+    fn vxorps_ymm(&mut self, dst: u8, a: u8, b: u8) {
+        self.vex3(1, false, dst, 0, b, a, true, 0);
+        self.u8(0x57);
+        self.u8(0xC0 | ((dst & 7) << 3) | (b & 7));
+    }
+
+    fn vaddps_ymm(&mut self, dst: u8, a: u8, b: u8) {
+        self.vex3(1, false, dst, 0, b, a, true, 0);
+        self.u8(0x58);
+        self.u8(0xC0 | ((dst & 7) << 3) | (b & 7));
+    }
+
+    fn vaddps_xmm(&mut self, dst: u8, a: u8, b: u8) {
+        self.vex3(1, false, dst, 0, b, a, false, 0);
+        self.u8(0x58);
+        self.u8(0xC0 | ((dst & 7) << 3) | (b & 7));
+    }
+
+    fn vaddps_ymm_mem(&mut self, dst: u8, a: u8, base: u8, disp: i32) {
+        self.vex3(1, false, dst, 0, base, a, true, 0);
+        self.u8(0x58);
+        self.emit_modrm_disp(dst, base, disp);
+    }
+
+    fn vmulps_ymm_mem(&mut self, dst: u8, a: u8, base: u8, disp: i32) {
+        self.vex3(1, false, dst, 0, base, a, true, 0);
+        self.u8(0x59);
+        self.emit_modrm_disp(dst, base, disp);
+    }
+
+    fn vmaxps_ymm(&mut self, dst: u8, a: u8, b: u8) {
+        self.vex3(1, false, dst, 0, b, a, true, 0);
+        self.u8(0x5F);
+        self.u8(0xC0 | ((dst & 7) << 3) | (b & 7));
+    }
+
+    fn vmaxps_xmm(&mut self, dst: u8, a: u8, b: u8) {
+        self.vex3(1, false, dst, 0, b, a, false, 0);
+        self.u8(0x5F);
+        self.u8(0xC0 | ((dst & 7) << 3) | (b & 7));
+    }
+
+    fn vmaxps_ymm_mem(&mut self, dst: u8, a: u8, base: u8, disp: i32) {
+        self.vex3(1, false, dst, 0, base, a, true, 0);
+        self.u8(0x5F);
+        self.emit_modrm_disp(dst, base, disp);
+    }
+
+    fn vfmadd231ps_ymm_mem(&mut self, dst: u8, a: u8, base: u8, disp: i32) {
+        self.vex3(2, false, dst, 0, base, a, true, 1);
+        self.u8(0xB8);
+        self.emit_modrm_disp(dst, base, disp);
+    }
+
+    fn vaddss_xmm_mem(&mut self, dst: u8, a: u8, base: u8, disp: i32) {
+        self.vex3(1, false, dst, 0, base, a, false, 2);
+        self.u8(0x58);
+        self.emit_modrm_disp(dst, base, disp);
+    }
+
+    fn vmulss_xmm_mem(&mut self, dst: u8, a: u8, base: u8, disp: i32) {
+        self.vex3(1, false, dst, 0, base, a, false, 2);
+        self.u8(0x59);
+        self.emit_modrm_disp(dst, base, disp);
+    }
+
+    fn vmaxss_xmm(&mut self, dst: u8, a: u8, b: u8) {
+        self.vex3(1, false, dst, 0, b, a, false, 2);
+        self.u8(0x5F);
+        self.u8(0xC0 | ((dst & 7) << 3) | (b & 7));
+    }
+
+    fn vmaxss_xmm_mem(&mut self, dst: u8, a: u8, base: u8, disp: i32) {
+        self.vex3(1, false, dst, 0, base, a, false, 2);
+        self.u8(0x5F);
+        self.emit_modrm_disp(dst, base, disp);
+    }
+
+    fn vfmadd231ss_xmm_mem(&mut self, dst: u8, a: u8, base: u8, disp: i32) {
+        self.vex3(2, false, dst, 0, base, a, false, 1);
+        self.u8(0xB9);
+        self.emit_modrm_disp(dst, base, disp);
+    }
+
+    fn vhaddps_xmm(&mut self, dst: u8, a: u8, b: u8) {
+        self.vex3(1, false, dst, 0, b, a, false, 3);
+        self.u8(0x7C);
+        self.u8(0xC0 | ((dst & 7) << 3) | (b & 7));
+    }
+
+    fn vshufps_xmm(&mut self, dst: u8, a: u8, b: u8, imm8: u8) {
+        self.vex3(1, false, dst, 0, b, a, false, 0);
+        self.u8(0xC6);
+        self.u8(0xC0 | ((dst & 7) << 3) | (b & 7));
+        self.u8(imm8);
     }
 }
