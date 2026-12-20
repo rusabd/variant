@@ -1,19 +1,19 @@
 use crate::sys::{TrapOutcome, alloc_rw, dispatch_trap, free_rw};
 use crate::vec_ops::exec_vec_op;
-use variant_core::alu::eval_shift;
+use variant_core::alu::{eval_mul, eval_shift, eval_udivmod};
 use variant_core::viral::{CopyDir, overlap_copy_dir, viral_copy_xor_slice, viral_xor_inplace};
 pub use variant_core::{
     DEFAULT_OPS, HW_REG_COUNT, NUM_REGS, PRIM_AND, PRIM_CTX, PRIM_DROP, PRIM_DUP, PRIM_FROM_R,
-    PRIM_HERE, PRIM_HOOK, PRIM_JUMP, PRIM_LIMIT, PRIM_LIT8, PRIM_LOAD8, PRIM_LOAD64, PRIM_MUTATE,
-    PRIM_NOP, PRIM_OVER, PRIM_POKE, PRIM_REG_GET, PRIM_REG_PUT, PRIM_RET, PRIM_SHIFT, PRIM_STORE8,
-    PRIM_STORE64, PRIM_SUB, PRIM_SWAP, PRIM_SYS, PRIM_TO_R, PRIM_VEC, PRIM_VIRAL, PRIM_XOR,
-    REG_INDEX_MASK, is_primitive_entry,
+    PRIM_HERE, PRIM_HOOK, PRIM_JUMP, PRIM_LIMIT, PRIM_LIT8, PRIM_LOAD8, PRIM_LOAD64, PRIM_MUL,
+    PRIM_MUTATE, PRIM_NOP, PRIM_OVER, PRIM_POKE, PRIM_REG_GET, PRIM_REG_PUT, PRIM_RET, PRIM_SHIFT,
+    PRIM_STORE8, PRIM_STORE64, PRIM_SUB, PRIM_SWAP, PRIM_SYS, PRIM_TO_R, PRIM_UDIVMOD, PRIM_VEC,
+    PRIM_VIRAL, PRIM_XOR, REG_INDEX_MASK, is_primitive_entry,
 };
 
-pub const PRIM_NAMES: [&str; 28] = [
+pub const PRIM_NAMES: [&str; 30] = [
     "NOP", "LIT8", "SUB", "XOR", "AND", "SHIFT", "LOAD8", "STORE8", "LOAD64", "STORE64", "HERE",
     "CTX", "MUTATE", "VIRAL", "JUMP", "RET", "DUP", "SWAP", "DROP", "SYS", "HOOK", "REG_GET",
-    "REG_PUT", "OVER", "POKE", "TO_R", "FROM_R", "VEC",
+    "REG_PUT", "OVER", "POKE", "TO_R", "FROM_R", "VEC", "MUL", "UDIVMOD",
 ];
 
 const STACK_WORDS: usize = 8192;
@@ -492,6 +492,30 @@ impl Vm {
                             exec_vec_op(a, b, dst, len, op);
                         }
                     }
+                    PRIM_MUL => {
+                        if sp <= dstack_base {
+                            sync_back!();
+                            return HaltReason::StackUnderflow;
+                        }
+                        unsafe {
+                            let b = *sp;
+                            sp = sp.sub(1);
+                            *sp = eval_mul(*sp, b);
+                        }
+                    }
+                    PRIM_UDIVMOD => {
+                        if sp <= dstack_base {
+                            sync_back!();
+                            return HaltReason::StackUnderflow;
+                        }
+                        unsafe {
+                            let b = *sp;
+                            let a = *sp.sub(1);
+                            let (q, r) = eval_udivmod(a, b);
+                            *sp.sub(1) = q;
+                            *sp = r;
+                        }
+                    }
                     _ => {}
                 }
             } else {
@@ -753,6 +777,18 @@ impl Vm {
                         unsafe {
                             exec_vec_op(a, b, dst, len, op);
                         }
+                    }
+                    PRIM_MUL => {
+                        let b = pop!();
+                        let a = pop!();
+                        push!(eval_mul(a, b));
+                    }
+                    PRIM_UDIVMOD => {
+                        let b = pop!();
+                        let a = pop!();
+                        let (q, r) = eval_udivmod(a, b);
+                        push!(q);
+                        push!(r);
                     }
                     _ => {}
                 }

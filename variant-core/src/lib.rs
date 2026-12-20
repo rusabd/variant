@@ -33,6 +33,8 @@ pub const PRIM_POKE: u64 = 24;
 pub const PRIM_TO_R: u64 = 25;
 pub const PRIM_FROM_R: u64 = 26;
 pub const PRIM_VEC: u64 = 27;
+pub const PRIM_MUL: u64 = 28;
+pub const PRIM_UDIVMOD: u64 = 29;
 
 pub const PRIM_LIMIT: u64 = 32;
 pub const NUM_REGS: usize = 16;
@@ -89,6 +91,8 @@ pub const DEFAULT_OPS: &[(u8, u64)] = &[
     (b't', PRIM_TO_R),
     (b'f', PRIM_FROM_R),
     (b'V', PRIM_VEC),
+    (b'*', PRIM_MUL),
+    (b'/', PRIM_UDIVMOD),
 ];
 
 /// Returns `true` iff an IVT entry encodes a built-in VM primitive sentinel

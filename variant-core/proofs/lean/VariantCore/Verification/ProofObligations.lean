@@ -38,6 +38,11 @@ private theorem wrapping_add_u64_eq (a b : Std.U64) :
   simp [core.num.U64.wrapping_add, rust_primitives.arithmetic.wrapping_add_u64,
     U64.wrapping_add, UScalar.wrapping_add]
 
+private theorem wrapping_mul_u64_eq (a b : Std.U64) :
+    core.num.U64.wrapping_mul a b = ok ⟨a.bv * b.bv⟩ := by
+  simp [core.num.U64.wrapping_mul, rust_primitives.arithmetic.wrapping_mul_u64,
+    U64.wrapping_mul, UScalar.wrapping_mul]
+
 private theorem wrapping_neg_i64_eq (x : Std.I64) :
     core.num.I64.wrapping_neg x = ok ⟨-x.bv⟩ := by
   simp only [core.num.I64.wrapping_neg, rust_primitives.arithmetic.wrapping_sub_i64,
@@ -1223,5 +1228,91 @@ theorem can_compile_fast_block_sound (has_tramp_exit has_non_underflow_cold_stub
 theorem after_fast_call_tos_in_rbp_sound (callee_in callee_out : Bool) :
     guard.after_fast_call_tos_in_rbp callee_in callee_out = ok callee_out := by
   cases callee_in <;> cases callee_out <;> rfl
+
+/-! ## 13. Core 64-Bit Multiply (`PRIM_MUL = 28`) & Total Unsigned Div/Mod (`PRIM_UDIVMOD = 29`) -/
+
+/-- `eval_mul` (`PRIM_MUL = 28`, `*`) implements exact 64-bit wrapping multiplication (`BitVec.mul`),
+    is commutative, and distributes over Variant's `# 0 x - -` addition (`eval_add_from_sub`). -/
+theorem eval_mul_comm_distrib_spec (a b c : Std.U64) :
+    alu.eval_mul a b = ok (⟨a.bv * b.bv⟩ : Std.U64) ∧
+    alu.eval_mul a b = alu.eval_mul b a ∧
+    (do
+      let s ← alu.eval_add_from_sub b c
+      alu.eval_mul a s) =
+    (do
+      let ab ← alu.eval_mul a b
+      let ac ← alu.eval_mul a c
+      alu.eval_add_from_sub ab ac) := by
+  cases a with | mk abv =>
+  cases b with | mk bbv =>
+  cases c with | mk cbv =>
+  dsimp only [UScalarTy.numBits] at abv bbv cbv
+  simp only [alu.eval_mul, alu.eval_add_from_sub, alu.eval_sub, wrapping_mul_u64_eq,
+             wrapping_sub_u64_eq, bind_ok]
+  refine ⟨trivial, ?_, ?_⟩
+  · apply congrArg ok
+    apply uscalar_ext
+    exact BitVec.mul_comm abv bbv
+  · simp
+    exact BitVec.mul_add
+
+/-- `eval_udivmod` (`PRIM_UDIVMOD = 29`, `/`) is total over all `64`-bit inputs (including `b = 0`),
+    agrees bit-for-bit with total 64-bit `BitVec` unsigned quotient and remainder (`a.bv / b.bv`,
+    `a.bv % b.bv`), and satisfies the unconditional Euclidean division identity
+    `q * b + r = a` (plus `r < b` whenever `b ≠ 0`). -/
+theorem eval_udivmod_euclidean_spec (a b : Std.U64) :
+    alu.eval_udivmod a b = ok ((⟨a.bv / b.bv⟩ : Std.U64), (⟨a.bv % b.bv⟩ : Std.U64)) ∧
+    ((a.bv / b.bv) * b.bv + (a.bv % b.bv) = a.bv) ∧
+    (b ≠ 0#u64 → (a.bv % b.bv) < b.bv) := by
+  cases a with | mk abv =>
+  cases b with | mk bbv =>
+  dsimp only [UScalarTy.numBits] at abv bbv
+  have heucl_nat : (abv.toNat / bbv.toNat) * bbv.toNat + abv.toNat % bbv.toNat = abv.toNat := by
+    rw [Nat.mul_comm]
+    exact Nat.div_add_mod abv.toNat bbv.toNat
+  constructor
+  · simp only [alu.eval_udivmod]
+    by_cases h0 : (⟨bbv⟩ : Std.U64) = 0#u64
+    · have hbv0 : bbv = 0#64 := by
+        have := congrArg UScalar.bv h0
+        simpa using this
+      subst hbv0
+      have hq0 : abv / 0#64 = 0#64 := by
+        apply BitVec.eq_of_toNat_eq
+        simp
+      have hr0 : abv % 0#64 = abv := by
+        apply BitVec.eq_of_toNat_eq
+        simp
+      rw [hq0, hr0]
+      rfl
+    · simp only [h0, ↓reduceIte]
+      have hne : (bbv != 0#64) = true := by
+        apply bne_iff_ne.mpr
+        intro hc; apply h0; subst hc; rfl
+      have hdiv : (⟨abv⟩ : Std.U64) / (⟨bbv⟩ : Std.U64) = ok (⟨abv / bbv⟩ : Std.U64) := by
+        change (if bbv != 0#64 then ok (⟨BitVec.udiv abv bbv⟩ : Std.U64) else fail panic) =
+          ok (⟨abv / bbv⟩ : Std.U64)
+        rw [hne]; rfl
+      have hrem : (⟨abv⟩ : Std.U64) % (⟨bbv⟩ : Std.U64) = ok (⟨abv % bbv⟩ : Std.U64) := by
+        change (if bbv != 0#64 then ok (⟨BitVec.umod abv bbv⟩ : Std.U64) else fail panic) =
+          ok (⟨abv % bbv⟩ : Std.U64)
+        rw [hne]; rfl
+      rw [hdiv, bind_ok, hrem, bind_ok]
+  · constructor
+    · apply BitVec.eq_of_toNat_eq
+      change ((abv / bbv) * bbv + (abv % bbv)).toNat = abv.toNat
+      rw [BitVec.toNat_add, BitVec.toNat_mul, BitVec.toNat_udiv, BitVec.toNat_umod]
+      rw [Nat.mod_add_mod, heucl_nat]
+      exact Nat.mod_eq_of_lt abv.isLt
+    · intro hne
+      have hpos : 0 < bbv.toNat := by
+        apply Nat.pos_of_ne_zero
+        intro hz
+        apply hne
+        apply uscalar_ext
+        apply BitVec.eq_of_toNat_eq
+        simpa using hz
+      rw [BitVec.lt_def, BitVec.toNat_umod]
+      exact Nat.mod_lt abv.toNat hpos
 
 end VariantCore.Verification

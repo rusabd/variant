@@ -8,10 +8,10 @@ use crate::sys::{TrapOutcome, alloc_rw, alloc_rwx, dispatch_trap, free_rw};
 use crate::vec_ops::{VEC_F64_ADD_RELU_FUSED, exec_vec_op};
 use crate::vm::{
     HaltReason, PRIM_AND, PRIM_CTX, PRIM_DROP, PRIM_DUP, PRIM_FROM_R, PRIM_HERE, PRIM_HOOK,
-    PRIM_JUMP, PRIM_LIMIT, PRIM_LIT8, PRIM_LOAD8, PRIM_LOAD64, PRIM_MUTATE, PRIM_NOP, PRIM_OVER,
-    PRIM_POKE, PRIM_REG_GET, PRIM_REG_PUT, PRIM_RET, PRIM_SHIFT, PRIM_STORE8, PRIM_STORE64,
-    PRIM_SUB, PRIM_SWAP, PRIM_SYS, PRIM_TO_R, PRIM_VEC, PRIM_VIRAL, PRIM_XOR, REG_INDEX_MASK, Vm,
-    VmCtx, viral_copy_xor,
+    PRIM_JUMP, PRIM_LIMIT, PRIM_LIT8, PRIM_LOAD8, PRIM_LOAD64, PRIM_MUL, PRIM_MUTATE, PRIM_NOP,
+    PRIM_OVER, PRIM_POKE, PRIM_REG_GET, PRIM_REG_PUT, PRIM_RET, PRIM_SHIFT, PRIM_STORE8,
+    PRIM_STORE64, PRIM_SUB, PRIM_SWAP, PRIM_SYS, PRIM_TO_R, PRIM_UDIVMOD, PRIM_VEC, PRIM_VIRAL,
+    PRIM_XOR, REG_INDEX_MASK, Vm, VmCtx, viral_copy_xor,
 };
 use variant_core::{
     VEC_F64_ADD, VEC_F64_AXPY, VEC_F64_DOT, VEC_F64_MUL, VEC_F64_RELU, VEC_F64_SCALE,
@@ -1027,9 +1027,9 @@ impl JitEngine {
             }
             if entry < PRIM_LIMIT {
                 match entry {
-                    PRIM_NOP | PRIM_SUB | PRIM_XOR | PRIM_AND | PRIM_SHIFT | PRIM_DUP
-                    | PRIM_SWAP | PRIM_DROP | PRIM_OVER | PRIM_LOAD64 | PRIM_LOAD8
-                    | PRIM_STORE64 | PRIM_STORE8 => ip += 1,
+                    PRIM_NOP | PRIM_SUB | PRIM_XOR | PRIM_AND | PRIM_SHIFT | PRIM_MUL
+                    | PRIM_UDIVMOD | PRIM_DUP | PRIM_SWAP | PRIM_DROP | PRIM_OVER
+                    | PRIM_LOAD64 | PRIM_LOAD8 | PRIM_STORE64 | PRIM_STORE8 => ip += 1,
                     PRIM_LIT8 | PRIM_REG_GET | PRIM_REG_PUT => ip += 2,
                     _ => return false,
                 }
@@ -1078,7 +1078,7 @@ impl JitEngine {
                         cur -= 1;
                         ip += 2;
                     }
-                    PRIM_SUB | PRIM_XOR | PRIM_AND | PRIM_SHIFT => {
+                    PRIM_SUB | PRIM_XOR | PRIM_AND | PRIM_SHIFT | PRIM_MUL => {
                         min_d = min_d.min(cur - 2);
                         cur -= 1;
                         ip += 1;
@@ -1097,7 +1097,7 @@ impl JitEngine {
                         cur += 1;
                         ip += 1;
                     }
-                    PRIM_SWAP => {
+                    PRIM_SWAP | PRIM_UDIVMOD => {
                         min_d = min_d.min(cur - 2);
                         ip += 1;
                     }
@@ -1291,7 +1291,7 @@ impl JitEngine {
                             d -= 1;
                             ip += 2;
                         }
-                        PRIM_SUB | PRIM_XOR | PRIM_AND | PRIM_SHIFT => {
+                        PRIM_SUB | PRIM_XOR | PRIM_AND | PRIM_SHIFT | PRIM_MUL => {
                             min_d = min_d.min(d - 2);
                             d -= 1;
                             ip += 1;
@@ -1310,7 +1310,7 @@ impl JitEngine {
                             d += 1;
                             ip += 1;
                         }
-                        PRIM_SWAP => {
+                        PRIM_SWAP | PRIM_UDIVMOD => {
                             min_d = min_d.min(d - 2);
                             ip += 1;
                         }
@@ -8050,6 +8050,40 @@ impl JitEngine {
                 emit_reload_hw_regs(e);
                 false
             }
+            PRIM_MUL => {
+                self.ensure_depth(e, st, 2);
+                st.load_tos(e);
+                e.sub_r64_imm8(R13, 8);
+                e.imul_r64_mem(RBP, R13, 0);
+                st.known_depth -= 1;
+                false
+            }
+            PRIM_UDIVMOD => {
+                self.ensure_depth(e, st, 2);
+                if st.tos_in_rbp {
+                    e.mov_r64_r64(RCX, RBP);
+                } else {
+                    e.mov_r64_mem(RCX, R13, 0);
+                }
+                e.mov_r64_mem(RAX, R13, -8);
+                e.test_r64_r64(RCX, RCX);
+                let j_zero = e.jz_rel32_placeholder();
+                e.xor_r32_r32(RDX, RDX);
+                e.div_r64(RCX);
+                let j_done = e.jmp_rel32_placeholder();
+
+                let zero_pos = e.pos;
+                e.patch_rel32(j_zero, zero_pos);
+                e.mov_r64_r64(RDX, RAX);
+                e.xor_r32_r32(RAX, RAX);
+
+                let done_pos = e.pos;
+                e.patch_rel32(j_done, done_pos);
+                e.mov_mem_r64(R13, -8, RAX);
+                e.mov_r64_r64(RBP, RDX);
+                st.tos_in_rbp = true;
+                false
+            }
             _ => false,
         }
     }
@@ -9224,6 +9258,19 @@ impl Emitter {
         self.rex(true, dst, 0, base);
         self.u8(0x23);
         self.emit_modrm_disp(dst, base, disp);
+    }
+
+    fn imul_r64_mem(&mut self, dst: u8, base: u8, disp: i32) {
+        self.rex(true, dst, 0, base);
+        self.u8(0x0F);
+        self.u8(0xAF);
+        self.emit_modrm_disp(dst, base, disp);
+    }
+
+    fn div_r64(&mut self, src: u8) {
+        self.rex(true, 0, 0, src);
+        self.u8(0xF7);
+        self.u8(0xF0 | (src & 7));
     }
 
     fn and_r32_imm32(&mut self, dst: u8, imm: u32) {

@@ -53,7 +53,7 @@ inductive guard.BlockExitKind where
 | TrampolineResume : guard.BlockExitKind
 
 /-- [variant_core::semantics::StackOp]
-    Source: 'src/semantics.rs', lines 45:0-54:1
+    Source: 'src/semantics.rs', lines 45:0-55:1
     Visibility: public -/
 @[discriminant isize]
 inductive semantics.StackOp where
@@ -62,6 +62,7 @@ inductive semantics.StackOp where
 | Xor : semantics.StackOp
 | And : semantics.StackOp
 | Shift : semantics.StackOp
+| Mul : semantics.StackOp
 | Dup : semantics.StackOp
 | Swap : semantics.StackOp
 | Drop : semantics.StackOp

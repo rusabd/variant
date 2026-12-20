@@ -1736,3 +1736,74 @@ fn test_gemm_trans_a_trans_b_all_modes_f64_f32_1t_16t_parity() {
         assert_eq!(vals, vec![14.0, 32.0, 32.0, 77.0]);
     }
 }
+
+#[test]
+fn test_core_mul_and_udivmod_interp_slow_and_jit_parity() {
+    // Test PRIM_MUL (`*`) and PRIM_UDIVMOD (`/`) across:
+    // - 64-bit wrapping overflow (`u64::MAX * u64::MAX`, SplitMix64 constants)
+    // - Normal unsigned division + remainder (`udivmod`, `udiv`, `umod`)
+    // - Total division by zero (`(a, 0) -> (0, a)` in interp, trace/slow interp, and JIT!)
+    // - Inlined leaves and pure-return `fast_blocks`
+    let src = r#"
+        \include("forth.var")
+
+        // Inlinable leaf helper (< 16 ops) using `mul` and `umod`
+        \word mix_leaf (
+            L {{0xbf58476d1ce4e5b9}} mul
+            L {{1000000007}} umod
+        )
+
+        // Pure-return fast_block loop using `mul`, `udivmod`, `udiv`, and `b == 0`
+        \word poly_div_acc (
+            w 0
+            # 1 w 1
+            begin
+                r 0 # 0 gt
+            while
+                r 1 # 131 mul r 0 add mix_leaf w 1
+                r 0 # 1 sub w 0
+            repeat
+            r 1
+        )
+
+        L {{0xffffffffffffffff}} L {{0xffffffffffffffff}} *
+        L {{12345678901234567890}} L {{987654321}} /
+        L {{1000000}} L {{256}} udiv
+        L {{1000000}} L {{256}} umod
+        L {{0xdeadbeefcafebabe}} # 0 /
+        # 25 poly_div_acc
+        ;
+    "#;
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let code = assemble_str(src, Some(&base)).expect("assemble mul/udivmod test");
+
+    let run = |mode: u8| -> Vec<u64> {
+        let mut vm = Vm::new();
+        if mode == 1 {
+            vm.step_limit = Some(10_000_000); // forces `run_slow` interpreter path!
+        }
+        let entry = vm.load_chunk(&code).expect("load");
+        let res = if mode == 2 {
+            let mut jit = JitEngine::new(&mut vm);
+            jit.run(&mut vm, entry)
+        } else {
+            vm.run_from(entry)
+        };
+        assert!(matches!(res, HaltReason::Returned(_)), "mode {mode} failed: {:?}", res);
+        vm.stack_slice().to_vec()
+    };
+
+    let s_fast = run(0);
+    let s_slow = run(1);
+    let s_jit = run(2);
+    assert_eq!(s_fast, s_slow, "interp fast vs slow mismatch");
+    assert_eq!(s_fast, s_jit, "interp vs jit mismatch");
+
+    assert_eq!(s_jit[0], u64::MAX.wrapping_mul(u64::MAX)); // 1
+    assert_eq!(s_jit[1], 12345678901234567890u64 / 987654321u64);
+    assert_eq!(s_jit[2], 12345678901234567890u64 % 987654321u64);
+    assert_eq!(s_jit[3], 1_000_000u64 / 256);
+    assert_eq!(s_jit[4], 1_000_000u64 % 256);
+    assert_eq!(s_jit[5], 0);
+    assert_eq!(s_jit[6], 0xdead_beef_cafe_babeu64);
+}
