@@ -51,10 +51,13 @@ pub const VEC_F32_AXPY: u64 = 7;
 pub const VEC_F32_DOT: u64 = 8;
 pub const VEC_F32_GEMM: u64 = 9;
 pub const VEC_OP_COUNT: u64 = 10;
-pub const VEC_MODE_MASK: u64 = 0x0F;
-pub const VEC_FLAG_ZERO_C: u64 = 0x10;
-pub const VEC_F64_GEMM_SET: u64 = 22; // VEC_F64_GEMM | VEC_FLAG_ZERO_C
-pub const VEC_F32_GEMM_SET: u64 = 25; // VEC_F32_GEMM | VEC_FLAG_ZERO_C
+pub const VEC_MODE_MASK: u64 = 0x1F;
+pub const VEC_FLAG_ZERO_C: u64 = 0x20;
+pub const VEC_FLAG_TRANS_A: u64 = 0x40;
+pub const VEC_FLAG_TRANS_B: u64 = 0x80;
+pub const VEC_GEMM_FLAGS_MASK: u64 = VEC_FLAG_ZERO_C | VEC_FLAG_TRANS_A | VEC_FLAG_TRANS_B;
+pub const VEC_F64_GEMM_SET: u64 = VEC_F64_GEMM | VEC_FLAG_ZERO_C; // 38
+pub const VEC_F32_GEMM_SET: u64 = VEC_F32_GEMM | VEC_FLAG_ZERO_C; // 41
 
 pub const DEFAULT_OPS: &[(u8, u64)] = &[
     (0x00, PRIM_NOP),

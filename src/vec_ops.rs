@@ -6,11 +6,10 @@
 
 #![allow(unsafe_op_in_unsafe_fn)]
 
-use variant_core::guard::decode_gemm_dims;
+use variant_core::guard::{VEC_CLEAR_GEMM_FLAGS, decode_gemm_dims};
 use variant_core::{
-    VEC_F32_AXPY, VEC_F32_DOT, VEC_F32_GEMM, VEC_F32_GEMM_SET, VEC_F64_ADD, VEC_F64_AXPY,
-    VEC_F64_DOT, VEC_F64_GEMM, VEC_F64_GEMM_SET, VEC_F64_MUL, VEC_F64_RELU, VEC_F64_SCALE,
-    VEC_FLAG_ZERO_C,
+    VEC_F32_AXPY, VEC_F32_DOT, VEC_F32_GEMM, VEC_F64_ADD, VEC_F64_AXPY, VEC_F64_DOT, VEC_F64_GEMM,
+    VEC_F64_MUL, VEC_F64_RELU, VEC_F64_SCALE, VEC_FLAG_TRANS_A, VEC_FLAG_TRANS_B, VEC_FLAG_ZERO_C,
 };
 
 #[inline]
@@ -90,8 +89,10 @@ unsafe fn exec_vec_op_scalar(a: u64, b: u64, dst: u64, len: u64, op: u64) {
                 *pd.add(i) = if v > 0.0 { v } else { 0.0 };
             }
         }
-        VEC_F64_GEMM | VEC_F64_GEMM_SET => {
+        op if (op & VEC_CLEAR_GEMM_FLAGS) == VEC_F64_GEMM => {
             let zero_c = (op & VEC_FLAG_ZERO_C) != 0;
+            let trans_a = (op & VEC_FLAG_TRANS_A) != 0;
+            let trans_b = (op & VEC_FLAG_TRANS_B) != 0;
             let (m, nn, k) = decode_gemm_dims(len);
             let (m, nn, k) = (m as usize, nn as usize, k as usize);
             let pa = a as *const f64;
@@ -104,12 +105,19 @@ unsafe fn exec_vec_op_scalar(a: u64, b: u64, dst: u64, len: u64, op: u64) {
                         *c_row.add(j) = 0.0;
                     }
                 }
-                let a_row = pa.add(i * k);
                 for kk in 0..k {
-                    let aik = *a_row.add(kk);
-                    let b_row = pb.add(kk * nn);
+                    let aik = if trans_a {
+                        *pa.add(kk * m + i)
+                    } else {
+                        *pa.add(i * k + kk)
+                    };
                     for j in 0..nn {
-                        *c_row.add(j) += aik * *b_row.add(j);
+                        let bkj = if trans_b {
+                            *pb.add(j * k + kk)
+                        } else {
+                            *pb.add(kk * nn + j)
+                        };
+                        *c_row.add(j) += aik * bkj;
                     }
                 }
             }
@@ -131,8 +139,10 @@ unsafe fn exec_vec_op_scalar(a: u64, b: u64, dst: u64, len: u64, op: u64) {
             }
             *(dst as *mut f32) = sum;
         }
-        VEC_F32_GEMM | VEC_F32_GEMM_SET => {
+        op if (op & VEC_CLEAR_GEMM_FLAGS) == VEC_F32_GEMM => {
             let zero_c = (op & VEC_FLAG_ZERO_C) != 0;
+            let trans_a = (op & VEC_FLAG_TRANS_A) != 0;
+            let trans_b = (op & VEC_FLAG_TRANS_B) != 0;
             let (m, nn, k) = decode_gemm_dims(len);
             let (m, nn, k) = (m as usize, nn as usize, k as usize);
             let pa = a as *const f32;
@@ -145,12 +155,19 @@ unsafe fn exec_vec_op_scalar(a: u64, b: u64, dst: u64, len: u64, op: u64) {
                         *c_row.add(j) = 0.0;
                     }
                 }
-                let a_row = pa.add(i * k);
                 for kk in 0..k {
-                    let aik = *a_row.add(kk);
-                    let b_row = pb.add(kk * nn);
+                    let aik = if trans_a {
+                        *pa.add(kk * m + i)
+                    } else {
+                        *pa.add(i * k + kk)
+                    };
                     for j in 0..nn {
-                        *c_row.add(j) += aik * *b_row.add(j);
+                        let bkj = if trans_b {
+                            *pb.add(j * k + kk)
+                        } else {
+                            *pb.add(kk * nn + j)
+                        };
+                        *c_row.add(j) += aik * bkj;
                     }
                 }
             }
@@ -160,7 +177,7 @@ unsafe fn exec_vec_op_scalar(a: u64, b: u64, dst: u64, len: u64, op: u64) {
 }
 
 /// Internal JIT-fused multi-threaded `dst[i] = max(0.0, a[i] + b[i])` mode for `len >= 65_536`.
-pub const VEC_F64_ADD_RELU_FUSED: u64 = 32;
+pub const VEC_F64_ADD_RELU_FUSED: u64 = 0x100;
 
 /// Minimum vector length (`>= 512 KiB` for `f64`, exceeding private 256 KiB L2) to parallelize Level-1 ops.
 #[cfg(target_arch = "x86_64")]
@@ -607,7 +624,7 @@ unsafe fn exec_vec_op_avx2(a: u64, b: u64, dst: u64, len: u64, op: u64) {
                 vec_relu_f64_slice(a as *const f64, dst as *mut f64, n);
             }
         }
-        VEC_F64_GEMM | VEC_F64_GEMM_SET => {
+        op if (op & VEC_CLEAR_GEMM_FLAGS) == VEC_F64_GEMM => {
             let (m, nn, k) = decode_gemm_dims(len);
             gemm_f64_avx2(
                 a as *const f64,
@@ -617,6 +634,8 @@ unsafe fn exec_vec_op_avx2(a: u64, b: u64, dst: u64, len: u64, op: u64) {
                 nn as usize,
                 k as usize,
                 (op & VEC_FLAG_ZERO_C) != 0,
+                (op & VEC_FLAG_TRANS_A) != 0,
+                (op & VEC_FLAG_TRANS_B) != 0,
             );
         }
         VEC_F32_AXPY => {
@@ -683,7 +702,7 @@ unsafe fn exec_vec_op_avx2(a: u64, b: u64, dst: u64, len: u64, op: u64) {
                 *(dst as *mut f32) = vec_dot_f32_slice(a as *const f32, b as *const f32, n);
             }
         }
-        VEC_F32_GEMM | VEC_F32_GEMM_SET => {
+        op if (op & VEC_CLEAR_GEMM_FLAGS) == VEC_F32_GEMM => {
             let (m, nn, k) = decode_gemm_dims(len);
             gemm_f32_avx2(
                 a as *const f32,
@@ -693,6 +712,8 @@ unsafe fn exec_vec_op_avx2(a: u64, b: u64, dst: u64, len: u64, op: u64) {
                 nn as usize,
                 k as usize,
                 (op & VEC_FLAG_ZERO_C) != 0,
+                (op & VEC_FLAG_TRANS_A) != 0,
+                (op & VEC_FLAG_TRANS_B) != 0,
             );
         }
         _ => {}
@@ -796,6 +817,58 @@ unsafe fn pack_a_f64(a: *const f64, lda: usize, mb: usize, kb: usize, mut dst: *
     }
 }
 
+/// Pack transposed `A^T` where `A_mem` is `[kb, mb]` with row stride `lda` (`= m`):
+/// each 6-element column of `A^T` is already contiguous in memory!
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn pack_a_f64_trans(a: *const f64, lda: usize, mb: usize, kb: usize, mut dst: *mut f64) {
+    use std::arch::x86_64::*;
+    let mut i = 0;
+    while i + 6 <= mb {
+        for kk in 0..kb {
+            let src = a.add(kk * lda + i);
+            _mm256_storeu_pd(dst, _mm256_loadu_pd(src));
+            _mm_storeu_pd(dst.add(4), _mm_loadu_pd(src.add(4)));
+            dst = dst.add(6);
+        }
+        i += 6;
+    }
+    if i < mb {
+        let rem = mb - i;
+        for kk in 0..kb {
+            let src = a.add(kk * lda + i);
+            for r in 0..rem {
+                *dst.add(r) = *src.add(r);
+            }
+            for r in rem..6 {
+                *dst.add(r) = 0.0;
+            }
+            dst = dst.add(6);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[inline]
+unsafe fn pack_a_f64_sub(
+    a: *const f64,
+    m: usize,
+    k: usize,
+    ic: usize,
+    pc: usize,
+    mb: usize,
+    kb: usize,
+    trans_a: bool,
+    dst: *mut f64,
+) {
+    if trans_a {
+        pack_a_f64_trans(a.add(pc * m + ic), m, mb, kb, dst);
+    } else {
+        pack_a_f64(a.add(ic * k + pc), k, mb, kb, dst);
+    }
+}
+
 /// Pack panels `p_start..p_end` of `B[0..kb, 0..nb]` (row-major stride `ldb`) into `NR=8` panels.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
@@ -837,9 +910,118 @@ unsafe fn pack_b_f64_panels(
     }
 }
 
+/// Pack transposed `B^T` panels `p_start..p_end` where `B_mem` is `[nb, kb]` with stride `ldb` (`= k`).
+/// Uses dual 4×4 AVX2 in-register transposes per `NR=8` panel.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn pack_b_f64_panels_trans(
+    b: *const f64,
+    ldb: usize,
+    kb: usize,
+    nb: usize,
+    bp_base: *mut f64,
+    p_start: usize,
+    p_end: usize,
+) {
+    use std::arch::x86_64::*;
+    for p in p_start..p_end {
+        let j = p * 8;
+        let mut dst = bp_base.add(p * kb * 8);
+        if j + 8 <= nb {
+            let b0 = b.add(j * ldb);
+            let b1 = b.add((j + 1) * ldb);
+            let b2 = b.add((j + 2) * ldb);
+            let b3 = b.add((j + 3) * ldb);
+            let b4 = b.add((j + 4) * ldb);
+            let b5 = b.add((j + 5) * ldb);
+            let b6 = b.add((j + 6) * ldb);
+            let b7 = b.add((j + 7) * ldb);
+            let mut kk = 0;
+            while kk + 4 <= kb {
+                let r0 = _mm256_loadu_pd(b0.add(kk));
+                let r1 = _mm256_loadu_pd(b1.add(kk));
+                let r2 = _mm256_loadu_pd(b2.add(kk));
+                let r3 = _mm256_loadu_pd(b3.add(kk));
+                let u0 = _mm256_unpacklo_pd(r0, r1);
+                let u1 = _mm256_unpackhi_pd(r0, r1);
+                let u2 = _mm256_unpacklo_pd(r2, r3);
+                let u3 = _mm256_unpackhi_pd(r2, r3);
+
+                let r4 = _mm256_loadu_pd(b4.add(kk));
+                let r5 = _mm256_loadu_pd(b5.add(kk));
+                let r6 = _mm256_loadu_pd(b6.add(kk));
+                let r7 = _mm256_loadu_pd(b7.add(kk));
+                let u4 = _mm256_unpacklo_pd(r4, r5);
+                let u5 = _mm256_unpackhi_pd(r4, r5);
+                let u6 = _mm256_unpacklo_pd(r6, r7);
+                let u7 = _mm256_unpackhi_pd(r6, r7);
+
+                _mm256_store_pd(dst, _mm256_permute2f128_pd(u0, u2, 0x20));
+                _mm256_store_pd(dst.add(4), _mm256_permute2f128_pd(u4, u6, 0x20));
+                _mm256_store_pd(dst.add(8), _mm256_permute2f128_pd(u1, u3, 0x20));
+                _mm256_store_pd(dst.add(12), _mm256_permute2f128_pd(u5, u7, 0x20));
+                _mm256_store_pd(dst.add(16), _mm256_permute2f128_pd(u0, u2, 0x31));
+                _mm256_store_pd(dst.add(20), _mm256_permute2f128_pd(u4, u6, 0x31));
+                _mm256_store_pd(dst.add(24), _mm256_permute2f128_pd(u1, u3, 0x31));
+                _mm256_store_pd(dst.add(28), _mm256_permute2f128_pd(u5, u7, 0x31));
+
+                dst = dst.add(32);
+                kk += 4;
+            }
+            while kk < kb {
+                *dst = *b0.add(kk);
+                *dst.add(1) = *b1.add(kk);
+                *dst.add(2) = *b2.add(kk);
+                *dst.add(3) = *b3.add(kk);
+                *dst.add(4) = *b4.add(kk);
+                *dst.add(5) = *b5.add(kk);
+                *dst.add(6) = *b6.add(kk);
+                *dst.add(7) = *b7.add(kk);
+                dst = dst.add(8);
+                kk += 1;
+            }
+        } else if j < nb {
+            let rem = nb - j;
+            for kk in 0..kb {
+                for col in 0..rem {
+                    *dst.add(col) = *b.add((j + col) * ldb + kk);
+                }
+                for col in rem..8 {
+                    *dst.add(col) = 0.0;
+                }
+                dst = dst.add(8);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[inline]
+unsafe fn pack_b_f64_panels_sub(
+    b: *const f64,
+    n: usize,
+    k: usize,
+    pc: usize,
+    jc: usize,
+    kb: usize,
+    nb: usize,
+    trans_b: bool,
+    bp_base: *mut f64,
+    p_start: usize,
+    p_end: usize,
+) {
+    if trans_b {
+        pack_b_f64_panels_trans(b.add(jc * k + pc), k, kb, nb, bp_base, p_start, p_end);
+    } else {
+        pack_b_f64_panels(b.add(pc * n + jc), n, kb, nb, bp_base, p_start, p_end);
+    }
+}
+
 /// Pack `B[0..kb, 0..nb]` (row-major stride `ldb`) into contiguous `NR=8` micro-panels:
 /// panel `p` holds `kb * 8` doubles (32B aligned for `_mm256_load_pd`).
 #[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
 #[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn pack_b_f64(b: *const f64, ldb: usize, kb: usize, nb: usize, dst: *mut f64) {
     let n_panels = (nb + 7) / 8;
@@ -1870,11 +2052,13 @@ unsafe fn gemm_f64_avx2(
     n: usize,
     k: usize,
     zero_c: bool,
+    trans_a: bool,
+    trans_b: bool,
 ) {
     if m == 0 || n == 0 || k == 0 {
         return;
     }
-    if n == 1 {
+    if n == 1 && !trans_a {
         gemv_f64_avx2(a, b, c, m, k, zero_c);
         return;
     }
@@ -1996,11 +2180,15 @@ unsafe fn gemm_f64_avx2(
                                         for sub_k in 0..sub_steps {
                                             let pc_sub = sub_k * kc_l1;
                                             let kb = (kb_super - pc_sub).min(kc_l1);
-                                            pack_a_f64(
-                                                a_ptr.add(ic_p * k + pc_super + pc_sub),
+                                            pack_a_f64_sub(
+                                                a_ptr,
+                                                m,
                                                 k,
+                                                ic_p,
+                                                pc_super + pc_sub,
                                                 mb_p,
                                                 kb,
+                                                trans_a,
                                                 ap_tm.add(pc_sub * mp_cnt * MR),
                                             );
                                         }
@@ -2019,11 +2207,15 @@ unsafe fn gemm_f64_avx2(
                                 let kb = (kb_super - pc_sub).min(kc_l1);
                                 unsafe {
                                     let bp_sub = bp_slab.add(pc_sub * n_panels_outer * NR);
-                                    pack_b_f64_panels(
-                                        b_ptr.add((pc_super + pc_sub) * n + jc_outer),
+                                    pack_b_f64_panels_sub(
+                                        b_ptr,
                                         n,
+                                        k,
+                                        pc_super + pc_sub,
+                                        jc_outer,
                                         kb,
                                         nb_outer,
+                                        trans_b,
                                         bp_sub,
                                         p,
                                         p + 1,
@@ -2064,11 +2256,15 @@ unsafe fn gemm_f64_avx2(
                                         for sub_k in 0..sub_steps {
                                             let pc_sub = sub_k * kc_l1;
                                             let kb = (kb_super - pc_sub).min(kc_l1);
-                                            pack_a_f64(
-                                                a_ptr.add(ic * k + pc_super + pc_sub),
+                                            pack_a_f64_sub(
+                                                a_ptr,
+                                                m,
                                                 k,
+                                                ic,
+                                                pc_super + pc_sub,
                                                 mb,
                                                 kb,
+                                                trans_a,
                                                 ap_local.add(pc_sub * mp_cnt * MR),
                                             );
                                         }
@@ -2172,11 +2368,15 @@ unsafe fn gemm_f64_avx2(
                     for ks in 0..k_steps {
                         let pc = ks * KC;
                         let kb = (k - pc).min(KC);
-                        pack_a_f64(
-                            a.add(pc),
+                        pack_a_f64_sub(
+                            a,
+                            m,
                             k,
+                            0,
+                            pc,
                             m,
                             kb,
+                            trans_a,
                             ap_base.add(pc * m_panels * MR),
                         );
                     }
@@ -2189,12 +2389,18 @@ unsafe fn gemm_f64_avx2(
                     for ks in 0..k_steps {
                         let pc = ks * KC;
                         let kb = (k - pc).min(KC);
-                        pack_b_f64(
-                            b.add(pc * n + jc),
+                        pack_b_f64_panels_sub(
+                            b,
                             n,
+                            k,
+                            pc,
+                            jc,
                             kb,
                             nb,
+                            trans_b,
                             bp_base.add(pc * n_panels_jc * NR),
+                            0,
+                            n_panels_jc,
                         );
                     }
 
@@ -2208,7 +2414,7 @@ unsafe fn gemm_f64_avx2(
                             let ap_slab = if share_a_1t {
                                 ap_base.add(pc * m_panels * MR + mp_base * kb * MR)
                             } else {
-                                pack_a_f64(a.add(ic * k + pc), k, mb, kb, ap_base);
+                                pack_a_f64_sub(a, m, k, ic, pc, mb, kb, trans_a, ap_base);
                                 ap_base
                             };
                             let bp_ks = bp_base.add(pc * n_panels_jc * NR);
@@ -2340,6 +2546,57 @@ unsafe fn pack_a_f32(a: *const f32, lda: usize, mb: usize, kb: usize, mut dst: *
     }
 }
 
+/// Pack transposed `A^T` (f32) where `A_mem` is `[kb, mb]` with stride `lda` (`= m`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn pack_a_f32_trans(a: *const f32, lda: usize, mb: usize, kb: usize, mut dst: *mut f32) {
+    use std::arch::x86_64::*;
+    let mut i = 0;
+    while i + 6 <= mb {
+        for kk in 0..kb {
+            let src = a.add(kk * lda + i);
+            _mm_storeu_ps(dst, _mm_loadu_ps(src));
+            _mm_store_sd(dst.add(4) as *mut f64, _mm_load_sd(src.add(4) as *const f64));
+            dst = dst.add(6);
+        }
+        i += 6;
+    }
+    if i < mb {
+        let rem = mb - i;
+        for kk in 0..kb {
+            let src = a.add(kk * lda + i);
+            for r in 0..rem {
+                *dst.add(r) = *src.add(r);
+            }
+            for r in rem..6 {
+                *dst.add(r) = 0.0;
+            }
+            dst = dst.add(6);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[inline]
+unsafe fn pack_a_f32_sub(
+    a: *const f32,
+    m: usize,
+    k: usize,
+    ic: usize,
+    pc: usize,
+    mb: usize,
+    kb: usize,
+    trans_a: bool,
+    dst: *mut f32,
+) {
+    if trans_a {
+        pack_a_f32_trans(a.add(pc * m + ic), m, mb, kb, dst);
+    } else {
+        pack_a_f32(a.add(ic * k + pc), k, mb, kb, dst);
+    }
+}
+
 /// Pack panels `p_start..p_end` of `B[0..kb, 0..nb]` (f32, row-major stride `ldb`) into `NR=16` panels.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
@@ -2381,8 +2638,145 @@ unsafe fn pack_b_f32_panels(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[inline]
+unsafe fn transpose_8x8_f32_to_panel(
+    rows: [*const f32; 8],
+    kk: usize,
+    dst: *mut f32,
+    col_off: usize,
+) {
+    use std::arch::x86_64::*;
+    let r0 = _mm256_loadu_ps(rows[0].add(kk));
+    let r1 = _mm256_loadu_ps(rows[1].add(kk));
+    let r2 = _mm256_loadu_ps(rows[2].add(kk));
+    let r3 = _mm256_loadu_ps(rows[3].add(kk));
+    let r4 = _mm256_loadu_ps(rows[4].add(kk));
+    let r5 = _mm256_loadu_ps(rows[5].add(kk));
+    let r6 = _mm256_loadu_ps(rows[6].add(kk));
+    let r7 = _mm256_loadu_ps(rows[7].add(kk));
+
+    let t0 = _mm256_unpacklo_ps(r0, r1);
+    let t1 = _mm256_unpackhi_ps(r0, r1);
+    let t2 = _mm256_unpacklo_ps(r2, r3);
+    let t3 = _mm256_unpackhi_ps(r2, r3);
+    let t4 = _mm256_unpacklo_ps(r4, r5);
+    let t5 = _mm256_unpackhi_ps(r4, r5);
+    let t6 = _mm256_unpacklo_ps(r6, r7);
+    let t7 = _mm256_unpackhi_ps(r6, r7);
+
+    let s0 = _mm256_shuffle_ps(t0, t2, 0x44);
+    let s1 = _mm256_shuffle_ps(t0, t2, 0xEE);
+    let s2 = _mm256_shuffle_ps(t1, t3, 0x44);
+    let s3 = _mm256_shuffle_ps(t1, t3, 0xEE);
+    let s4 = _mm256_shuffle_ps(t4, t6, 0x44);
+    let s5 = _mm256_shuffle_ps(t4, t6, 0xEE);
+    let s6 = _mm256_shuffle_ps(t5, t7, 0x44);
+    let s7 = _mm256_shuffle_ps(t5, t7, 0xEE);
+
+    _mm256_store_ps(dst.add(col_off), _mm256_permute2f128_ps(s0, s4, 0x20));
+    _mm256_store_ps(dst.add(16 + col_off), _mm256_permute2f128_ps(s1, s5, 0x20));
+    _mm256_store_ps(dst.add(32 + col_off), _mm256_permute2f128_ps(s2, s6, 0x20));
+    _mm256_store_ps(dst.add(48 + col_off), _mm256_permute2f128_ps(s3, s7, 0x20));
+    _mm256_store_ps(dst.add(64 + col_off), _mm256_permute2f128_ps(s0, s4, 0x31));
+    _mm256_store_ps(dst.add(80 + col_off), _mm256_permute2f128_ps(s1, s5, 0x31));
+    _mm256_store_ps(dst.add(96 + col_off), _mm256_permute2f128_ps(s2, s6, 0x31));
+    _mm256_store_ps(dst.add(112 + col_off), _mm256_permute2f128_ps(s3, s7, 0x31));
+}
+
+/// Pack transposed `B^T` panels `p_start..p_end` (f32) where `B_mem` is `[nb, kb]` with stride `ldb` (`= k`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn pack_b_f32_panels_trans(
+    b: *const f32,
+    ldb: usize,
+    kb: usize,
+    nb: usize,
+    bp_base: *mut f32,
+    p_start: usize,
+    p_end: usize,
+) {
+    for p in p_start..p_end {
+        let j = p * 16;
+        let mut dst = bp_base.add(p * kb * 16);
+        if j + 16 <= nb {
+            let lo_rows = [
+                b.add(j * ldb),
+                b.add((j + 1) * ldb),
+                b.add((j + 2) * ldb),
+                b.add((j + 3) * ldb),
+                b.add((j + 4) * ldb),
+                b.add((j + 5) * ldb),
+                b.add((j + 6) * ldb),
+                b.add((j + 7) * ldb),
+            ];
+            let hi_rows = [
+                b.add((j + 8) * ldb),
+                b.add((j + 9) * ldb),
+                b.add((j + 10) * ldb),
+                b.add((j + 11) * ldb),
+                b.add((j + 12) * ldb),
+                b.add((j + 13) * ldb),
+                b.add((j + 14) * ldb),
+                b.add((j + 15) * ldb),
+            ];
+            let mut kk = 0;
+            while kk + 8 <= kb {
+                transpose_8x8_f32_to_panel(lo_rows, kk, dst, 0);
+                transpose_8x8_f32_to_panel(hi_rows, kk, dst, 8);
+                dst = dst.add(128);
+                kk += 8;
+            }
+            while kk < kb {
+                for col in 0..8 {
+                    *dst.add(col) = *lo_rows[col].add(kk);
+                    *dst.add(8 + col) = *hi_rows[col].add(kk);
+                }
+                dst = dst.add(16);
+                kk += 1;
+            }
+        } else if j < nb {
+            let rem = nb - j;
+            for kk in 0..kb {
+                for col in 0..rem {
+                    *dst.add(col) = *b.add((j + col) * ldb + kk);
+                }
+                for col in rem..16 {
+                    *dst.add(col) = 0.0;
+                }
+                dst = dst.add(16);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[inline]
+unsafe fn pack_b_f32_panels_sub(
+    b: *const f32,
+    n: usize,
+    k: usize,
+    pc: usize,
+    jc: usize,
+    kb: usize,
+    nb: usize,
+    trans_b: bool,
+    bp_base: *mut f32,
+    p_start: usize,
+    p_end: usize,
+) {
+    if trans_b {
+        pack_b_f32_panels_trans(b.add(jc * k + pc), k, kb, nb, bp_base, p_start, p_end);
+    } else {
+        pack_b_f32_panels(b.add(pc * n + jc), n, kb, nb, bp_base, p_start, p_end);
+    }
+}
+
 /// Pack `B[0..kb, 0..nb]` (f32, row-major stride `ldb`) into contiguous `NR=16` panels (64B aligned).
 #[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
 #[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn pack_b_f32(b: *const f32, ldb: usize, kb: usize, nb: usize, dst: *mut f32) {
     let n_panels = (nb + 15) / 16;
@@ -2763,11 +3157,13 @@ unsafe fn gemm_f32_avx2(
     n: usize,
     k: usize,
     zero_c: bool,
+    trans_a: bool,
+    trans_b: bool,
 ) {
     if m == 0 || n == 0 || k == 0 {
         return;
     }
-    if n == 1 {
+    if n == 1 && !trans_a {
         gemv_f32_avx2(a, b, c, m, k, zero_c);
         return;
     }
@@ -2882,11 +3278,15 @@ unsafe fn gemm_f32_avx2(
                                         for sub_k in 0..sub_steps {
                                             let pc_sub = sub_k * kc_l1;
                                             let kb = (kb_super - pc_sub).min(kc_l1);
-                                            pack_a_f32(
-                                                a_ptr.add(ic_p * k + pc_super + pc_sub),
+                                            pack_a_f32_sub(
+                                                a_ptr,
+                                                m,
                                                 k,
+                                                ic_p,
+                                                pc_super + pc_sub,
                                                 mb_p,
                                                 kb,
+                                                trans_a,
                                                 ap_tm.add(pc_sub * mp_cnt * MR),
                                             );
                                         }
@@ -2904,11 +3304,15 @@ unsafe fn gemm_f32_avx2(
                                 let kb = (kb_super - pc_sub).min(kc_l1);
                                 unsafe {
                                     let bp_sub = bp_slab.add(pc_sub * n_panels_outer * NR);
-                                    pack_b_f32_panels(
-                                        b_ptr.add((pc_super + pc_sub) * n + jc_outer),
+                                    pack_b_f32_panels_sub(
+                                        b_ptr,
                                         n,
+                                        k,
+                                        pc_super + pc_sub,
+                                        jc_outer,
                                         kb,
                                         nb_outer,
+                                        trans_b,
                                         bp_sub,
                                         p,
                                         p + 1,
@@ -2949,11 +3353,15 @@ unsafe fn gemm_f32_avx2(
                                         for sub_k in 0..sub_steps {
                                             let pc_sub = sub_k * kc_l1;
                                             let kb = (kb_super - pc_sub).min(kc_l1);
-                                            pack_a_f32(
-                                                a_ptr.add(ic * k + pc_super + pc_sub),
+                                            pack_a_f32_sub(
+                                                a_ptr,
+                                                m,
                                                 k,
+                                                ic,
+                                                pc_super + pc_sub,
                                                 mb,
                                                 kb,
+                                                trans_a,
                                                 ap_local.add(pc_sub * mp_cnt * MR),
                                             );
                                         }
@@ -3056,11 +3464,15 @@ unsafe fn gemm_f32_avx2(
                     for ks in 0..k_steps {
                         let pc = ks * KC;
                         let kb = (k - pc).min(KC);
-                        pack_a_f32(
-                            a.add(pc),
+                        pack_a_f32_sub(
+                            a,
+                            m,
                             k,
+                            0,
+                            pc,
                             m,
                             kb,
+                            trans_a,
                             ap_base.add(pc * m_panels * MR),
                         );
                     }
@@ -3073,12 +3485,18 @@ unsafe fn gemm_f32_avx2(
                     for ks in 0..k_steps {
                         let pc = ks * KC;
                         let kb = (k - pc).min(KC);
-                        pack_b_f32(
-                            b.add(pc * n + jc),
+                        pack_b_f32_panels_sub(
+                            b,
                             n,
+                            k,
+                            pc,
+                            jc,
                             kb,
                             nb,
+                            trans_b,
                             bp_base.add(pc * n_panels_jc * NR),
+                            0,
+                            n_panels_jc,
                         );
                     }
 
@@ -3092,7 +3510,7 @@ unsafe fn gemm_f32_avx2(
                             let ap_slab = if share_a_1t {
                                 ap_base.add(pc * m_panels * MR + mp_base * kb * MR)
                             } else {
-                                pack_a_f32(a.add(ic * k + pc), k, mb, kb, ap_base);
+                                pack_a_f32_sub(a, m, k, ic, pc, mb, kb, trans_a, ap_base);
                                 ap_base
                             };
                             let bp_ks = bp_base.add(pc * n_panels_jc * NR);

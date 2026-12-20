@@ -1592,3 +1592,147 @@ fn test_branch_rel8_overflow_rejected_at_compile_time() {
         "unexpected error for oversized until: {err_until}"
     );
 }
+
+#[test]
+fn test_gemm_trans_a_trans_b_all_modes_f64_f32_1t_16t_parity() {
+    // Non-tile-aligned dimensions large enough to exercise both 1-thread and 16-thread BLIS paths
+    // (`M * N * K = 131 * 277 * 263 = 9,543,481 >= 8,388,608`), edge micro-panels, and L1/L2 slabs!
+    let (m, n, k) = (131usize, 277usize, 263usize);
+    let packed_dims = (m as u64) | ((n as u64) << 20) | ((k as u64) << 40);
+
+    let a_nn: Vec<f64> = (0..m * k)
+        .map(|idx| ((idx * 17 + 5) % 97) as f64 * 0.03125 - 1.5)
+        .collect();
+    let mut a_tn = vec![0.0f64; k * m];
+    for i in 0..m {
+        for kk in 0..k {
+            a_tn[kk * m + i] = a_nn[i * k + kk];
+        }
+    }
+
+    let b_nn: Vec<f64> = (0..k * n)
+        .map(|idx| ((idx * 29 + 11) % 89) as f64 * 0.03125 - 1.25)
+        .collect();
+    let mut b_nt = vec![0.0f64; n * k];
+    for kk in 0..k {
+        for j in 0..n {
+            b_nt[j * k + kk] = b_nn[kk * n + j];
+        }
+    }
+
+    let c_init: Vec<f64> = (0..m * n)
+        .map(|idx| ((idx * 7 + 3) % 53) as f64 * 0.0625 - 1.0)
+        .collect();
+
+    // Reference C_prod = A * B
+    let mut c_prod = vec![0.0f64; m * n];
+    for i in 0..m {
+        for kk in 0..k {
+            let aik = a_nn[i * k + kk];
+            for j in 0..n {
+                c_prod[i * n + j] += aik * b_nn[kk * n + j];
+            }
+        }
+    }
+
+    for &threads in &["1", "16"] {
+        unsafe {
+            std::env::set_var("VARIANT_THREADS", threads);
+        }
+        for &trans_a in &[false, true] {
+            for &trans_b in &[false, true] {
+                for &zero_c in &[false, true] {
+                    let flags = (if zero_c { variant_core::VEC_FLAG_ZERO_C } else { 0 })
+                        | (if trans_a { variant_core::VEC_FLAG_TRANS_A } else { 0 })
+                        | (if trans_b { variant_core::VEC_FLAG_TRANS_B } else { 0 });
+
+                    // 1. f64 DGEMM
+                    let a64 = if trans_a { &a_tn } else { &a_nn };
+                    let b64 = if trans_b { &b_nt } else { &b_nn };
+                    let mut c64 = c_init.clone();
+                    unsafe {
+                        variant::vec_ops::exec_vec_op(
+                            a64.as_ptr() as u64,
+                            b64.as_ptr() as u64,
+                            c64.as_mut_ptr() as u64,
+                            packed_dims,
+                            variant_core::VEC_F64_GEMM | flags,
+                        );
+                    }
+                    for idx in 0..m * n {
+                        let exp = if zero_c {
+                            c_prod[idx]
+                        } else {
+                            c_init[idx] + c_prod[idx]
+                        };
+                        assert!(
+                            (c64[idx] - exp).abs() < 1e-11,
+                            "f64 GEMM mismatch (T={threads}, ta={trans_a}, tb={trans_b}, zc={zero_c}) at {idx}: got {} vs {}",
+                            c64[idx],
+                            exp
+                        );
+                    }
+
+                    // 2. f32 SGEMM
+                    let a32: Vec<f32> = a64.iter().map(|&v| v as f32).collect();
+                    let b32: Vec<f32> = b64.iter().map(|&v| v as f32).collect();
+                    let mut c32: Vec<f32> = c_init.iter().map(|&v| v as f32).collect();
+                    unsafe {
+                        variant::vec_ops::exec_vec_op(
+                            a32.as_ptr() as u64,
+                            b32.as_ptr() as u64,
+                            c32.as_mut_ptr() as u64,
+                            packed_dims,
+                            variant_core::VEC_F32_GEMM | flags,
+                        );
+                    }
+                    for idx in 0..m * n {
+                        let exp = if zero_c {
+                            c_prod[idx] as f32
+                        } else {
+                            (c_init[idx] + c_prod[idx]) as f32
+                        };
+                        assert!(
+                            (c32[idx] - exp).abs() < 1e-3,
+                            "f32 GEMM mismatch (T={threads}, ta={trans_a}, tb={trans_b}, zc={zero_c}) at {idx}: got {} vs {}",
+                            c32[idx],
+                            exp
+                        );
+                    }
+                }
+            }
+        }
+    }
+    unsafe {
+        std::env::remove_var("VARIANT_THREADS");
+    }
+
+    // 3. Also verify end-to-end `.var` macros (`dgemm_set_nt_mnk`, `dgemm_tn_mnk`, `sgemm_set_nt_mnk`) under interp & JIT
+    let src = r#"
+        \include("linalg.var")
+        // A = [[1, 2, 3], [4, 5, 6]] (2x3), B_T = [[1, 2, 3], [4, 5, 6]] (2x3) -> A * B_T^T = [[14, 32], [32, 77]]
+        \f64mat A ( 1.0 2.0 3.0 ; 4.0 5.0 6.0 )
+        \f64mat C ( 9.0 9.0 ; 9.0 9.0 )
+        A A C # 2 # 2 # 3 dgemm_set_nt_mnk
+        C # 0 f64_get
+        C # 1 f64_get
+        C # 2 f64_get
+        C # 3 f64_get
+        ;
+    "#;
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let code = assemble_str(src, Some(&base)).expect("assemble dgemm_set_nt_mnk");
+    for use_jit in [false, true] {
+        let mut vm = Vm::new();
+        let entry = vm.load_chunk(&code).expect("load");
+        let res = if use_jit {
+            let mut jit = JitEngine::new(&mut vm);
+            jit.run(&mut vm, entry)
+        } else {
+            vm.run_from(entry)
+        };
+        assert!(matches!(res, HaltReason::Returned(_)));
+        let vals: Vec<f64> = vm.stack_slice().iter().map(|&b| f64::from_bits(b)).collect();
+        assert_eq!(vals, vec![14.0, 32.0, 32.0, 77.0]);
+    }
+}

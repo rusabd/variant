@@ -20,11 +20,23 @@
 \macro f32_get ( # 2 shl add ld64 L {{0xffffffff}} and ) // ( base idx -- f32 )
 
 // --- Dimension packing & GEMM / GEMV shorthand ---
-\macro pack_dims     ( # 40 shl swap # 20 shl add add ) // ( M N K -- packed )
-\macro dgemm_mnk     ( pack_dims dgemm )                // ( A B C M N K -- )   C += A * B
-\macro sgemm_mnk     ( pack_dims sgemm )                // ( A B C M N K -- )   C += A * B (f32)
-\macro dgemm_set_mnk ( pack_dims dgemm_set )            // ( A B C M N K -- )   C = A * B
-\macro sgemm_set_mnk ( pack_dims sgemm_set )            // ( A B C M N K -- )   C = A * B (f32)
+\macro pack_dims        ( # 40 shl swap # 20 shl add add ) // ( M N K -- packed )
+\macro dgemm_mnk        ( pack_dims dgemm )                // ( A B C M N K -- )   C += A * B
+\macro sgemm_mnk        ( pack_dims sgemm )                // ( A B C M N K -- )   C += A * B (f32)
+\macro dgemm_set_mnk    ( pack_dims dgemm_set )            // ( A B C M N K -- )   C = A * B
+\macro sgemm_set_mnk    ( pack_dims sgemm_set )            // ( A B C M N K -- )   C = A * B (f32)
+\macro dgemm_tn_mnk     ( pack_dims dgemm_tn )             // ( A B C M N K -- )   C += A^T * B
+\macro dgemm_nt_mnk     ( pack_dims dgemm_nt )             // ( A B C M N K -- )   C += A * B^T
+\macro dgemm_tt_mnk     ( pack_dims dgemm_tt )             // ( A B C M N K -- )   C += A^T * B^T
+\macro dgemm_set_tn_mnk ( pack_dims dgemm_set_tn )         // ( A B C M N K -- )   C = A^T * B
+\macro dgemm_set_nt_mnk ( pack_dims dgemm_set_nt )         // ( A B C M N K -- )   C = A * B^T
+\macro dgemm_set_tt_mnk ( pack_dims dgemm_set_tt )         // ( A B C M N K -- )   C = A^T * B^T
+\macro sgemm_tn_mnk     ( pack_dims sgemm_tn )             // ( A B C M N K -- )   C += A^T * B (f32)
+\macro sgemm_nt_mnk     ( pack_dims sgemm_nt )             // ( A B C M N K -- )   C += A * B^T (f32)
+\macro sgemm_tt_mnk     ( pack_dims sgemm_tt )             // ( A B C M N K -- )   C += A^T * B^T (f32)
+\macro sgemm_set_tn_mnk ( pack_dims sgemm_set_tn )         // ( A B C M N K -- )   C = A^T * B (f32)
+\macro sgemm_set_nt_mnk ( pack_dims sgemm_set_nt )         // ( A B C M N K -- )   C = A * B^T (f32)
+\macro sgemm_set_tt_mnk ( pack_dims sgemm_set_tt )         // ( A B C M N K -- )   C = A^T * B^T (f32)
 \macro dgemv         ( # 40 shl swap L {{0x100000}} add add dgemm )     // ( A x y M K -- ) y += A * x
 \macro sgemv         ( # 40 shl swap L {{0x100000}} add add sgemm )     // ( A x y M K -- ) y += A * x (f32)
 \macro dgemv_set     ( # 40 shl swap L {{0x100000}} add add dgemm_set ) // ( A x y M K -- ) y = A * x
