@@ -2167,3 +2167,157 @@ fn test_load32_store32_and_f32_get_exact_page_boundary_guard_page() {
     assert_eq!(s_jit[6], 0x8765_4321u64);
     assert_eq!(s_jit[7], 0x1234_5678u64);
 }
+
+#[test]
+fn test_vec_sum_and_max_f64_f32_1t_16t_and_jit_parity() {
+    // 1. Test `VEC_F64_SUM (18)`, `VEC_F64_MAX (19)`, `VEC_F32_SUM (20)`, `VEC_F32_MAX (21)`
+    //    across 1T and 16T (`n = 100,003` >= 65,536), all-negative inputs, `n = 1`, and `n = 0`.
+    let n = 100_003usize;
+    let mut neg64: Vec<f64> = (0..n)
+        .map(|i| -1000.0 - ((i * 73 + 19) % 9973) as f64 * 0.125)
+        .collect();
+    neg64[77_777] = -3.75; // unique maximum in an all-negative vector!
+
+    let mut neg32: Vec<f32> = (0..n)
+        .map(|i| -500.0 - ((i * 31 + 11) % 4093) as f32 * 0.25)
+        .collect();
+    neg32[88_888] = -1.25; // unique maximum in an all-negative vector!
+
+    let ref_sum64: f64 = neg64.iter().copied().sum();
+    let ref_sum32: f64 = neg32.iter().map(|&x| x as f64).sum();
+
+    let mut sum64_1t = 0.0f64;
+    let mut sum32_1t = 0.0f32;
+
+    for &threads in &["1", "16"] {
+        unsafe {
+            std::env::set_var("VARIANT_THREADS", threads);
+        }
+        let mut out_sum64 = -1.0f64;
+        let mut out_max64 = 0.0f64;
+        let mut out_sum32 = -1.0f32;
+        let mut out_max32 = 0.0f32;
+        let mut empty_max64 = 0.0f64;
+        let mut empty_max32 = 0.0f32;
+        let mut empty_sum64 = 99.0f64;
+        let mut empty_sum32 = 99.0f32;
+
+        unsafe {
+            variant::vec_ops::exec_vec_op(
+                neg64.as_ptr() as u64,
+                0,
+                (&mut out_sum64 as *mut f64) as u64,
+                n as u64,
+                variant_core::VEC_F64_SUM,
+            );
+            variant::vec_ops::exec_vec_op(
+                neg64.as_ptr() as u64,
+                0,
+                (&mut out_max64 as *mut f64) as u64,
+                n as u64,
+                variant_core::VEC_F64_MAX,
+            );
+            variant::vec_ops::exec_vec_op(
+                neg32.as_ptr() as u64,
+                0,
+                (&mut out_sum32 as *mut f32) as u64,
+                n as u64,
+                variant_core::VEC_F32_SUM,
+            );
+            variant::vec_ops::exec_vec_op(
+                neg32.as_ptr() as u64,
+                0,
+                (&mut out_max32 as *mut f32) as u64,
+                n as u64,
+                variant_core::VEC_F32_MAX,
+            );
+            // Empty n == 0 identities: sum = 0.0, max = -inf
+            variant::vec_ops::exec_vec_op(
+                neg64.as_ptr() as u64,
+                0,
+                (&mut empty_max64 as *mut f64) as u64,
+                0,
+                variant_core::VEC_F64_MAX,
+            );
+            variant::vec_ops::exec_vec_op(
+                neg32.as_ptr() as u64,
+                0,
+                (&mut empty_max32 as *mut f32) as u64,
+                0,
+                variant_core::VEC_F32_MAX,
+            );
+            variant::vec_ops::exec_vec_op(
+                neg64.as_ptr() as u64,
+                0,
+                (&mut empty_sum64 as *mut f64) as u64,
+                0,
+                variant_core::VEC_F64_SUM,
+            );
+            variant::vec_ops::exec_vec_op(
+                neg32.as_ptr() as u64,
+                0,
+                (&mut empty_sum32 as *mut f32) as u64,
+                0,
+                variant_core::VEC_F32_SUM,
+            );
+        }
+
+        assert_eq!(out_max64, -3.75f64);
+        assert_eq!(out_max32, -1.25f32);
+        assert_eq!(empty_max64, f64::NEG_INFINITY);
+        assert_eq!(empty_max32, f32::NEG_INFINITY);
+        assert_eq!(empty_sum64, 0.0f64);
+        assert_eq!(empty_sum32, 0.0f32);
+        assert!((out_sum64 - ref_sum64).abs() <= 1e-6 * ref_sum64.abs());
+        assert!(((out_sum32 as f64) - ref_sum32).abs() <= 1e-4 * ref_sum32.abs());
+        if threads == "1" {
+            sum64_1t = out_sum64;
+            sum32_1t = out_sum32;
+        } else {
+            // Deterministic chunk-ordered reduction: 16T matches 1T closely and never races
+            assert!((out_sum64 - sum64_1t).abs() <= 1e-7 * sum64_1t.abs());
+            assert!((out_sum32 - sum32_1t).abs() <= 1e-4 * sum32_1t.abs());
+        }
+    }
+    unsafe {
+        std::env::remove_var("VARIANT_THREADS");
+    }
+
+    // 2. Test `.var` stdlib words `vsum_val`, `vmax_val`, `ssum_val`, `smax_val` in interp + JIT
+    //    (including short causal-softmax lengths 1, 5, 9 and all-negative vectors)
+    let src = r#"
+        \include("linalg.var")
+        \f64vec V64 ( -9.0 -2.5 -7.0 -4.0 -1.5 -8.0 -3.0 -6.0 -5.0 )
+        \f32vec V32 ( -9.0 -2.5 -7.0 -4.0 -1.5 -8.0 -3.0 -6.0 -5.0 )
+
+        V64 # 1 vmax_val
+        V64 # 5 vmax_val
+        V64 # 9 vsum_val
+        V32 # 1 smax_val
+        V32 # 5 smax_val
+        V32 # 9 ssum_val
+        V32 # 0 smax_val
+        ;
+    "#;
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let code = assemble_str(src, Some(&base)).expect("assemble vsum/vmax/ssum/smax test");
+    for use_jit in [false, true] {
+        let mut vm = Vm::new();
+        let entry = vm.load_chunk(&code).expect("load");
+        let res = if use_jit {
+            let mut jit = JitEngine::new(&mut vm);
+            jit.run(&mut vm, entry)
+        } else {
+            vm.run_from(entry)
+        };
+        assert!(matches!(res, HaltReason::Returned(_)));
+        let st = vm.stack_slice();
+        assert_eq!(f64::from_bits(st[0]), -9.0f64);
+        assert_eq!(f64::from_bits(st[1]), -1.5f64);
+        assert_eq!(f64::from_bits(st[2]), -46.0f64);
+        assert_eq!(f32::from_bits(st[3] as u32), -9.0f32);
+        assert_eq!(f32::from_bits(st[4] as u32), -1.5f32);
+        assert_eq!(f32::from_bits(st[5] as u32), -46.0f32);
+        assert_eq!(f32::from_bits(st[6] as u32), f32::NEG_INFINITY);
+    }
+}

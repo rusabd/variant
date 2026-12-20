@@ -8,10 +8,10 @@
 
 use variant_core::guard::{VEC_CLEAR_GEMM_FLAGS, decode_gemm_dims};
 use variant_core::{
-    VEC_F32_ADD, VEC_F32_AXPY, VEC_F32_DOT, VEC_F32_EXP, VEC_F32_GEMM, VEC_F32_MUL, VEC_F32_RELU,
-    VEC_F32_RSQRT, VEC_F32_SCALE, VEC_F64_ADD, VEC_F64_AXPY, VEC_F64_DOT, VEC_F64_EXP,
-    VEC_F64_GEMM, VEC_F64_MUL, VEC_F64_RELU, VEC_F64_RSQRT, VEC_F64_SCALE, VEC_FLAG_TRANS_A,
-    VEC_FLAG_TRANS_B, VEC_FLAG_ZERO_C,
+    VEC_F32_ADD, VEC_F32_AXPY, VEC_F32_DOT, VEC_F32_EXP, VEC_F32_GEMM, VEC_F32_MAX, VEC_F32_MUL,
+    VEC_F32_RELU, VEC_F32_RSQRT, VEC_F32_SCALE, VEC_F32_SUM, VEC_F64_ADD, VEC_F64_AXPY,
+    VEC_F64_DOT, VEC_F64_EXP, VEC_F64_GEMM, VEC_F64_MAX, VEC_F64_MUL, VEC_F64_RELU, VEC_F64_RSQRT,
+    VEC_F64_SCALE, VEC_F64_SUM, VEC_FLAG_TRANS_A, VEC_FLAG_TRANS_B, VEC_FLAG_ZERO_C,
 };
 
 #[inline]
@@ -200,6 +200,44 @@ unsafe fn exec_vec_op_scalar(a: u64, b: u64, dst: u64, len: u64, op: u64) {
             for i in 0..n {
                 *pd.add(i) = 1.0 / (*pa.add(i)).sqrt();
             }
+        }
+        VEC_F64_SUM => {
+            let pa = a as *const f64;
+            let mut sum = 0.0f64;
+            for i in 0..n {
+                sum += *pa.add(i);
+            }
+            *(dst as *mut f64) = sum;
+        }
+        VEC_F64_MAX => {
+            let pa = a as *const f64;
+            let mut best = f64::NEG_INFINITY;
+            for i in 0..n {
+                let v = *pa.add(i);
+                if v > best {
+                    best = v;
+                }
+            }
+            *(dst as *mut f64) = best;
+        }
+        VEC_F32_SUM => {
+            let pa = a as *const f32;
+            let mut sum = 0.0f32;
+            for i in 0..n {
+                sum += *pa.add(i);
+            }
+            *(dst as *mut f32) = sum;
+        }
+        VEC_F32_MAX => {
+            let pa = a as *const f32;
+            let mut best = f32::NEG_INFINITY;
+            for i in 0..n {
+                let v = *pa.add(i);
+                if v > best {
+                    best = v;
+                }
+            }
+            *(dst as *mut f32) = best;
         }
         op if (op & VEC_CLEAR_GEMM_FLAGS) == VEC_F32_GEMM => {
             let zero_c = (op & VEC_FLAG_ZERO_C) != 0;
@@ -805,6 +843,147 @@ unsafe fn vec_rsqrt_f64_slice(pa: *const f64, pd: *mut f64, n: usize) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn vec_sum_f64_slice(pa: *const f64, n: usize) -> f64 {
+    use std::arch::x86_64::*;
+    let mut s0 = _mm256_setzero_pd();
+    let mut s1 = _mm256_setzero_pd();
+    let mut s2 = _mm256_setzero_pd();
+    let mut s3 = _mm256_setzero_pd();
+    let mut i = 0;
+    while i + 16 <= n {
+        s0 = _mm256_add_pd(s0, _mm256_loadu_pd(pa.add(i)));
+        s1 = _mm256_add_pd(s1, _mm256_loadu_pd(pa.add(i + 4)));
+        s2 = _mm256_add_pd(s2, _mm256_loadu_pd(pa.add(i + 8)));
+        s3 = _mm256_add_pd(s3, _mm256_loadu_pd(pa.add(i + 12)));
+        i += 16;
+    }
+    s0 = _mm256_add_pd(_mm256_add_pd(s0, s1), _mm256_add_pd(s2, s3));
+    while i + 4 <= n {
+        s0 = _mm256_add_pd(s0, _mm256_loadu_pd(pa.add(i)));
+        i += 4;
+    }
+    let hi = _mm256_extractf128_pd(s0, 1);
+    let lo = _mm256_castpd256_pd128(s0);
+    let sum2 = _mm_add_pd(lo, hi);
+    let sum1 = _mm_hadd_pd(sum2, sum2);
+    let mut total = _mm_cvtsd_f64(sum1);
+    while i < n {
+        total += *pa.add(i);
+        i += 1;
+    }
+    total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn vec_max_f64_slice(pa: *const f64, n: usize) -> f64 {
+    use std::arch::x86_64::*;
+    let mut m0 = _mm256_set1_pd(f64::NEG_INFINITY);
+    let mut m1 = m0;
+    let mut m2 = m0;
+    let mut m3 = m0;
+    let mut i = 0;
+    while i + 16 <= n {
+        m0 = _mm256_max_pd(m0, _mm256_loadu_pd(pa.add(i)));
+        m1 = _mm256_max_pd(m1, _mm256_loadu_pd(pa.add(i + 4)));
+        m2 = _mm256_max_pd(m2, _mm256_loadu_pd(pa.add(i + 8)));
+        m3 = _mm256_max_pd(m3, _mm256_loadu_pd(pa.add(i + 12)));
+        i += 16;
+    }
+    m0 = _mm256_max_pd(_mm256_max_pd(m0, m1), _mm256_max_pd(m2, m3));
+    while i + 4 <= n {
+        m0 = _mm256_max_pd(m0, _mm256_loadu_pd(pa.add(i)));
+        i += 4;
+    }
+    let hi = _mm256_extractf128_pd(m0, 1);
+    let lo = _mm256_castpd256_pd128(m0);
+    let max2 = _mm_max_pd(lo, hi);
+    let shuf = _mm_unpackhi_pd(max2, max2);
+    let max1 = _mm_max_sd(max2, shuf);
+    let mut best = _mm_cvtsd_f64(max1);
+    while i < n {
+        let v = *pa.add(i);
+        if v > best {
+            best = v;
+        }
+        i += 1;
+    }
+    best
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn vec_sum_f32_slice(pa: *const f32, n: usize) -> f32 {
+    use std::arch::x86_64::*;
+    let mut s0 = _mm256_setzero_ps();
+    let mut s1 = _mm256_setzero_ps();
+    let mut s2 = _mm256_setzero_ps();
+    let mut s3 = _mm256_setzero_ps();
+    let mut i = 0;
+    while i + 32 <= n {
+        s0 = _mm256_add_ps(s0, _mm256_loadu_ps(pa.add(i)));
+        s1 = _mm256_add_ps(s1, _mm256_loadu_ps(pa.add(i + 8)));
+        s2 = _mm256_add_ps(s2, _mm256_loadu_ps(pa.add(i + 16)));
+        s3 = _mm256_add_ps(s3, _mm256_loadu_ps(pa.add(i + 24)));
+        i += 32;
+    }
+    s0 = _mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3));
+    while i + 8 <= n {
+        s0 = _mm256_add_ps(s0, _mm256_loadu_ps(pa.add(i)));
+        i += 8;
+    }
+    let hi = _mm256_extractf128_ps(s0, 1);
+    let lo = _mm256_castps256_ps128(s0);
+    let sum4 = _mm_add_ps(lo, hi);
+    let sum2 = _mm_hadd_ps(sum4, sum4);
+    let sum1 = _mm_hadd_ps(sum2, sum2);
+    let mut total = _mm_cvtss_f32(sum1);
+    while i < n {
+        total += *pa.add(i);
+        i += 1;
+    }
+    total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn vec_max_f32_slice(pa: *const f32, n: usize) -> f32 {
+    use std::arch::x86_64::*;
+    let mut m0 = _mm256_set1_ps(f32::NEG_INFINITY);
+    let mut m1 = m0;
+    let mut m2 = m0;
+    let mut m3 = m0;
+    let mut i = 0;
+    while i + 32 <= n {
+        m0 = _mm256_max_ps(m0, _mm256_loadu_ps(pa.add(i)));
+        m1 = _mm256_max_ps(m1, _mm256_loadu_ps(pa.add(i + 8)));
+        m2 = _mm256_max_ps(m2, _mm256_loadu_ps(pa.add(i + 16)));
+        m3 = _mm256_max_ps(m3, _mm256_loadu_ps(pa.add(i + 24)));
+        i += 32;
+    }
+    m0 = _mm256_max_ps(_mm256_max_ps(m0, m1), _mm256_max_ps(m2, m3));
+    while i + 8 <= n {
+        m0 = _mm256_max_ps(m0, _mm256_loadu_ps(pa.add(i)));
+        i += 8;
+    }
+    let hi = _mm256_extractf128_ps(m0, 1);
+    let lo = _mm256_castps256_ps128(m0);
+    let max4 = _mm_max_ps(lo, hi);
+    let max2 = _mm_max_ps(max4, _mm_movehl_ps(max4, max4));
+    let max1 = _mm_max_ss(max2, _mm_shuffle_ps(max2, max2, 1));
+    let mut best = _mm_cvtss_f32(max1);
+    while i < n {
+        let v = *pa.add(i);
+        if v > best {
+            best = v;
+        }
+        i += 1;
+    }
+    best
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn exec_vec_op_avx2(a: u64, b: u64, dst: u64, len: u64, op: u64) {
     let n = len as usize;
     match op {
@@ -1190,6 +1369,118 @@ unsafe fn exec_vec_op_avx2(a: u64, b: u64, dst: u64, len: u64, op: u64) {
                 vec_exp_f32_slice(a as *const f32, dst as *mut f32, n);
             } else {
                 vec_rsqrt_f32_slice(a as *const f32, dst as *mut f32, n);
+            }
+        }
+        VEC_F64_SUM | VEC_F64_MAX => {
+            let is_sum = op == VEC_F64_SUM;
+            let (threads, _) = variant_threads_config();
+            if n >= VEC_MT_MIN_LEN && threads > 1 {
+                let chunks = n.div_ceil(VEC_MT_CHUNK);
+                let nt = threads.min(chunks).max(1);
+                let next = CachePadded(AtomicUsize::new(0));
+                let init_bits = if is_sum {
+                    0.0f64.to_bits()
+                } else {
+                    f64::NEG_INFINITY.to_bits()
+                };
+                let mut partials: Vec<CachePadded<std::sync::atomic::AtomicU64>> =
+                    Vec::with_capacity(chunks);
+                for _ in 0..chunks {
+                    partials.push(CachePadded(std::sync::atomic::AtomicU64::new(init_bits)));
+                }
+                ParallelPool::global().run(nt, |_tid, _n| loop {
+                    let c = next.0.fetch_add(1, Ordering::Relaxed);
+                    if c >= chunks {
+                        break;
+                    }
+                    let i0 = c * VEC_MT_CHUNK;
+                    let cnt = (n - i0).min(VEC_MT_CHUNK);
+                    let r = unsafe {
+                        let pa = (a as *const f64).add(i0);
+                        if is_sum {
+                            vec_sum_f64_slice(pa, cnt)
+                        } else {
+                            vec_max_f64_slice(pa, cnt)
+                        }
+                    };
+                    partials[c].0.store(r.to_bits(), Ordering::Relaxed);
+                });
+                if is_sum {
+                    let mut total = 0.0f64;
+                    for p in &partials {
+                        total += f64::from_bits(p.0.load(Ordering::Relaxed));
+                    }
+                    *(dst as *mut f64) = total;
+                } else {
+                    let mut best = f64::NEG_INFINITY;
+                    for p in &partials {
+                        let v = f64::from_bits(p.0.load(Ordering::Relaxed));
+                        if v > best {
+                            best = v;
+                        }
+                    }
+                    *(dst as *mut f64) = best;
+                }
+            } else if is_sum {
+                *(dst as *mut f64) = vec_sum_f64_slice(a as *const f64, n);
+            } else {
+                *(dst as *mut f64) = vec_max_f64_slice(a as *const f64, n);
+            }
+        }
+        VEC_F32_SUM | VEC_F32_MAX => {
+            let is_sum = op == VEC_F32_SUM;
+            let (threads, _) = variant_threads_config();
+            if n >= VEC_MT_MIN_LEN && threads > 1 {
+                let chunks = n.div_ceil(VEC_MT_CHUNK);
+                let nt = threads.min(chunks).max(1);
+                let next = CachePadded(AtomicUsize::new(0));
+                let init_bits = if is_sum {
+                    0.0f32.to_bits()
+                } else {
+                    f32::NEG_INFINITY.to_bits()
+                };
+                let mut partials: Vec<CachePadded<std::sync::atomic::AtomicU32>> =
+                    Vec::with_capacity(chunks);
+                for _ in 0..chunks {
+                    partials.push(CachePadded(std::sync::atomic::AtomicU32::new(init_bits)));
+                }
+                ParallelPool::global().run(nt, |_tid, _n| loop {
+                    let c = next.0.fetch_add(1, Ordering::Relaxed);
+                    if c >= chunks {
+                        break;
+                    }
+                    let i0 = c * VEC_MT_CHUNK;
+                    let cnt = (n - i0).min(VEC_MT_CHUNK);
+                    let r = unsafe {
+                        let pa = (a as *const f32).add(i0);
+                        if is_sum {
+                            vec_sum_f32_slice(pa, cnt)
+                        } else {
+                            vec_max_f32_slice(pa, cnt)
+                        }
+                    };
+                    partials[c].0.store(r.to_bits(), Ordering::Relaxed);
+                });
+                if is_sum {
+                    let mut total = 0.0f32;
+                    for p in &partials {
+                        total += f32::from_bits(p.0.load(Ordering::Relaxed));
+                    }
+                    *(dst as *mut f32) = total;
+                } else {
+                    let mut best = f32::NEG_INFINITY;
+                    for p in &partials {
+                        let v = f32::from_bits(p.0.load(Ordering::Relaxed));
+                        if v > best {
+                            best = v;
+                        }
+                    }
+                    *(dst as *mut f32) = best;
+                }
+            } else if is_sum {
+                *(dst as *mut f32) = vec_sum_f32_slice(a as *const f32, n);
+            } else {
+                *(dst as *mut f32) = vec_max_f32_slice(a as *const f32, n);
             }
         }
         _ => {}

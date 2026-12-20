@@ -80,32 +80,36 @@ pub fn decode_gemm_dims(packed: u64) -> (u64, u64, u64) {
 pub const VEC_CLEAR_GEMM_FLAGS: u64 = 0xFFFF_FFFF_FFFF_FF1F;
 
 /// Element byte width for `PRIM_VEC` operation `op` (including GEMM `ZERO_C` / `TRANS_A` / `TRANS_B` flags):
-/// `8` for `f64` modes (`0..=5`, `10..=11`, or `6 | flags` where `flags ⊆ {0x20, 0x40, 0x80}`),
-/// `4` for `f32` modes (`7..=8`, `12..=17`, or `9 | flags` where `flags ⊆ {0x20, 0x40, 0x80}`),
+/// `8` for `f64` modes (`0..=5`, `10..=11`, `18..=19`, or `6 | flags` where `flags ⊆ {0x20, 0x40, 0x80}`),
+/// `4` for `f32` modes (`7..=8`, `12..=17`, `20..=21`, or `9 | flags` where `flags ⊆ {0x20, 0x40, 0x80}`),
 /// `0` for unknown modes or invalid flag combinations.
 #[inline(always)]
 pub fn vec_elem_bytes(op: u64) -> u64 {
     let base = op & VEC_CLEAR_GEMM_FLAGS;
-    if op <= 5 || op == 10 || op == 11 || base == 6 {
+    if op <= 5 || op == 10 || op == 11 || op == 18 || op == 19 || base == 6 {
         8
-    } else if op == 7 || op == 8 || (op >= 12 && op <= 17) || base == 9 {
+    } else if op == 7 || op == 8 || (op >= 12 && op <= 17) || op == 20 || op == 21 || base == 9 {
         4
     } else {
         0
     }
 }
 
-/// Returns `true` iff `op` is a defined `PRIM_VEC` mode (`0..=17`, with optional `0x20|0x40|0x80` on GEMM `6`/`9`).
+/// Returns `true` iff `op` is a defined `PRIM_VEC` mode (`0..=21`, with optional `0x20|0x40|0x80` on GEMM `6`/`9`).
 #[inline(always)]
 pub fn vec_is_valid_op(op: u64) -> bool {
     let base = op & VEC_CLEAR_GEMM_FLAGS;
     op <= 5
         || op == 10
         || op == 11
+        || op == 18
+        || op == 19
         || base == 6
         || op == 7
         || op == 8
         || (op >= 12 && op <= 17)
+        || op == 20
+        || op == 21
         || base == 9
 }
 

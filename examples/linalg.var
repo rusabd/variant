@@ -32,6 +32,10 @@
 \macro sexp_u   ( tor # 0 swap fromr sexp )
 \macro vrsqrt_u ( tor # 0 swap fromr vrsqrt )
 \macro srsqrt_u ( tor # 0 swap fromr srsqrt )
+\macro vsum_u   ( tor # 0 swap fromr vsum )
+\macro vmax_u   ( tor # 0 swap fromr vmax )
+\macro ssum_u   ( tor # 0 swap fromr ssum )
+\macro smax_u   ( tor # 0 swap fromr smax )
 
 // --- Dimension packing & GEMM / GEMV shorthand ---
 \macro pack_dims        ( # 40 shl swap # 20 shl add add ) // ( M N K -- packed )
@@ -89,6 +93,34 @@
   heap
   heap # 16 add ld64
   sdot
+  heap ld32
+)
+
+// ( ptr len -- f64 ) : sum of `len` f64 elements returning f64 bits on the stack
+\word vsum_val (
+  heap # 16 add st64
+  # 0 heap heap # 16 add ld64 vsum
+  heap ld64
+)
+
+// ( ptr len -- f64 ) : max of `len` f64 elements returning f64 bits on the stack (-inf if len == 0)
+\word vmax_val (
+  heap # 16 add st64
+  # 0 heap heap # 16 add ld64 vmax
+  heap ld64
+)
+
+// ( ptr len -- f32 ) : sum of `len` f32 elements returning zero-extended f32 bits on the stack
+\word ssum_val (
+  heap # 16 add st64
+  # 0 heap heap # 16 add ld64 ssum
+  heap ld32
+)
+
+// ( ptr len -- f32 ) : max of `len` f32 elements returning zero-extended f32 bits on the stack (-inf if len == 0)
+\word smax_val (
+  heap # 16 add st64
+  # 0 heap heap # 16 add ld64 smax
   heap ld32
 )
 

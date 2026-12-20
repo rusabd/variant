@@ -36,7 +36,7 @@ inductive guard.StoreKind where
 | Hook : guard.StoreKind
 
 /-- [variant_core::guard::CallAbi]
-    Source: 'src/guard.rs', lines 211:0-214:1
+    Source: 'src/guard.rs', lines 215:0-218:1
     Visibility: public -/
 @[discriminant isize]
 inductive guard.CallAbi where
@@ -44,7 +44,7 @@ inductive guard.CallAbi where
 | FastNativeOnly : guard.CallAbi
 
 /-- [variant_core::guard::BlockExitKind]
-    Source: 'src/guard.rs', lines 224:0-228:1
+    Source: 'src/guard.rs', lines 228:0-232:1
     Visibility: public -/
 @[discriminant isize]
 inductive guard.BlockExitKind where
