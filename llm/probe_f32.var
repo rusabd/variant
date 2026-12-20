@@ -1,0 +1,79 @@
+// llm/probe_f32.var — Pure-Variant 8-Topic `# Title` Encyclopedic Test Probe Runner (`f32`)
+//
+// Evaluates the latest streaming checkpoint (`llm/checkpoints/ckpt_stream_f32_latest.bin`,
+// falling back to `ckpt_f32_best.bin`) across the fixed 8-topic encyclopedic probe suite
+// (`140` tokens/topic, `temp=0.55, top_k=20`, deterministic PRNG seed per topic).
+
+\include_once("model_f32.var")
+\include_once("bpe_common.var")
+\include_once("optim_f32.var")
+\include_once("sampler_f32.var")
+
+\proc gnp ( hp L {{2048}} add )
+
+\proc encode_probe_prompt (
+  sb # 16 add st64
+  over add sb # 8 add st64
+  sb st64
+  # 0 sb # 24 add st64
+  begin
+    sb ld64 sb # 8 add ld64 lt
+  while
+    sb ld64  sb # 8 add ld64  next_bpe_chunk
+    rot sb st64
+    bpe_encode_chunk
+    w 6 w 7
+    sb # 16 add ld64  sb # 24 add ld64 # 1 shl add  w 5
+    # 0 w 2
+    begin
+      r 2 r 6 lt
+    while
+      r 7 r 2 # 3 shl add ld64  r 5 r 2 # 1 shl add  st16
+      r 2 # 1 add w 2
+    repeat
+    sb # 24 add ld64 r 6 add sb # 24 add st64
+  repeat
+  sb # 24 add ld64
+)
+
+\proc run_one_probe (
+  // `( prompt_ptr prompt_len topic_idx -- )`
+  L {{20261220}} add rng_seed
+  S {sp_e - sp_s} :sp_s "=== PROBE ===\n" :sp_e print_str
+  over over print_str
+  gnp ld64 encode_probe_prompt
+  gnp ld64 swap  L {{140}}  \f64(0.22)  # 5  generate_stream_f32 drop
+  print_nl print_nl
+)
+
+L {{2048}} mp        st64
+# 4        mp # 8  add st64
+L {{256}}  mp # 16 add st64
+# 4        mp # 24 add st64
+# 64       mp # 32 add st64
+L {{1024}} mp # 40 add st64
+# 1        mp # 48 add st64
+L {{256}}  mp # 56 add st64
+
+bpe_load_vocab
+model_alloc_f32
+# 0 op st64
+
+S {c1_e - c1_s} :c1_s "llm/checkpoints/ckpt_stream_f32_latest.bin\0" :c1_e drop ckpt_load_f32 not if
+  S {c2_e - c2_s} :c2_s "llm/checkpoints/ckpt_f32_best.bin\0" :c2_e drop ckpt_load_f32 not if
+    S {ce_e - ce_s} :ce_s "error: no f32 checkpoint found for probe\n" :ce_e print_str
+    # 1 # 0 ~
+  then
+then
+
+L {{4096}} # 3 ~ gnp st64
+
+S {p1e - p1s} :p1s "# Water\n\nWater is" :p1e               # 1 run_one_probe
+S {p2e - p2s} :p2s "# Solar System\n\nThe Solar System" :p2e # 2 run_one_probe
+S {p3e - p3s} :p3s "# Computer\n\nA computer is" :p3e       # 3 run_one_probe
+S {p4e - p4s} :p4s "# Trees\n\nA tree is" :p4e              # 4 run_one_probe
+S {p5e - p5s} :p5s "# Electricity\n\nElectricity is" :p5e   # 5 run_one_probe
+S {p6e - p6s} :p6s "# Dogs\n\nA dog is" :p6e                # 6 run_one_probe
+S {p7e - p7s} :p7s "# April\n\nApril is" :p7e               # 7 run_one_probe
+S {p8e - p8s} :p8s "# Music\n\nMusic is" :p8e               # 8 run_one_probe
+;

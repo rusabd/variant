@@ -215,11 +215,10 @@ j {->alg_hooks2}
   print_f64_pad4
 )
 
-// ( -- u_f64 ) : Uniform(0, 1) with 53-bit resolution, strictly > 0 (`(u53 + 0.5) / 2^53`)
+// ( -- u_f64 ) : Exact IEEE-754 Uniform(0, 1) strictly in `[2^-52, 1 - 2^-52]` (safe for `fln` & CDF `< 1.0`!)
 \macro rng_f64_u01 (
-  rng_u64 # 11 shr L {{0x1fffffffffffff}} and
-  # 1 shr i64_to_f64 \f64(0.5) fadd
-  \f64(2.220446049250313e-16) fmul
+  rng_u64 # 12 shr L {{0xffffffffffffe}} and # 1 add
+  L {{0x3ff0000000000000}} add f1 fsub
 )
 
 // ( -- z_f64 ) : Standard Normal N(0, 1) via exact Box-Muller transform

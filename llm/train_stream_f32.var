@@ -1,0 +1,195 @@
+// llm/train_stream_f32.var — Pure-Variant Shard-Streaming 3.67M Llama (`f32`) Round Trainer
+//
+// Trains one `1,500`-step (`3,072,000`-token) streaming round on `llm/data/stream_shard.bin`
+// using the exact 3.67M-parameter Llama (`f32`) architecture (`VOCAB=2048, LAYERS=4, D_MODEL=256,
+// N_HEADS=4, HEAD_DIM=64, D_FF=1024, SEQ_LEN=256, BATCH=8`), seamlessly resuming full AdamW state
+// (`params, adam_m, adam_v, step, beta1_pow, beta2_pow, best_val`) from
+// `llm/checkpoints/ckpt_stream_f32_latest.bin` across rounds up to the `15,000`-step horizon.
+
+\include_once("model_f32.var")
+\include_once("model_bwd_f32.var")
+\include_once("optim_f32.var")
+
+\proc trp ( hp L {{2048}} add )
+
+\proc load_tok_split (
+  open_ro dup # 0 lt if
+    S {te_e - te_s} :te_s "error: cannot open tokenized data split\n" :te_e print_str
+    # 1 # 0 ~
+  then
+  w 3
+  r 3 file_size_fd w 4
+  r 4 # 64 add # 3 ~ w 5
+  r 3 r 5 r 4 read_full drop
+  r 3 close_fd
+  r 5  r 4 # 1 shr
+)
+
+\proc sample_train_batch (
+  // Sample `B` exact `257`-token (`SEQ_LEN + 1`) single-topic records aligned at `pos = 0`!
+  mp # 56 add ld64 # 1 shl w 2
+  trp # 8 add ld64 L {{257}} udiv w 3
+  # 0 w 0
+  begin
+    r 0 mp # 48 add ld64 lt
+  while
+    rng_u64 r 3 umod L {{257}} mul # 1 shl trp ld64 add w 4
+    r 0 r 2 mul w 5
+    r 4         trp # 32 add ld64 r 5 add  r 2 # 0 v
+    r 4 # 2 add trp # 40 add ld64 r 5 add  r 2 # 0 v
+    r 0 # 1 add w 0
+  repeat
+)
+
+\proc fill_val_batch (
+  mp # 56 add ld64 dup w 1 # 1 shl w 2
+  trp # 24 add ld64 L {{80}} udiv w 3
+  # 0 w 0
+  begin
+    r 0 mp # 48 add ld64 lt
+  while
+    r 6 mp # 48 add ld64 mul r 0 add r 3 mul # 1 shl trp # 16 add ld64 add w 4
+    r 0 r 2 mul w 5
+    r 4         trp # 32 add ld64 r 5 add  r 2 # 0 v
+    r 4 # 2 add trp # 40 add ld64 r 5 add  r 2 # 0 v
+    r 0 # 1 add w 0
+  repeat
+)
+
+\proc eval_val_loss_f32 (
+  # 0 trp # 96  add st64
+  # 0 trp # 104 add st64
+  begin
+    trp # 104 add ld64 # 8 lt
+  while
+    trp # 104 add ld64 w 6
+    fill_val_batch
+    trp # 32 add ld64  trp # 40 add ld64  model_forward_f32
+    trp # 96 add ld64 fadd trp # 96 add st64
+    trp # 104 add ld64 # 1 add trp # 104 add st64
+  repeat
+  trp # 96 add ld64 \f64(0.125) fmul
+)
+
+\proc train_one_step_stream (
+  sample_train_batch
+  trp # 32 add ld64  trp # 40 add ld64  model_forward_f32 drop
+  model_backward_f32
+  optim_step_f32
+
+  trp # 64 add ld64 # 1 add trp # 64 add st64
+  op # 40 add ld64 trp # 80 add ld64 umod # 1 lt if
+    S {l1e - l1s} :l1s "[step " :l1e print_str
+    op # 40 add ld64 print_i64
+    # '/' print_char
+    trp # 136 add ld64 print_i64
+    S {l2e - l2s} :l2s "] loss=" :l2e print_str
+    mp # 176 add ld64 print_f64
+    S {l3e - l3s} :l3s " ppl=" :l3e print_str
+    mp # 176 add ld64 fexp print_f64
+    S {l4e - l4s} :l4s " lr=" :l4e print_str
+    op # 112 add ld64 print_f64
+    S {l5e - l5s} :l5s " gnorm=" :l5e print_str
+    op # 120 add ld64 print_f64
+    clock_ms trp # 56 add ld64 sub dup # 1 lt if drop # 1 then w 6
+    S {l6e - l6s} :l6s " tok/s=" :l6e print_str
+    trp # 64 add ld64 mp # 64 add ld64 mul L {{1000}} mul r 6 udiv print_i64
+    S {l7e - l7s} :l7s " round_s=" :l7e print_str
+    r 6 L {{1000}} udiv print_i64
+    print_nl
+  then
+  op # 40 add ld64 trp # 88 add ld64 umod # 1 lt if
+    eval_val_loss_f32 dup trp # 112 add st64
+    S {v1e - v1s} :v1s ">>> [eval step " :v1e print_str
+    op # 40 add ld64 print_i64
+    S {v2e - v2s} :v2s "] val_loss=" :v2e print_str
+    dup print_f64
+    S {v3e - v3s} :v3s " val_ppl=" :v3e print_str
+    fexp print_f64 print_nl
+    trp # 112 add ld64 op # 128 add ld64 f64_lt if
+      trp # 112 add ld64 op # 128 add st64
+      S {ck2e - ck2s} :ck2s "llm/checkpoints/ckpt_stream_f32_best.bin\0" :ck2e drop ckpt_save_f32
+      S {ck3e - ck3s} :ck3s "llm/checkpoints/ckpt_f32_best.bin\0" :ck3e drop ckpt_save_f32
+      S {nb_e - nb_s} :nb_s "  [ckpt] saved new best f32 checkpoint\n" :nb_e print_str
+    then
+    S {ck1e - ck1s} :ck1s "llm/checkpoints/ckpt_stream_f32_latest.bin\0" :ck1e drop ckpt_save_f32
+    S {ck4e - ck4s} :ck4s "llm/checkpoints/ckpt_f32_latest.bin\0" :ck4e drop ckpt_save_f32
+  then
+)
+
+// --- Exact `3.67M` Llama Configuration (`f32`) ---
+L {{2048}} mp        st64
+# 4        mp # 8  add st64
+L {{256}}  mp # 16 add st64
+# 4        mp # 24 add st64
+# 64       mp # 32 add st64
+L {{1024}} mp # 40 add st64
+# 8        mp # 48 add st64
+L {{256}}  mp # 56 add st64
+
+L {{1337}} rng_seed
+model_alloc_f32
+optim_init_f32
+
+// 15,000-step (`30.72M`-token) streaming cosine LR schedule; 1,500 steps/round
+L {{15000}}   op # 48 add st64   // max_steps = 15,000
+L {{200}}     op # 56 add st64   // warmup_steps = 200
+\f64(0.0014)  op # 64 add st64   // max_lr = 1.4e-3 (sharper subword convergence in late rounds)
+\f64(0.00015) op # 72 add st64   // min_lr = 1.5e-4
+\f64(0.1)    op # 80 add st64   // weight_decay = 0.1
+\f64(1.0)    op # 88 add st64   // grad_clip = 1.0
+L {{150}}    trp # 80 add st64  // log_every = 150
+L {{500}}    trp # 88 add st64  // eval_every = 500
+L {{1500}}   trp # 128 add st64 // steps_per_round = 1,500
+
+// Load current streaming shard (`stream_shard.bin`) and fixed clean validation split (`val_tokens.bin`)
+S {tf_e - tf_s} :tf_s "llm/data/stream_shard.bin\0" :tf_e drop load_tok_split
+trp # 8 add st64  trp st64
+S {vf_e - vf_s} :vf_s "llm/data/val_tokens.bin\0" :vf_e drop load_tok_split
+trp # 24 add st64  trp # 16 add st64
+
+mp # 64 add ld64 # 1 shl dup # 3 ~ trp # 32 add st64
+# 3 ~ trp # 40 add st64
+
+S {rs_e - rs_s} :rs_s "llm/checkpoints/ckpt_stream_f32_latest.bin\0" :rs_e drop ckpt_load_f32
+if
+  // Perturb PRNG state deterministically with current step so fresh shard offsets don't repeat
+  hp # 192 add ld64  op # 40 add ld64 L {{0x9e3779b97f4a7c15}} mul xor  rng_seed
+  S {ar1e - ar1s} :ar1s "[stream-f32] resumed round at step=" :ar1e print_str
+  op # 40 add ld64 print_i64
+  S {ar2e - ar2s} :ar2s " shard_toks=" :ar2e print_str
+  trp # 8 add ld64 print_i64
+  S {ar3e - ar3s} :ar3s " best_val_loss=" :ar3e print_str
+  op # 128 add ld64 print_f64 print_nl
+lelse
+  model_init_weights_f32
+  S {fr1e - fr1s} :fr1s "[stream-f32] fresh curriculum start | params=" :fr1e print_str
+  mp # 88 add ld64 print_i64
+  S {fr2e - fr2s} :fr2s " shard_toks=" :fr2e print_str
+  trp # 8 add ld64 print_i64
+  S {fr3e - fr3s} :fr3s " val_toks=" :fr3e print_str
+  trp # 24 add ld64 print_i64 print_nl
+  S {fr4e - fr4s} :fr4s ">>> [eval step 0] val_loss=" :fr4e print_str
+  eval_val_loss_f32 dup print_f64
+  S {fr5e - fr5s} :fr5s " val_ppl=" :fr5e print_str
+  fexp print_f64 print_nl
+then
+
+op # 40 add ld64 trp # 128 add ld64 add
+dup op # 48 add ld64 gt if drop op # 48 add ld64 then
+trp # 136 add st64
+
+clock_ms trp # 56 add st64
+# 0 trp # 64 add st64
+
+begin
+  op # 40 add ld64 trp # 136 add ld64 lt
+while
+  train_one_step_stream
+repeat
+
+S {dn1e - dn1s} :dn1s "[stream-f32] round complete at step=" :dn1e print_str
+op # 40 add ld64 print_i64
+S {dn2e - dn2s} :dn2s " best_val_loss=" :dn2e print_str
+op # 128 add ld64 print_f64 print_nl
+;

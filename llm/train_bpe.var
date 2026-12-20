@@ -377,10 +377,14 @@ while
   r 0 # 1 add w 0
 repeat
 
-// Open `llm/data/wiki_clean.txt` and sample 128 x 64 KiB slices (`8 MiB` total)
-S {wf_e - wf_s} :wf_s "llm/data/wiki_clean.txt\0" :wf_e drop open_ro
+// Open `llm/data/bpe_sample.txt` if present, else fallback to `llm/data/wiki_clean.txt`
+S {bf_e - bf_s} :bf_s "llm/data/bpe_sample.txt\0" :bf_e drop open_ro
 dup # 0 lt if
-  S {we_e - we_s} :we_s "error: cannot open llm/data/wiki_clean.txt\n" :we_e print_str
+  drop
+  S {wf_e - wf_s} :wf_s "llm/data/wiki_clean.txt\0" :wf_e drop open_ro
+then
+dup # 0 lt if
+  S {we_e - we_s} :we_s "error: cannot open BPE training text corpus\n" :we_e print_str
   # 1 # 0 ~
 then
 tp # 80 add st64

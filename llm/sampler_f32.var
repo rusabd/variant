@@ -89,6 +89,26 @@
   r 10 # 80 add ld64 # 1 add r 10 # 80 add st64
 )
 
+\proc is_doc_boundary_tok_f32 (
+  // `( tok_id -- stop_bool )` when `sb+136` (`at_line_start`) is nonzero
+  bpe_decode_tok w 1 w 0
+  FALSE
+  sb # 136 add ld64 nonzero64 r 1 # 0 gt and if
+    r 0 ld8 # '#' byte_eq if drop TRUE then
+    r 0 ld8 # '-' byte_eq if drop TRUE then
+    r 1 # 3 gt if
+      r 0 ld32f L {{0x6c696843}} eq64 if drop TRUE then // "Chil"
+      r 0 ld32f L {{0x64757453}} eq64 if drop TRUE then // "Stud"
+      r 0 ld32f L {{0x6c756441}} eq64 if drop TRUE then // "Adul"
+      r 0 ld32f L {{0x63616554}} eq64 if drop TRUE then // "Teac"
+    then
+  then
+  // Update `at_line_start = (last_byte == '\n')`
+  r 1 # 0 gt if
+    r 0 r 1 # 1 sub add ld8 # 10 byte_eq sb # 136 add st64
+  then
+)
+
 \proc generate_stream_f32 (
   sb # 104 add st64
   sb # 96  add st64
@@ -97,6 +117,7 @@
   sb # 72  add st64
   mp # 48 add ld64 sb # 112 add st64
   mp # 56 add ld64 sb # 120 add st64
+  # 0 sb # 136 add st64
 
   # 0 sb # 48 add st64
   begin
@@ -116,10 +137,40 @@
       r 1 r 2 # 3 shl add st64
       r 2 # 1 add w 2
     repeat
+    // Exact `no_repeat_ngram_size = 8` blocker (7-token BPE prefix): blocks whole-clause loops, never breaks multi-subword names!
+    r 10 # 80 add ld64 dup w 3 # 7 gt if
+      r 10 # 72 add ld64 w 4
+      r 3 # 7 sub w 8
+      # 0 w 2
+      begin
+        r 2 r 8 lt
+      while
+        r 4 r 2 # 1 shl add w 9
+        r 4 r 3 # 7 sub # 1 shl add w 5
+        TRUE
+        # 0 w 6
+        begin
+          r 6 # 7 lt
+        while
+          r 9 r 6 # 1 shl add ld16  r 5 r 6 # 1 shl add ld16  byte_eq and
+          r 6 # 1 add w 6
+        repeat
+        if
+          r 9 # 14 add ld16 # 3 shl r 1 add
+          dup ld64 \f64(50.0) fsub swap st64
+        then
+        r 2 # 1 add w 2
+      repeat
+    then
     r 10 # 96 add ld64  r 10 # 104 add ld64  sample_next_token_f32
-    dup bpe_print_tok
-    gen_append_tok_f32
-    sb # 48 add ld64 # 1 add sb # 48 add st64
+    dup is_doc_boundary_tok_f32 if
+      drop
+      sb # 88 add ld64 sb # 48 add st64
+    else
+      dup bpe_print_tok
+      gen_append_tok_f32
+      sb # 48 add ld64 # 1 add sb # 48 add st64
+    then
   repeat
 
   sb # 112 add ld64  sb # 120 add ld64  model_set_batch_seq

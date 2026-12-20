@@ -41,7 +41,7 @@
   S {gp1e - gp1s} :gp1s "============================================================\n" :gp1e print_str
   over over print_str
   gnp ld64 encode_prompt_str_f32
-  gnp ld64 swap  gnp # 24 add ld64  \f64(0.60)  # 25  generate_stream_f32 drop
+  gnp ld64 swap  gnp # 24 add ld64  \f64(0.25)  # 6  generate_stream_f32 drop
   print_nl print_nl
 )
 
@@ -71,7 +71,7 @@ S {ld1e - ld1s} :ld1s "[generate-f32] loaded f32 checkpoint step=" :ld1e print_s
 op # 40 add ld64 print_i64
 S {ld2e - ld2s} :ld2s " best_val_loss=" :ld2e print_str
 op # 128 add ld64 print_f64
-S {ld3e - ld3s} :ld3s " (temp=0.60, top_k=25)\n\n" :ld3e print_str
+S {ld3e - ld3s} :ld3s " (temp=0.25, top_k=6)\n\n" :ld3e print_str
 
 L {{4096}} # 3 ~ gnp        st64
 L {{1024}} # 3 ~ gnp # 8 add st64
@@ -81,9 +81,9 @@ dup gnp # 16 add st64
 # 0 gt if
   gnp # 8 add ld64  gnp # 16 add ld64  L {{180}}  run_prompt_gen_f32
 lelse
-  S {p1e - p1s} :p1s "# April\n\nApril is " :p1e L {{150}} run_prompt_gen_f32
-  S {p2e - p2s} :p2s "# Computer\n\nA computer is " :p2e L {{150}} run_prompt_gen_f32
-  S {p3e - p3s} :p3s "# Solar System\n\nThe Solar System " :p3e L {{150}} run_prompt_gen_f32
-  S {p4e - p4s} :p4s "# Water\n\nWater is " :p4e L {{150}} run_prompt_gen_f32
+  S {p1e - p1s} :p1s "# April\n\nApril is" :p1e L {{150}} run_prompt_gen_f32
+  S {p2e - p2s} :p2s "# Computer\n\nA computer is" :p2e L {{150}} run_prompt_gen_f32
+  S {p3e - p3s} :p3s "# Solar System\n\nThe Solar System" :p3e L {{150}} run_prompt_gen_f32
+  S {p4e - p4s} :p4s "# Water\n\nWater is" :p4e L {{150}} run_prompt_gen_f32
 then
 ;

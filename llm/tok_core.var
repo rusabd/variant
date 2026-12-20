@@ -1,0 +1,249 @@
+// llm/tok_core.var — Fast Pure-Variant Cached BPE File-to-Binary Tokenizer
+//
+// Encodes an arbitrary UTF-8 text file into contiguous `u16` BPE token IDs (`0..2047`)
+// using `llm/data/bpe_vocab.bin` + a 262,144-slot (`16 MiB`) direct-mapped word cache,
+// and verifies byte-exact round-trip decoding on the first 512 tokens.
+
+\include_once("common.var")
+\include_once("bpe_common.var")
+
+\proc kp ( hp L {{640}} add )
+
+\proc tok_hash_chunk_p (
+  kp # 8 add ld64 dup w 1 L {{2654435761}} add
+  kp ld64 w 0
+  # 0 w 2
+  begin
+    r 2 r 1 lt
+  while
+    dup # 5 shl add r 0 r 2 add ld8 xor
+    r 2 # 1 add w 2
+  repeat
+  dup # 17 shr xor
+  dup L {{0x7fffffffffffffff}} and L {{0x8000000000000000}} add kp # 16 add st64
+  L {{262143}} and # 6 shl r 13 add kp # 24 add st64
+)
+
+\proc mem_eq_r0_r3_r1_p (
+  # 0 w 2
+  begin
+    r 2 r 1 lt
+  while
+    r 0 r 2 add ld8  r 3 r 2 add ld8  byte_eq not if FALSE ; then
+    r 2 # 1 add w 2
+  repeat
+  TRUE
+)
+
+\proc cache_is_hit_p (
+  kp # 24 add ld64 w 4
+  FALSE
+  r 4 ld64 kp # 16 add ld64 eq64 if
+    r 4 # 8 add ld64 kp # 8 add ld64 byte_eq if
+      drop
+      kp ld64 w 0
+      kp # 8 add ld64 w 1
+      kp # 24 add ld64 # 16 add w 3
+      mem_eq_r0_r3_r1_p
+    then
+  then
+)
+
+\proc encode_multibyte_chunk_p (
+  tok_hash_chunk_p
+  cache_is_hit_p if
+    kp # 24 add ld64 w 4
+    r 4 # 48 add ld16 w 1
+    r 4 # 50 add w 3
+    r 11 r 12 # 1 shl add w 5
+    r 3  r 5  r 1 # 1 shl  # 0 v
+    r 12 r 1 add w 12
+    r 14 # 1 add w 14
+  lelse
+    kp ld64 kp # 8 add ld64 bpe_encode_chunk
+    w 6 w 7
+    r 11 r 12 # 1 shl add w 5
+    # 0 w 2
+    begin
+      r 2 r 6 lt
+    while
+      r 7 r 2 # 3 shl add ld64
+      r 5 r 2 # 1 shl add st16
+      r 2 # 1 add w 2
+    repeat
+    r 6 # 8 lt if
+      kp # 24 add ld64 w 4
+      kp # 16 add ld64 r 4 st64
+      kp # 8  add ld64 r 4 # 8 add st64
+      kp ld64  r 4 # 16 add  kp # 8 add ld64  # 0 v
+      r 6 r 4 # 48 add st16
+      r 5  r 4 # 50 add  r 6 # 1 shl  # 0 v
+    then
+    r 12 r 6 add w 12
+    r 15 # 1 add w 15
+  then
+)
+
+// `( in_cstr out_cstr -- n_toks )`
+\proc tokenize_file_to_bin (
+  kp # 56 add st64
+  kp # 48 add st64
+  clock_ms kp # 64 add st64
+
+  kp # 48 add ld64 open_ro
+  dup # 0 lt if
+    S {ie_e - ie_s} :ie_s "error: tokenize_file_to_bin cannot open input text\n" :ie_e print_str
+    # 1 # 0 ~
+  then
+  w 3
+  r 3 file_size_fd w 4
+  r 4 # 64 add dup kp # 80 add st64 # 3 ~ w 8
+  r 3 r 8 r 4 read_full w 4
+  r 3 close_fd
+  r 8 r 4 add w 9
+  r 8 w 10
+
+  // Allocate `out_toks` (`2 * bytes + 4096`, worst-case 1 tok/byte) + 16 MiB word cache
+  r 4 # 1 shl L {{4096}} add dup kp # 72 add st64 # 3 ~ w 11
+  # 0 w 12
+  L {{16777216}} # 3 ~ dup w 13 L {{2097152}} vzero
+  # 0 w 14
+  # 0 w 15
+
+  begin
+    r 10 r 9 lt
+  while
+    r 10 r 9 next_bpe_chunk
+    dup kp # 8 add st64
+    swap kp st64
+    swap w 10
+    # 1 byte_eq if
+      kp ld64 ld8  r 11 r 12 # 1 shl add  st16
+      r 12 # 1 add w 12
+    else
+      encode_multibyte_chunk_p
+    then
+  repeat
+
+  // 512-token byte-exact round-trip verification
+  L {{32768}} # 3 ~ w 4
+  # 0 w 5  # 0 w 2
+  begin
+    r 2 L {{512}} lt r 2 r 12 lt and
+  while
+    r 11 r 2 # 1 shl add ld16 bpe_decode_tok
+    w 1 w 0
+    r 0  r 4 r 5 add  r 1 # 0 v
+    r 5 r 1 add w 5
+    r 2 # 1 add w 2
+  repeat
+  r 4 w 0  r 8 w 3  r 5 w 1
+  mem_eq_r0_r3_r1_p not if
+    S {rt_e - rt_s} :rt_s "error: round-trip BPE decode mismatch in tokenize_file_to_bin!\n" :rt_e print_str
+    # 1 # 0 ~
+  then
+  r 4 L {{32768}} # 4 ~ drop
+
+  kp # 56 add ld64 open_wo
+  dup r 11  r 12 # 1 shl  write_full
+  close_fd
+
+  S {tk1e - tk1s} :tk1s "[tokenize-shard] tokens=" :tk1e print_str
+  r 12 print_i64
+  S {tk2e - tk2s} :tk2s " hits=" :tk2e print_str
+  r 14 print_i64
+  S {tk3e - tk3s} :tk3s " misses=" :tk3e print_str
+  r 15 print_i64
+  S {tk4e - tk4s} :tk4s " ms=" :tk4e print_str
+  clock_ms kp # 64 add ld64 sub print_i64 print_nl
+
+  r 8  kp # 80 add ld64      # 4 ~ drop
+  r 11 kp # 72 add ld64      # 4 ~ drop
+  r 13 L {{16777216}}        # 4 ~ drop
+  r 12
+)
+
+// `( in_cstr out_cstr -- n_records )`
+// Splits `in_cstr` on ASCII Record Separator `0x1e` (30), encodes each record starting cleanly
+// at token 0, and writes exact `257`-token (`SEQ_LEN + 1` = 514-byte) single-topic records!
+\proc tokenize_records_to_bin (
+  kp # 56 add st64
+  kp # 48 add st64
+  clock_ms kp # 64 add st64
+
+  kp # 48 add ld64 open_ro
+  dup # 0 lt if
+    S {rie_e - rie_s} :rie_s "error: tokenize_records_to_bin cannot open input text\n" :rie_e print_str
+    # 1 # 0 ~
+  then
+  w 3
+  r 3 file_size_fd w 4
+  r 4 # 64 add dup kp # 80 add st64 # 3 ~ w 8
+  r 3 r 8 r 4 read_full w 4
+  r 3 close_fd
+  r 8 r 4 add kp # 88 add st64
+
+  r 4 # 1 shl L {{65536}} add dup kp # 72 add st64 # 3 ~ w 11
+  # 0 w 12
+  L {{16777216}} # 3 ~ dup w 13 L {{2097152}} vzero
+  # 0 w 14
+  # 0 w 15
+  # 0 kp # 96 add st64
+
+  r 8 kp # 104 add st64
+  begin
+    kp # 104 add ld64 kp # 88 add ld64 lt
+  while
+    // Scan record `[rec_start .. rec_end)` up to next `0x1e` (30) or EOF
+    kp # 104 add ld64 dup w 10 w 9
+    begin
+      r 9 kp # 88 add ld64 lt if r 9 ld8 # 30 byte_eq not else FALSE then
+    while
+      r 9 # 1 add w 9
+    repeat
+    r 9 kp # 88 add ld64 lt if r 9 # 1 add else r 9 then kp # 104 add st64
+
+    // Remember record start offset `rec_base_tok = r12`
+    r 12 kp # 112 add st64
+    begin
+      r 10 r 9 lt  r 12 kp # 112 add ld64 sub L {{257}} lt  and
+    while
+      r 10 r 9 next_bpe_chunk
+      dup kp # 8 add st64
+      swap kp st64
+      swap w 10
+      # 1 byte_eq if
+        kp ld64 ld8  r 11 r 12 # 1 shl add  st16
+        r 12 # 1 add w 12
+      else
+        encode_multibyte_chunk_p
+      then
+    repeat
+
+    // Keep exact 257 tokens if record reached >= 257 tokens, else rewind `r12`
+    r 12 kp # 112 add ld64 sub L {{256}} gt if
+      kp # 112 add ld64 L {{257}} add w 12
+      kp # 96 add ld64 # 1 add kp # 96 add st64
+    else
+      kp # 112 add ld64 w 12
+    then
+  repeat
+
+  kp # 56 add ld64 open_wo
+  dup r 11  r 12 # 1 shl  write_full
+  close_fd
+
+  S {rk1e - rk1s} :rk1s "[tokenize-records] records_257=" :rk1e print_str
+  kp # 96 add ld64 print_i64
+  S {rk2e - rk2s} :rk2s " total_toks=" :rk2e print_str
+  r 12 print_i64
+  S {rk3e - rk3s} :rk3s " hits=" :rk3e print_str
+  r 14 print_i64
+  S {rk4e - rk4s} :rk4s " ms=" :rk4e print_str
+  clock_ms kp # 64 add ld64 sub print_i64 print_nl
+
+  r 8  kp # 80 add ld64 # 4 ~ drop
+  r 11 kp # 72 add ld64 # 4 ~ drop
+  r 13 L {{16777216}}   # 4 ~ drop
+  kp # 96 add ld64
+)

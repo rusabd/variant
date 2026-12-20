@@ -1,130 +1,137 @@
-# Pure-Variant LLM Training Pipeline (`3.67M` Llama on Simple English Wikipedia)
+# Pure-Variant 3.67M Llama LLM Training Pipeline (Developmental Curriculum + Semantic Rearrangement + Probe-Gated Streaming)
 
-An end-to-end Large Language Model training and inference pipeline implemented **100% in Variant (`.var`) bytecode** (`4,720+` LOC across 19 `.var` modules in both `f64` and `f32`, **zero** Rust, C, or Python pipeline code, running on the formally verified Variant VM + x86-64 JIT).
+An end-to-end Large Language Model training and inference pipeline where **100% of BPE vocabulary learning, tokenization, Transformer forward/backward/AdamW training, checkpointing, and autoregressive inference run in pure Variant (`.var`) bytecode** on the formally verified Variant VM + x86-64 JIT, paired with a classical NLP curriculum & deterministic semantic-rearrangement streamer (`spaCy` + `NLTK` WordNet + `lemminflect`).
 
 ## Highlights
 
-- **100% Pure Variant From Raw XML to Live Generation**:
-  - **MediaWiki XML Cleaner** (`prepare_wiki.var`): Streams `1.73 GiB` of raw Simple English Wikipedia XML (`simplewiki-latest-pages-articles.xml`), filters `<ns>0</ns>` non-redirect articles, decodes XML entities, strips nested `{{...}}` templates, `{|...|}` tables, `<ref>`/`<!-- -->`/HTML tags, and `[[File:...]]`/`[[Category:...]]` blocks, unwraps `[[target|label]]` links, and extracts **224,398 clean articles (`328.4 MB` plain text)** in **56.6 seconds** (`30.5 MB/s`).
-  - **Byte-Level BPE Trainer & Corpus Encoder** (`train_bpe.var`, `tokenize.var`, `bpe_common.var`): Learns a `2048`-token GPT-2-style byte-level BPE vocabulary (`256` base bytes + `1,792` merges) across `8 MiB` (`98,000` unique multi-byte words) in **19.8 seconds**, verifies byte-exact round-trip decoding, and encodes the full corpus into **125,694,129 training tokens** (`240 MiB`) and **2,565,186 validation tokens** (`4.9 MiB`).
-  - **Pure-Variant IEEE-754 `f64` Math & 16-Core Tensor Engine** (`math.var`): Builds exact IEEE-754 scalar arithmetic via 1-element `PRIM_VEC` hardware boxes, branchless monotonic float comparisons, `1.5 * 2^52` magic-constant `i64 <-> f64` conversions, 53-bit Newton-Raphson `frcp`/`fdiv`/`frsqrt`/`fsqrt`, Cody-Waite range-reduced `fexp`/`fln`/`fsin`/`fcos`, Box-Muller Gaussian PRNG, and 16-core AVX2 vectorized `vrsqrt_f64` and `vexp_neg_f64`.
-  - **3.67M Llama-Style Decoder Transformer** (`model.var`, `model_bwd.var`): `4` layers, `D_MODEL = 256`, `N_HEADS = 4` (`HEAD_DIM = 64`), `D_FF = 1024`, `SEQ_LEN = 256`, `VOCAB = 2048` (`3,672,320` tied parameters) with `RMSNorm`, vectorized Rotary Position Embeddings (`RoPE`), Causal Multi-Head Self-Attention, `ReLU²` MLP, and tied input/LM-head embeddings.
-  - **Exhaustive Analytic Gradient Verification** (`gradcheck.var`, `gradcheck_f32.var`): Verifies all `1,160` parameters of a 2-layer, 2-head Transformer config against central finite differences in both `f64` (**`1.0e-9` max absolute error**) and `f32` (**`< 1.0e-4` max absolute error**).
-  - **Full `f64` & `f32` Vectorized Training (`5,043 tok/s`), Checkpointing & Top-K Generator** (`optim.var`, `optim_f32.var`, `train.var`, `train_f32.var`, `generate.var`): Leverages fused GEMM `TRANS_A`/`TRANS_B`/`ZERO_C` panel packers (zero matrix transposes), single-pass AVX2+FMA `vexp`/`sexp` and `vrsqrt`/`srsqrt`, native 1-byte `*`/`/`, and zero-IVT-slot `\proc` subroutines—reaching **`4,528–4,644 tok/s` (`f64`)** and **`4,993–5,043 tok/s` (`f32`)** on 16 Xeon E5-2699 v3 cores (`2.93×` faster than the `1,719 tok/s` baseline, with `~48%` lower model/activation/optimizer RAM in `f32`).
+- **100% Pure-Variant Engine (`~5,000 tok/s` on 16 Xeon E5-2699 v3 Cores)**:
+  - **MediaWiki XML Cleaner** ([prepare_wiki.var](file:///home/ubuntu/dev/variant/llm/prepare_wiki.var)): Streams `1.73 GiB` of raw Simple English Wikipedia XML into `328.4 MB` plain text in `56.6s`.
+  - **Byte-Level BPE Trainer & `4.5M tok/s` Record-Aligned Tokenizer** ([train_bpe.var](file:///home/ubuntu/dev/variant/llm/train_bpe.var), [tok_core.var](file:///home/ubuntu/dev/variant/llm/tok_core.var), [tokenize_shard.var](file:///home/ubuntu/dev/variant/llm/tokenize_shard.var), [tokenize_val.var](file:///home/ubuntu/dev/variant/llm/tokenize_val.var)): Learns a `2048`-token byte-level BPE vocabulary in `12.2s` and encodes `pos=0` single-topic `257`-token records at **`4.48M tokens/sec`** (`0.80s` per `3.1M`-token shard).
+  - **3.67M Llama Decoder Transformer (`f32` & `f64`)** ([model_f32.var](file:///home/ubuntu/dev/variant/llm/model_f32.var), [model_bwd_f32.var](file:///home/ubuntu/dev/variant/llm/model_bwd_f32.var), [optim_f32.var](file:///home/ubuntu/dev/variant/llm/optim_f32.var), [train_stream_f32.var](file:///home/ubuntu/dev/variant/llm/train_stream_f32.var)): `4` layers, `D_MODEL = 256`, `N_HEADS = 4` (`HEAD_DIM = 64`), `D_FF = 1024`, `SEQ_LEN = 256`, `VOCAB = 2048` (`3,672,320` tied parameters) with `RMSNorm`, vectorized `RoPE`, Causal Multi-Head Self-Attention, `ReLU²` MLP, fused `TRANS_A`/`TRANS_B`/`ZERO_C` `sgemm`, and single-pass AVX2+FMA `sexp`/`srsqrt` (verified by [gradcheck.var](file:///home/ubuntu/dev/variant/llm/gradcheck.var) at `1.0e-9` and [gradcheck_f32.var](file:///home/ubuntu/dev/variant/llm/gradcheck_f32.var) at `< 1.0e-4`).
+- **Developmental Curriculum + Deterministic NLP Semantic Rearrangement (`llm/nlp/`)**:
+  1. **Age-3 / Age-7 / Age-10 Synthetic Conversations** ([synth_dialogues.py](file:///home/ubuntu/dev/variant/llm/nlp/synth_dialogues.py)): Extracts copula definitions, SVO facts, causal clauses, and WordNet hypernyms/meronyms/hyponyms via `spaCy`, synthesizing multi-turn `3yo` (concrete SVO), `7yo` (`why`/`how` causal), and `10yo` (multi-fact student–teacher `# Title` prose-bridge) conversations.
+  2. **Deterministic Meaning-Preserving Sentence & Paragraph Rearrangement** ([rearrange_prose.py](file:///home/ubuntu/dev/variant/llm/nlp/rearrange_prose.py)): Applies `spaCy` dependency-tree + `lemminflect` syntactic transforms (temporal/locative PP fronting & postposing, active $\leftrightarrow$ passive voice, causal/temporal `advcl` inversion with cataphora-safe pronoun swap, appositive unpacking, flat coordination rotation, generic plural $\leftrightarrow$ singular definitions) and discourse-safe intra-paragraph sentence permutations.
+  3. **Probe-Gated Single-Topic Record Streaming** ([stream_shard.py](file:///home/ubuntu/dev/variant/llm/nlp/stream_shard.py), [probe_f32.var](file:///home/ubuntu/dev/variant/llm/probe_f32.var)): Streams `pos=0` single-topic `257`-token records in `1,500`-step (`3.07M`-token) rounds until a blind 8-topic LLM judge passes **`>= 4.20 / 5.0`** mean (`>= 3.50` min topic).
 
 ---
 
-## File Map (`3,783` Lines of Pure `.var`)
+## File Map
 
-| File | LOC | Role |
-|---|---:|---|
-| `llm/common.var` | 220 | Zero-clobber Linux x86-64 file/console syscalls, 64-bit `imul64`/`udivmod64`, overflow-proof `slt64`/`ult64`, `clock_ms`, `SplitMix64` PRNG, JIT-safe `\meta else` |
-| `llm/math.var` | 303 | IEEE-754 `f64` scalar & transcendental math (`fdiv`, `fsqrt`, `fexp`, `fln`, `fsin`, `fcos`), `print_f64`, Box-Muller `rng_f64_normal`, 16-core `vrsqrt_f64`, `mat_transpose_f64` |
-| `llm/prepare_wiki.var` | 695 | 3-pass MediaWiki XML dump -> clean plain-text prose extractor (`simplewiki_raw.xml` -> `wiki_clean.txt`) |
-| `llm/bpe_common.var` | 225 | GPT-2-style byte pre-tokenizer, open-addressed merge-pair hash table, BPE chunk encoder & token decoder |
-| `llm/train_bpe.var` | 428 | 2048-token byte-level BPE trainer with word-frequency deduplication & dirty-row `2048x2048` pair-count tracking |
-| `llm/tokenize.var` | 242 | Full-corpus BPE tokenizer, 512-token byte-exact round-trip verifier, and 98%/2% train/val splitter |
-| `llm/model.var` | 617 | Parameterized Llama Decoder Transformer allocator, initializer, vectorized RoPE & `vexp_neg_f64`, and forward pass + CE loss |
-| `llm/model_bwd.var` | 211 | Exact analytic backward pass across tied LM head, RMSNorm, RoPE, causal multi-head attention, `ReLU²` MLP, and input scatter-add |
-| `llm/gradcheck.var` | 110 | Exhaustive `1,160`-parameter analytic vs. central finite-difference gradient verifier (`max_err = 3e-9`) |
-| `llm/ckpt_io.var` | 43 | Binary `"VARLLM01"` checkpoint reader shared between trainer auto-resume and standalone generator |
-| `llm/optim.var` | 170 | Global L2 grad-norm clipping, warmup + cosine LR schedule, 16-core vectorized AdamW, and binary checkpoint writer |
-| `llm/sampler.var` | 141 | Temperature + Top-K causal autoregressive token sampler and sliding-window stream generator |
-| `llm/train.var` | 274 | 16-core `f64` training loop (`3,672,320` params, `B=8, T=256`, **`4,528–4,644 tok/s`**), validation perplexity logger, checkpointing, live samples |
-| `llm/model_f32.var` | 435 | Single-precision (`f32`) Llama Decoder Transformer (`sgemm_set`, `sgemm_set_nt`, `sexp_u`, `srelu_u`, `\proc`) |
-| `llm/model_bwd_f32.var` | 158 | Single-precision (`f32`) analytic backward pass (`sgemm_set_nt`, `sgemm_tn`, zero matrix transposes) |
-| `llm/optim_f32.var` | 152 | Single-precision (`f32`) 16-core vectorized AdamW (`srsqrt_u`) & `"VARLLM32"` checkpoint I/O |
-| `llm/gradcheck_f32.var` | 88 | Exhaustive `1,160`-parameter `f32` analytic vs. central finite-difference gradient verifier (`max_err < 1e-4`) |
-| `llm/sampler_f32.var` | 118 | Temperature + Top-K causal autoregressive token sampler for `f32` logits |
-| `llm/train_f32.var` | 208 | 16-core `f32` training loop (`3,672,320` params, `B=8, T=256`, **`4,973–5,043 tok/s`**, `7m 18s` / 1,000 steps) |
-| `llm/generate_f32.var` | 91 | Standalone `f32` BPE prompt encoder + autoregressive Wikipedia generator (`ckpt_f32_best.bin`) |
-| `llm/generate.var` | 104 | Standalone `f64` BPE prompt encoder + autoregressive Wikipedia generator (`ckpt_best.bin`) |
+| File | Role |
+|---|---|
+| [common.var](file:///home/ubuntu/dev/variant/llm/common.var), [math.var](file:///home/ubuntu/dev/variant/llm/math.var) | Linux syscalls, native `*`/`/`, IEEE-754 scalar & transcendental math, exact 52-bit `rng_f64_u01`, Box-Muller PRNG |
+| [prepare_wiki.var](file:///home/ubuntu/dev/variant/llm/prepare_wiki.var) | Pure-Variant 3-pass MediaWiki XML dump $\rightarrow$ plain-text extractor |
+| [bpe_common.var](file:///home/ubuntu/dev/variant/llm/bpe_common.var), [train_bpe.var](file:///home/ubuntu/dev/variant/llm/train_bpe.var) | GPT-2-style byte pre-tokenizer, open-addressed merge hash table, and `2048`-token BPE trainer |
+| [tok_core.var](file:///home/ubuntu/dev/variant/llm/tok_core.var), [tokenize_shard.var](file:///home/ubuntu/dev/variant/llm/tokenize_shard.var), [tokenize_val.var](file:///home/ubuntu/dev/variant/llm/tokenize_val.var) | `16 MiB`-cached pure-Variant file & `0x1e` `257`-token single-topic record BPE encoders (`4.48M tok/s`) |
+| [model_f32.var](file:///home/ubuntu/dev/variant/llm/model_f32.var), [model_bwd_f32.var](file:///home/ubuntu/dev/variant/llm/model_bwd_f32.var), [optim_f32.var](file:///home/ubuntu/dev/variant/llm/optim_f32.var) | Single-precision (`f32`) 3.67M Llama forward, analytic backward, 16-core vectorized AdamW, and `"VARLLM32"` checkpoints |
+| [train_stream_f32.var](file:///home/ubuntu/dev/variant/llm/train_stream_f32.var), [probe_f32.var](file:///home/ubuntu/dev/variant/llm/probe_f32.var) | `1,500`-step shard-streaming `f32` trainer (`~4,950–5,000 tok/s`) and 8-topic `# Title` encyclopedic probe runner |
+| [sampler_f32.var](file:///home/ubuntu/dev/variant/llm/sampler_f32.var), [generate_f32.var](file:///home/ubuntu/dev/variant/llm/generate_f32.var) | Top-K + temperature autoregressive sampler with `no_repeat_ngram_size = 8` & document-boundary stopping |
+| [model.var](file:///home/ubuntu/dev/variant/llm/model.var), [model_bwd.var](file:///home/ubuntu/dev/variant/llm/model_bwd.var), [optim.var](file:///home/ubuntu/dev/variant/llm/optim.var), [train.var](file:///home/ubuntu/dev/variant/llm/train.var), [generate.var](file:///home/ubuntu/dev/variant/llm/generate.var) | Double-precision (`f64`) reference trainer (`4,528–4,644 tok/s`) and generator |
+| [gradcheck.var](file:///home/ubuntu/dev/variant/llm/gradcheck.var), [gradcheck_f32.var](file:///home/ubuntu/dev/variant/llm/gradcheck_f32.var) | Exhaustive `1,160`-parameter analytic vs. central finite-difference gradient verifiers (`f64` & `f32`) |
+| [prepare_corpus.py](file:///home/ubuntu/dev/variant/llm/nlp/prepare_corpus.py), [synth_dialogues.py](file:///home/ubuntu/dev/variant/llm/nlp/synth_dialogues.py), [rearrange_prose.py](file:///home/ubuntu/dev/variant/llm/nlp/rearrange_prose.py), [stream_shard.py](file:///home/ubuntu/dev/variant/llm/nlp/stream_shard.py), [test_nlp_transforms.py](file:///home/ubuntu/dev/variant/llm/nlp/test_nlp_transforms.py) | `uv`-isolated `spaCy` + WordNet + `lemminflect` prose cleaner, `3/7/10yo` dialogue synthesizer, deterministic semantic rearranger, and parallel shard streamer |
 
 ---
 
-## Training Results (16 Pinned Xeon E5-2699 v3 Cores: `7m 18s` in `f32` vs `21m 16s` Baseline)
+## Probe-Gated Curriculum Streaming Progression (Exact Same `3.67M` Llama Architecture)
 
-Configuration: `N_PARAMS = 3,672,320` (`VOCAB = 2048`, `LAYERS = 4`, `D_MODEL = 256`, `N_HEADS = 4`, `D_FF = 1024`, `BATCH = 8`, `SEQ_LEN = 256` = `2,048` tokens/step), `1,000` steps (`2,048,000` tokens), `max_lr = 2.0e-3 -> 2.0e-4`, `warmup = 50` steps, `weight_decay = 0.1`, `grad_clip = 1.0`. Sustained throughput on 16 pinned Xeon E5-2699 v3 cores (`taskset -c 0-15`):
-- **Baseline (`f64`, pre-upgrade)**: `1,665–1,719 tokens/sec` (`21m 16s` total wall time, `919 MB` RSS, `85 MiB` checkpoint)
-- **Upgraded `f64` (`llm/train.var`)**: **`4,528–4,644 tokens/sec`** (`0.44 s/step`, **`2.63×–2.70×` speedup**)
-- **Upgraded `f32` (`llm/train_f32.var`)**: **`4,973–5,043 tokens/sec`** pure training / **`4,753 tokens/sec`** net incl. 10 evals + 20 checkpoints + 10 live samples (**`7m 18s` (`437.55s`) total wall time — `2.92×` faster**, `606 MB` RSS, `43 MiB` checkpoint)
+Evaluated blind every `1,500` steps (`3,072,000` tokens/round, `~10` min/round on 16 Xeon cores) across 8 standard topics (`# Water`, `# Solar System`, `# Computer`, `# Trees`, `# Electricity`, `# Dogs`, `# April`, `# Music`) on a 4-dimension `1–5` rubric (*Grammar & Lexical Validity*, *Multi-Sentence Topic Coherence*, *Formatting Cleanliness*, *Conceptual Sense*):
 
-| Step | Tokens Seen | `f32` Val Loss (`f64` Baseline) | `f32` Val Perplexity | Elapsed (`f32`) | Notes |
-|---:|---:|---:|---:|---:|---|
-| 0 | 0 | `7.6475` (`7.6475`) | `2095.37` | `0s` | Random initialization (`ln(2048) = 7.6246`) |
-| 100 | 204,800 | `5.7091` (`5.7091`) | `301.59` | `40s` | Post-warmup (`lr = 0.0020`) |
-| 200 | 409,600 | `5.2867` (`5.2830`) | `197.69` | `83s` | Word morphology & punctuation emerge |
-| 300 | 614,400 | `5.0984` (`5.1022`) | `163.76` | `126s` | Dates, headings & Markdown sections emerge |
-| 400 | 819,200 | `4.9013` (`4.9075`) | `134.47` | `169s` | `== References ==` & bullet structure |
-| 500 | 1,024,000 | `4.7286` (`4.7227`) | `113.14` | `212s` | Mid-training cosine decay (`lr = 0.0012`) |
-| 600 | 1,228,800 | `4.6176` (`4.6149`) | `101.26` | `256s` | Train batch losses reach `3.36` (`ppl = 28.8`) |
-| 700 | 1,433,600 | `4.4944` (`4.4992`) | `89.51` | `299s` | Multi-sentence encyclopedic clauses |
-| 800 | 1,638,400 | `4.4271` (`4.4216`) | `83.69` | `342s` | Biographical `(born ...)` templates |
-| 900 | 1,843,200 | `4.3737` (`4.3716`) | `79.34` | `387s` | Fine cosine tail (`lr = 0.0002`) |
-| **1000** | **2,048,000** | **`4.3410`** (`4.3450`) | **`76.78`** | **`430s`** | **27.3x validation perplexity reduction** |
+| Round | Cumulative Steps (`Tokens`) | Curriculum Stage | Blind Judge Mean (`1–5`) | Min Topic | Verdict |
+|---:|---:|---|---:|---:|:---:|
+| **1** | `1,500` (`3.07M`) | `55%` 3yo + `25%` 7yo + `10%` 10yo + `10%` prose | `2.13` | `1.88` | `CONTINUE` |
+| **2** | `3,000` (`6.14M`) | `10%` 3yo + `35%` 7yo + `25%` 10yo + `30%` prose (`val_loss = 3.8862`) | `2.16` | `1.75` | `CONTINUE` |
+| **3** | `4,500` (`9.22M`) | `5%` 7yo + `20%` 10yo bridge + `75%` rearranged/clean `# Title` prose | `2.23` | `1.75` | `CONTINUE` |
+| **4** | `6,000` (`12.29M`) | `15%` 7/10yo + `85%` WordNet-filtered rearranged/clean prose (`val_loss = 3.8282`) | `2.55` | `2.00` | `CONTINUE` |
+| **5** | `7,500` (`15.36M`) | `pos=0` single-topic `257`-token record alignment + exact 52-bit `rng_f64_u01` | `3.92` | `2.88` | `CONTINUE` |
+| **6** | `9,000` (`18.43M`) | Coherent multi-paragraph discourse windows (`# Trees 5.0`, `# Electricity 5.0`) | `4.36` | `3.13` | `CONTINUE` |
+| **7** | **`10,500` (`21.50M`)** | Cool-down (`lr = 4e-4`) + `(Apr.)` parenthetical stripping + 8-gram loop guard | **`4.38`** | **`3.63`** | **`PASS`** |
 
-### Sample Generations from `ckpt_best.bin` (Step 1000)
+### Final Blind Judge Rubric Breakdown at Round 7 (`step = 10,500`, `OVERALL_MEAN = 4.38 / 5.0`)
 
+| Probe Topic | Grammar & Lexical | Topic Coherence | Formatting Cleanliness | Conceptual Sense | Topic Avg |
+|---|:---:|:---:|:---:|:---:|:---:|
+| `# Water` | `5.0` | `5.0` | `5.0` | `5.0` | **`5.00`** |
+| `# Solar System` | `5.0` | `5.0` | `5.0` | `5.0` | **`5.00`** |
+| `# Music` | `4.0` | `5.0` | `5.0` | `5.0` | **`4.75`** |
+| `# Dogs` | `4.0` | `4.5` | `5.0` | `4.5` | **`4.50`** |
+| `# Trees` | `3.0` | `5.0` | `5.0` | `4.0` | **`4.25`** |
+| `# April` | `3.5` | `5.0` | `5.0` | `3.5` | **`4.25`** |
+| `# Computer` | `3.0` | `3.5` | `5.0` | `3.0` | **`3.63`** |
+| `# Electricity` | `2.5` | `4.0` | `5.0` | `3.0` | **`3.63`** |
+
+---
+
+## Before vs. After Generations (Identical `3.67M` Llama Parameter Count)
+
+### Before (Raw Wikipedia 1,000-Step Baseline)
 ```text
-# Magala Charles Nonvel
+# Water
 
-Kingdom Timps (born April 28, 19th known 1960) was a American politician. He was a new
-bgenter and produced right of the Fair. He was born in Kingdom.
+Water is elved by Aveni, and the Mich Well of the National Cyamer Felciroe:
+==Reath==
+The Felth is a frum of the Malton. It is parts of its time out of the United States Winds.
+```
 
-==References==
+### After (`ckpt_f32_best.bin`, Round 7 Curriculum + Rearranged Streaming)
+```text
+# Water
+
+Water is a simple chemical compound made of two hydrogen atoms and one oxygen atom. Water molecules
+stick together because of hydrogen bonds. All living things need water to survive. It is clear, has
+no taste or smell, and is almost colorless. These bonds give water special properties. For example,
+water has high surface tension, and can dissolve many substances. Water exists in three forms on
+Earth: solid, liquid, and gas. The word "water" comes from the Old English word wæter.
 ```
 
 ```text
-# United States
+# Computer
 
-The United States is a estabor of her groups elfectness (20030) derwed it is a biter
-countries in ıich Cup, and the story of purgendes.
+A computer is a machine that uses electronics to input, process, store, and output data. Data is
+information such as lists, numbers, and words. Input of data means to read information from a
+keyboard, a storage device like a hard drive, or a sensor. The computer processes or changes the
+data by following the instructions in software programs. A computer program is a list of instructions
+the computer has to perform. Programs usually perform mathematical calculations, modify data, or
+move it around.
+```
 
-==References==
+```text
+# Ocean  (Unseen custom stdin prompt)
 
-2014
-
-Aning Gro's Keags to the is that the first hurrly in The Minister of the Greata. It was
-mostly written by You Booron, was gake old by Edit the Neser River.
+An ocean is a large body of water between continents. The smallest ocean is the Arctic Ocean.
+Oceans are extremely big and they join smaller seas together. Many types of animals live in oceans,
+such as carp, crabs, starfish, sharks, and whales. There are five main oceans: the Pacific Ocean,
+the Atlantic Ocean, the Indian Ocean, the Southern Ocean, and the Arctic Ocean.
 ```
 
 ---
 
 ## Reproducing End-to-End
 
-1. **Download & decompress Simple English Wikipedia dump (one-time raw data placement)**:
+1. **Set up isolated `uv` NLP producer environment & verify transforms**:
    ```bash
-   mkdir -p llm/data llm/checkpoints
-   curl -L https://dumps.wikimedia.org/simplewiki/latest/simplewiki-latest-pages-articles.xml.bz2 \
-     | bzip2 -dc > llm/data/simplewiki_raw.xml
+   uv venv llm/nlp/.venv
+   uv pip install --python llm/nlp/.venv/bin/python spacy nltk lemminflect \
+     https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl
+   PYTHONPATH=llm/nlp llm/nlp/.venv/bin/python llm/nlp/test_nlp_transforms.py
    ```
 
-2. **Extract clean plain-text Wikipedia prose (`-> llm/data/wiki_clean.txt`)**:
+2. **Extract clean Wikipedia prose & WordNet concept graph, retrain BPE, and encode validation split**:
    ```bash
-   ./target/release/variant run llm/prepare_wiki.var --jit
+   PYTHONPATH=llm/nlp llm/nlp/.venv/bin/python llm/nlp/prepare_corpus.py
+   taskset -c 0-15 ./target/release/variant run llm/train_bpe.var --jit
+   ./target/release/variant run llm/tokenize_val.var --jit
    ```
 
-3. **Train 2048-token byte-level BPE & encode train/val splits**:
+3. **Stream curriculum rounds (`1..N`) and run the 8-topic pure-Variant probe**:
    ```bash
-   ./target/release/variant run llm/train_bpe.var --jit
-   ./target/release/variant run llm/tokenize.var --jit
+   PYTHONPATH=llm/nlp llm/nlp/.venv/bin/python llm/nlp/stream_shard.py --round 1 --out llm/data/stream_shard.txt --workers 12
+   ./target/release/variant run llm/tokenize_shard.var --jit
+   taskset -c 0-15 ./target/release/variant run llm/train_stream_f32.var --jit
+   taskset -c 0-15 ./target/release/variant run llm/probe_f32.var --jit
    ```
 
-4. **Verify analytic Transformer backward pass against finite differences (`f64` & `f32`)**:
-   ```bash
-   ./target/release/variant run llm/gradcheck.var --jit
-   ./target/release/variant run llm/gradcheck_f32.var --jit
-   ```
-
-5. **Train the 3.67M Llama Transformer (`f32` fast path or `f64`; auto-resumes from `llm/checkpoints/`)**:
-   ```bash
-   taskset -c 0-15 ./target/release/variant run llm/train_f32.var --jit
-   # or double-precision f64:
-   taskset -c 0-15 ./target/release/variant run llm/train.var --jit
-   ```
-
-6. **Generate Wikipedia articles (4-prompt showcase or custom prompt via `stdin`)**:
+4. **Generate encyclopedia entries interactively (`stdin` or 4-topic showcase)**:
    ```bash
    ./target/release/variant run llm/generate_f32.var --jit < /dev/null
-   printf "# Albert Einstein\n\nAlbert Einstein was " | ./target/release/variant run llm/generate_f32.var --jit
+   printf "# Ocean\n\nAn ocean is" | ./target/release/variant run llm/generate_f32.var --jit
    ```

@@ -4,3 +4,4 @@ __pycache__/
 *.vbin
 llm/data/
 llm/checkpoints/
+llm/nlp/.venv/

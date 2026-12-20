@@ -1,0 +1,7 @@
+// llm/tokenize_val.var — Encode Clean Held-Out Validation Set -> `llm/data/val_tokens.bin`
+\include_once("tok_core.var")
+bpe_load_vocab
+S {vi_e - vi_s} :vi_s "llm/data/val_clean.txt\0" :vi_e drop
+S {vo_e - vo_s} :vo_s "llm/data/val_tokens.bin\0" :vo_e drop
+tokenize_file_to_bin drop
+;

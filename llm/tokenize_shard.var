@@ -1,0 +1,7 @@
+// llm/tokenize_shard.var — Encode Single-Topic `pos=0` Aligned 257-Token Records -> `llm/data/stream_shard.bin`
+\include_once("tok_core.var")
+bpe_load_vocab
+S {si_e - si_s} :si_s "llm/data/stream_shard.txt\0" :si_e drop
+S {so_e - so_s} :so_s "llm/data/stream_shard.bin\0" :so_e drop
+tokenize_records_to_bin drop
+;

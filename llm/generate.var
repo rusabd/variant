@@ -94,11 +94,11 @@ dup gnp # 16 add st64
   gnp # 8 add ld64  gnp # 16 add ld64  L {{180}}  run_prompt_gen
 then
 gnp # 16 add ld64 # 1 lt if
-  S {p1e - p1s} :p1s "# April\n\nApril is " :p1e L {{150}} run_prompt_gen
-  S {p2e - p2s} :p2s "# Computer\n\nA computer is " :p2e L {{150}} run_prompt_gen
+  S {p1e - p1s} :p1s "# April\n\nApril is" :p1e L {{150}} run_prompt_gen
+  S {p2e - p2s} :p2s "# Computer\n\nA computer is" :p2e L {{150}} run_prompt_gen
 then
 gnp # 16 add ld64 # 1 lt if
-  S {p3e - p3s} :p3s "# Solar System\n\nThe Solar System " :p3e L {{150}} run_prompt_gen
-  S {p4e - p4s} :p4s "# Water\n\nWater is " :p4e L {{150}} run_prompt_gen
+  S {p3e - p3s} :p3s "# Solar System\n\nThe Solar System" :p3e L {{150}} run_prompt_gen
+  S {p4e - p4s} :p4s "# Water\n\nWater is" :p4e L {{150}} run_prompt_gen
 then
 ;
