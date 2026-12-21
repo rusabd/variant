@@ -11,18 +11,22 @@
 
 \proc gnp ( hp L {{2048}} add )
 
-\proc encode_probe_prompt (
+\word encode_probe_prompt (
+  // `( src_ptr len out_toks_ptr -- n_toks )`
   sb # 16 add st64
-  over add sb # 8 add st64
-  sb st64
+  dup L {{1024}} gt if drop L {{1024}} then
+  dup sb # 8 add st64
+  gnp # 8 add ld64 swap # 0 v
+  gnp # 8 add ld64 dup w 10  sb # 8 add ld64 add w 9
   # 0 sb # 24 add st64
   begin
-    sb ld64 sb # 8 add ld64 lt
+    r 10 r 9 lt
   while
-    sb ld64  sb # 8 add ld64  next_bpe_chunk
-    rot sb st64
+    r 10 r 9 next_bpe_chunk
+    rot w 10
     bpe_encode_chunk
-    w 6 w 7
+    dup # 32 gt if drop # 32 then w 6 w 7
+    sb # 24 add ld64 dup L {{2000}} gt if drop L {{2000}} then sb # 24 add st64
     sb # 16 add ld64  sb # 24 add ld64 # 1 shl add  w 5
     # 0 w 2
     begin
@@ -31,12 +35,12 @@
       r 7 r 2 # 3 shl add ld64  r 5 r 2 # 1 shl add  st16
       r 2 # 1 add w 2
     repeat
-    sb # 24 add ld64 r 6 add sb # 24 add st64
+    sb # 24 add ld64 r 6 add dup L {{2000}} gt if drop L {{2000}} then sb # 24 add st64
   repeat
   sb # 24 add ld64
 )
 
-\proc run_one_probe (
+\word run_one_probe (
   // `( prompt_ptr prompt_len topic_idx -- )`
   L {{20261220}} add rng_seed
   S {sp_e - sp_s} :sp_s "=== PROBE ===\n" :sp_e print_str
@@ -67,6 +71,7 @@ S {c1_e - c1_s} :c1_s "llm/checkpoints/ckpt_stream_f32_latest.bin\0" :c1_e drop 
 then
 
 L {{4096}} # 3 ~ gnp st64
+L {{1024}} # 3 ~ gnp # 8 add st64
 
 S {p1e - p1s} :p1s "# Water\n\nWater is" :p1e               # 1 run_one_probe
 S {p2e - p2s} :p2s "# Solar System\n\nThe Solar System" :p2e # 2 run_one_probe

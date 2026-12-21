@@ -11,18 +11,22 @@
 
 \proc gnp ( hp L {{2048}} add )
 
-\proc encode_prompt_str_f32 (
+\word encode_prompt_str_f32 (
+  // `( src_ptr len out_toks_ptr -- n_toks )`
   sb # 16 add st64
-  over add sb # 8 add st64
-  sb st64
+  dup L {{1024}} gt if drop L {{1024}} then
+  dup sb # 8 add st64
+  gnp # 32 add ld64 swap # 0 v
+  gnp # 32 add ld64 dup w 10  sb # 8 add ld64 add w 9
   # 0 sb # 24 add st64
   begin
-    sb ld64 sb # 8 add ld64 lt
+    r 10 r 9 lt
   while
-    sb ld64  sb # 8 add ld64  next_bpe_chunk
-    rot sb st64
+    r 10 r 9 next_bpe_chunk
+    rot w 10
     bpe_encode_chunk
-    w 6 w 7
+    dup # 32 gt if drop # 32 then w 6 w 7
+    sb # 24 add ld64 dup L {{2000}} gt if drop L {{2000}} then sb # 24 add st64
     sb # 16 add ld64  sb # 24 add ld64 # 1 shl add  w 5
     # 0 w 2
     begin
@@ -31,12 +35,12 @@
       r 7 r 2 # 3 shl add ld64  r 5 r 2 # 1 shl add  st16
       r 2 # 1 add w 2
     repeat
-    sb # 24 add ld64 r 6 add sb # 24 add st64
+    sb # 24 add ld64 r 6 add dup L {{2000}} gt if drop L {{2000}} then sb # 24 add st64
   repeat
   sb # 24 add ld64
 )
 
-\proc run_prompt_gen_f32 (
+\word run_prompt_gen_f32 (
   gnp # 24 add st64
   S {gp1e - gp1s} :gp1s "============================================================\n" :gp1e print_str
   over over print_str
@@ -75,6 +79,7 @@ S {ld3e - ld3s} :ld3s " (temp=0.25, top_k=6)\n\n" :ld3e print_str
 
 L {{4096}} # 3 ~ gnp        st64
 L {{1024}} # 3 ~ gnp # 8 add st64
+L {{1024}} # 3 ~ gnp # 32 add st64
 
 # 0  gnp # 8 add ld64  L {{512}}  # 1 ~
 dup gnp # 16 add st64

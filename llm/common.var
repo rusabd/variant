@@ -136,10 +136,10 @@ j {->io_hooks}
 
 // ( fd buf len -- total_read )
 \word read_full (
-  s0_set s1_set s2_set
+  dup s4_set s0_set s1_set s2_set
   # 0 s3_set
   begin s0_get # 0 gt while io_step_read repeat
-  s3_get
+  s3_get dup s4_get gt if drop s4_get then
 )
 
 \word io_step_write (

@@ -57,7 +57,9 @@
   bpe_space_lead
   bp # 64 add st64
   begin bpe_chunk_cont while s0_get # 1 add s0_set repeat
-  s0_get  s2_get  s0_get s2_get sub
+  s0_get s2_get lt if s2_get s0_set then
+  s0_get s1_get gt if s1_get s0_set then
+  s0_get  s2_get  s0_get s2_get sub dup # 32 gt if drop # 32 then
 )
 
 // --- Fast Open-Addressed Merge Pair Hash Table (`8192` slots, mask `8191`) ---
@@ -172,8 +174,8 @@
 
 \word bpe_do_apply (
   # 0 s3_set  # 0 s4_set
-  begin s3_get bp # 32 add ld64 lt while bpe_apply_best_step repeat
-  s4_get bp # 32 add st64
+  begin s3_get bp # 32 add ld64 lt s4_get # 32 lt and while bpe_apply_best_step repeat
+  s4_get dup # 32 gt if drop # 32 then bp # 32 add st64
 )
 
 \word bpe_merge_pass (
@@ -208,17 +210,18 @@
 \word bpe_encode_chunk (
   bpe_init_work
   begin
-    bp # 32 add ld64 # 1 gt if bpe_merge_pass else FALSE then
+    bp # 32 add ld64 dup # 1 gt swap # 33 lt and if bpe_merge_pass else FALSE then
   while
   repeat
-  bp # 24 add ld64  bp # 32 add ld64
+  bp # 24 add ld64  bp # 32 add ld64 L {{33}} umod64
 )
 
 // --- Decode 1 BPE token ID `( tok_id -- bytes_ptr bytes_len )` ---
 
 \word bpe_decode_tok (
+  L {{2047}} and
   dup bp ld64 L {{11288}} add swap # 5 shl add
-  swap bp ld64 L {{7192}} add swap # 1 shl add ld16
+  swap bp ld64 L {{7192}} add swap # 1 shl add ld16 # 31 and
 )
 
 // `( tok_id -- )` : print decoded token bytes directly to stdout

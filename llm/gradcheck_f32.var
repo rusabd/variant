@@ -68,7 +68,7 @@ mp # 88 add ld64 print_i64
 S {g2e - g2s} :g2s " loss=" :g2e print_str
 gp # 104 add ld64 print_f64 print_nl
 
-# 0 gp # 72 add st64
+\f64(0.0) gp # 72 add st64
 # 0 gp # 80 add st64
 # 0 gp # 112 add st64
 begin

@@ -5096,6 +5096,7 @@ impl<'a> Prover<'a> {
                     } else {
                         let is_cand_vcap = !self.excluded_local_vcaps.contains(&(header_pc, off))
                             && (dec_local_slots.is_some_and(|ds| ds.contains(&off))
+                                || !heap_has_add.contains(&off)
                                 || matches!(slot.val.expr.as_ref(), SymExpr::Var(_)));
                         let cap_s = slot.val.expr.to_smt();
                         if is_cand_vcap && cap_s.len() <= 120 {
@@ -5697,7 +5698,87 @@ impl<'a> Prover<'a> {
                     }
                 }
             }
-            out.dstack[i] = self.join_val(join_pc, &a.dstack[i], &b.dstack[i])?;
+            let mut jv = self.join_val(join_pc, &a.dstack[i], &b.dstack[i])?;
+            // Preserve clamped `[0..cap]` ranges across branch joins on `dstack` (e.g. `dup cap gt if drop cap then`)!
+            if !self.dry_probe_mode
+                && a.dstack[i] != b.dstack[i]
+                && jv.ptr.is_none()
+                && matches!(jv.tag, ValTag::Int64 | ValTag::U32 | ValTag::U8)
+            {
+                if let SymExpr::Var(vid) = jv.expr.as_ref() {
+                    let cap_candidates = [
+                        (
+                            a.dstack[i].expr.as_ref(),
+                            &a.path_conds,
+                            &b.path_conds,
+                            b.dstack[i].expr.as_ref(),
+                        ),
+                        (
+                            b.dstack[i].expr.as_ref(),
+                            &b.path_conds,
+                            &a.path_conds,
+                            a.dstack[i].expr.as_ref(),
+                        ),
+                    ];
+                    for (cap_e, cap_conds, other_conds, other_e) in cap_candidates {
+                        if let Some(cap_c) = cap_e.as_const() {
+                            if (1..=(1u64 << 30)).contains(&cap_c)
+                                && self.z3_prove_u64_cap(other_conds, other_e, cap_c)?
+                            {
+                                let oe_s = other_e.to_smt();
+                                let also_le_other = oe_s.len() <= 120 && {
+                                    let g_ge = format!(
+                                        "(and (bvsge {oe_s} #x0000000000000000) (bvuge {oe_s} #x{:016x}))",
+                                        cap_c
+                                    );
+                                    self.z3_prove_valid_sliced(cap_conds, &[other_e], &g_ge)?
+                                };
+                                let cs = if also_le_other {
+                                    format!(
+                                        "(and (bvsge v{vid} #x0000000000000000) (bvule v{vid} #x{:016x}) (bvule v{vid} {oe_s}))",
+                                        cap_c
+                                    )
+                                } else {
+                                    format!(
+                                        "(and (bvsge v{vid} #x0000000000000000) (bvule v{vid} #x{:016x}))",
+                                        cap_c
+                                    )
+                                };
+                                self.var_constraints.insert(*vid, cs);
+                                jv.expr = Arc::new(SymExpr::Var(*vid));
+                                break;
+                            }
+                        } else if let SymExpr::Var(cap_id) = cap_e {
+                            let env_o =
+                                self.build_u64_interval_env(other_conds, &[other_e, cap_e]);
+                            let cap_nonneg = Self::eval_u64_interval(cap_e, &env_o)
+                                .is_some_and(|(_, hi)| hi <= (i64::MAX as u64));
+                            if cap_nonneg {
+                                let goal = format!(
+                                    "(and (bvsge {} #x0000000000000000) (bvule {} v{cap_id}))",
+                                    other_e.to_smt(),
+                                    other_e.to_smt()
+                                );
+                                if self.z3_prove_valid_sliced(
+                                    other_conds,
+                                    &[other_e, cap_e],
+                                    &goal,
+                                )? {
+                                    self.var_constraints.insert(
+                                        *vid,
+                                        format!(
+                                            "(and (bvsge v{vid} #x0000000000000000) (bvule v{vid} v{cap_id}))"
+                                        ),
+                                    );
+                                    jv.expr = Arc::new(SymExpr::Var(*vid));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            out.dstack[i] = jv;
         }
         for r in 0..NUM_REGS {
             if ((out.init_regs >> r) & 1) == 1 {
@@ -5711,6 +5792,15 @@ impl<'a> Prover<'a> {
                     };
                     continue;
                 };
+                if !self.dry_probe_mode && a.regs[r] != b.regs[r] && jv.ptr.is_some() {
+                    self.refine_joined_ptr_cap(
+                        &mut jv,
+                        &a.regs[r],
+                        &a.path_conds,
+                        &b.regs[r],
+                        &b.path_conds,
+                    )?;
+                }
                 if !self.dry_probe_mode
                     && a.regs[r] != b.regs[r]
                     && jv.ptr.is_none()
@@ -5835,6 +5925,15 @@ impl<'a> Prover<'a> {
                         // so any subsequent un-reinitialized pointer/typed use is rejected.
                         continue;
                     };
+                    if !self.dry_probe_mode && sa.val != sb.val && jv.ptr.is_some() {
+                        self.refine_joined_ptr_cap(
+                            &mut jv,
+                            &sa.val,
+                            &a.path_conds,
+                            &sb.val,
+                            &b.path_conds,
+                        )?;
+                    }
                     if !self.dry_probe_mode && sa.val != sb.val && jv.ptr.is_none() {
                         let mut loc_refined = false;
                         if let (Some(cap_e), SymExpr::Var(vid)) =
@@ -5986,6 +6085,126 @@ impl<'a> Prover<'a> {
         }
         out.local_slots = merged_locals;
         Ok(out)
+    }
+
+    fn refine_joined_ptr_cap(
+        &mut self,
+        jv: &mut AbsVal,
+        a: &AbsVal,
+        a_conds: &[Arc<SymExpr>],
+        b: &AbsVal,
+        b_conds: &[Arc<SymExpr>],
+    ) -> Result<(), String> {
+        let (Some(jp), Some(pa), Some(pb)) = (&mut jv.ptr, &a.ptr, &b.ptr) else {
+            return Ok(());
+        };
+        if pa.region_id != pb.region_id || pa.offset == pb.offset {
+            return Ok(());
+        }
+        let SymExpr::Var(vid) = jp.offset.as_ref() else {
+            return Ok(());
+        };
+        let vid = *vid;
+        let mut best_lb: Option<(Arc<SymExpr>, String)> = None;
+        let mut best_ub: Option<(Arc<SymExpr>, String)> = None;
+        let candidates = [
+            (pa.offset.as_ref(), b_conds, pb.offset.as_ref()),
+            (pb.offset.as_ref(), a_conds, pa.offset.as_ref()),
+        ];
+        for (bound_e, other_conds, other_e) in candidates {
+            let bound_s = bound_e.to_smt();
+            if bound_s.len() > 120 {
+                continue;
+            }
+            let env_o = self.build_u64_interval_env(other_conds, &[other_e, bound_e]);
+            let bound_nonneg = Self::eval_u64_interval(bound_e, &env_o)
+                .is_some_and(|(_, hi)| hi <= (i64::MAX as u64));
+            if !bound_nonneg {
+                continue;
+            }
+            if best_ub.is_none() {
+                let fast_le = match (
+                    Self::eval_u64_interval(other_e, &env_o),
+                    Self::eval_u64_interval(bound_e, &env_o),
+                ) {
+                    (Some((_, o_hi)), Some((c_lo, _))) => o_hi <= (i64::MAX as u64) && o_hi <= c_lo,
+                    _ => false,
+                };
+                let ok_le = if fast_le {
+                    true
+                } else {
+                    let oe_s = other_e.to_smt();
+                    let goal = format!(
+                        "(and (bvsge {oe_s} #x0000000000000000) (bvule {oe_s} {bound_s}))"
+                    );
+                    self.z3_prove_valid_sliced(other_conds, &[other_e, bound_e], &goal)?
+                };
+                if ok_le {
+                    best_ub = Some((Arc::new(bound_e.clone()), bound_s.clone()));
+                }
+            }
+            if best_lb.is_none() {
+                let fast_ge = match (
+                    Self::eval_u64_interval(other_e, &env_o),
+                    Self::eval_u64_interval(bound_e, &env_o),
+                ) {
+                    (Some((o_lo, _)), Some((_, c_hi))) => o_lo >= c_hi,
+                    _ => false,
+                };
+                let ok_ge = if fast_ge {
+                    true
+                } else {
+                    let oe_s = other_e.to_smt();
+                    let goal = format!("(bvuge {oe_s} {bound_s})");
+                    self.z3_prove_valid_sliced(other_conds, &[other_e, bound_e], &goal)?
+                };
+                if ok_ge {
+                    best_lb = Some((Arc::new(bound_e.clone()), bound_s));
+                }
+            }
+        }
+        // Also preserve a common pointer lower bound `other_min` when clamping from above (`s0 > s1 if s1 s0_set then`)!
+        if best_lb.is_none() {
+            for (cand_p, cand_conds, other_p) in [(pa, a_conds, pb), (pb, b_conds, pa)] {
+                if other_p.min_offset.as_const() != Some(0) {
+                    let lb_s = other_p.min_offset.to_smt();
+                    if lb_s.len() <= 120 {
+                        let goal = format!("(bvuge {} {lb_s})", cand_p.offset.to_smt());
+                        if self.z3_prove_valid_sliced(
+                            cand_conds,
+                            &[cand_p.offset.as_ref(), other_p.min_offset.as_ref()],
+                            &goal,
+                        )? {
+                            best_lb = Some((Arc::clone(&other_p.min_offset), lb_s));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if best_lb.is_some() || best_ub.is_some() {
+            let lb_s = if let Some((lb_e, s)) = best_lb {
+                jp.min_offset = lb_e;
+                s
+            } else {
+                jp.min_offset.to_smt()
+            };
+            let ub_s = if let Some((ub_e, s)) = best_ub {
+                if let Some(c) = ub_e.as_const() {
+                    jp.max_offset = Some(c);
+                }
+                s
+            } else {
+                format!("#x{:016x}", jp.max_offset.unwrap_or(1u64 << 62))
+            };
+            self.var_constraints.insert(
+                vid,
+                format!(
+                    "(and (bvuge v{vid} {lb_s}) (bvsge v{vid} #x0000000000000000) (bvule v{vid} {ub_s}))"
+                ),
+            );
+        }
+        Ok(())
     }
 
     fn join_val(&mut self, pc: usize, a: &AbsVal, b: &AbsVal) -> Result<AbsVal, String> {
@@ -6214,6 +6433,25 @@ impl<'a> Prover<'a> {
                 if skip_target < self.raw_code.len() {
                     self.mark_boundary(skip_target)?;
                 }
+                // Check if `skip_target` is immediately preceded by an `else` (`j <else_len>`) or `lelse` (`G {{else_len}}`)!
+                let else_info =
+                    self.detect_else_tail(body_start, skip_target, &state.ivt, state.xor_decrypted_mask);
+
+                // Constant-false pruning for 1-way `if ... then` guards (no `else` branch):
+                // skips provably dead optional blocks like `op ld64 nonzero64 if ... then`
+                // when `op == 0`, while keeping full 2-way `if/else` branch checking intact.
+                if cond.expr.as_const() == Some(0) && else_info.is_none() {
+                    if skip_target < self.raw_code.len() {
+                        self.record_jump(CertJump {
+                            src_pc: pc as u32,
+                            target_pc: skip_target as u32,
+                            kind: JumpKind::Branch,
+                        });
+                    }
+                    pc = skip_target;
+                    continue;
+                }
+
                 self.record_jump(CertJump {
                     src_pc: pc as u32,
                     target_pc: body_start as u32,
@@ -6226,10 +6464,6 @@ impl<'a> Prover<'a> {
                         kind: JumpKind::Branch,
                     });
                 }
-
-                // Check if `skip_target` is immediately preceded by an `else` (`j <else_len>`) or `lelse` (`G {{else_len}}`)!
-                let else_info =
-                    self.detect_else_tail(body_start, skip_target, &state.ivt, state.xor_decrypted_mask);
 
                 let mut true_state = state.clone();
                 true_state
@@ -9673,11 +9907,23 @@ impl<'a> Prover<'a> {
                     return false;
                 }
                 let stack_base = state.dstack.len() - sum.min_pop;
-                let stack_ok = sum
-                    .stack_pre
-                    .iter()
-                    .enumerate()
-                    .all(|(i, req)| self.matches_val_prereq(&state.dstack[stack_base + i], req));
+                let has_sym_bool_push = sum.pushed.iter().any(|pv| {
+                    pv.ptr.is_none()
+                        && pv.expr.as_const().is_none()
+                        && pv.tag == ValTag::BoolMask
+                });
+                let stack_ok = sum.stack_pre.iter().enumerate().all(|(i, req)| {
+                    let act = &state.dstack[stack_base + i];
+                    if has_sym_bool_push
+                        && matches!(req, ValPreReq::AnyScalar(_))
+                        && act.ptr.is_none()
+                        && act.expr.as_const().is_some()
+                        && !matches!(act.tag, ValTag::F32Bits | ValTag::F64Bits)
+                    {
+                        return false;
+                    }
+                    self.matches_val_prereq(act, req)
+                });
                 if !stack_ok {
                     return false;
                 }
@@ -10206,6 +10452,19 @@ impl<'a> Prover<'a> {
                 } else {
                     None
                 }
+            }
+            SymExpr::Var(vid) => {
+                let cs = self.var_constraints.get(vid)?;
+                let p_sge = format!("(and (bvsge v{vid} #x0000000000000000) (bvule v{vid} #x");
+                let rest = cs.strip_prefix(&p_sge)?;
+                let hex = rest.strip_suffix("))")?;
+                if hex.len() == 16 {
+                    let m = u64::from_str_radix(hex, 16).ok()?;
+                    if m > 0 && m < (1u64 << 30) && (m + 1).is_power_of_two() {
+                        return Some(m);
+                    }
+                }
+                None
             }
             _ => None,
         }

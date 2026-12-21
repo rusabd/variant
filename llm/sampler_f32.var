@@ -20,7 +20,7 @@
   \f64(-1e30) r 0 r 2 # 3 shl add st64
 )
 
-\proc sample_next_token_f32 (
+\word sample_next_token_f32 (
   // `( logits_f64_row temp_f64 top_k -- tok_id )`
   sb w 10
   r 10 # 40 add st64
@@ -76,12 +76,14 @@
 
 \proc gen_window_setup_f32 (
   sb w 10
-  r 10 # 80 add ld64 L {{2047}} and dup # 1 lt # 1 and add w 8
+  r 10 # 80 add ld64 L {{2047}} and dup # 1 lt if drop # 1 then w 8
   mp # 80 add ld64 w 9
-  r 8 r 9 sub dup # 63 shr and r 9 add
+  r 8 r 9 gt if r 9 else r 8 then
   # 1 sub # 255 and # 1 add
   dup r 10 # 128 add st64 w 3
-  r 8 r 9 sub dup # 63 shr not and # 1 shl r 10 # 72 add ld64 add w 4
+  r 8 r 9 gt if r 8 r 9 sub else # 0 then
+  dup L {{1791}} gt if drop L {{1791}} then
+  # 1 shl r 10 # 72 add ld64 add w 4
 )
 
 \proc gen_append_tok_f32 (
@@ -110,7 +112,7 @@
   then
 )
 
-\proc generate_stream_f32 (
+\word generate_stream_f32 (
   sb # 104 add st64
   sb # 96  add st64
   sb # 88  add st64

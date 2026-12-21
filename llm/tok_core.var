@@ -25,14 +25,14 @@
 )
 
 \proc mem_eq_r0_r3_r1_p (
+  TRUE
   # 0 w 2
   begin
-    r 2 r 1 lt
+    dup if r 2 r 1 lt else FALSE then
   while
-    r 0 r 2 add ld8  r 3 r 2 add ld8  byte_eq not if FALSE ; then
+    r 0 r 2 add ld8  r 3 r 2 add ld8  byte_eq not if drop FALSE then
     r 2 # 1 add w 2
   repeat
-  TRUE
 )
 
 \proc cache_is_hit_p (
@@ -53,7 +53,7 @@
   tok_hash_chunk_p
   cache_is_hit_p if
     kp # 24 add ld64 w 4
-    r 4 # 48 add ld16 w 1
+    r 4 # 48 add ld16 # 7 and w 1
     r 4 # 50 add w 3
     r 11 r 12 # 1 shl add w 5
     r 3  r 5  r 1 # 1 shl  # 0 v
@@ -97,6 +97,14 @@
   then
   w 3
   r 3 file_size_fd w 4
+  r 4 # 0 lt if
+    S {ifne - ifns} :ifns "error: tokenize_file_to_bin negative input size\n" :ifne print_str
+    # 1 # 0 ~
+  then
+  r 4 L {{268435456}} gt if
+    S {ifse - ifss} :ifss "error: tokenize_file_to_bin input > 256 MiB\n" :ifse print_str
+    # 1 # 0 ~
+  then
   r 4 # 64 add dup kp # 80 add st64 # 3 ~ w 8
   r 3 r 8 r 4 read_full w 4
   r 3 close_fd
@@ -105,13 +113,14 @@
 
   // Allocate `out_toks` (`2 * bytes + 4096`, worst-case 1 tok/byte) + 16 MiB word cache
   r 4 # 1 shl L {{4096}} add dup kp # 72 add st64 # 3 ~ w 11
+  r 4 L {{1024}} add kp # 120 add st64
   # 0 w 12
   L {{16777216}} # 3 ~ dup w 13 L {{2097152}} vzero
   # 0 w 14
   # 0 w 15
 
   begin
-    r 10 r 9 lt
+    r 10 r 9 lt  r 12 kp # 120 add ld64 lt  and
   while
     r 10 r 9 next_bpe_chunk
     dup kp # 8 add st64
@@ -124,19 +133,36 @@
       encode_multibyte_chunk_p
     then
   repeat
+  r 12 # 0 lt if
+    S {tn1e - tn1s} :tn1s "error: tokenize_file_to_bin negative token count\n" :tn1e print_str
+    # 1 # 0 ~
+  then
+  r 12 kp # 120 add ld64 gt if
+    S {to1e - to1s} :to1s "error: tokenize_file_to_bin token buffer overflow\n" :to1e print_str
+    # 1 # 0 ~
+  then
 
   // 512-token byte-exact round-trip verification
   L {{32768}} # 3 ~ w 4
-  # 0 w 5  # 0 w 2
+  # 0 kp # 128 add st64  # 0 w 2
   begin
-    r 2 L {{512}} lt r 2 r 12 lt and
+    r 2 L {{512}} lt r 2 r 12 lt and kp # 128 add ld64 L {{32000}} lt and
   while
     r 11 r 2 # 1 shl add ld16 bpe_decode_tok
     w 1 w 0
-    r 0  r 4 r 5 add  r 1 # 0 v
-    r 5 r 1 add w 5
+    r 0  r 4 kp # 128 add ld64 add  r 1 # 0 v
+    kp # 128 add ld64 r 1 add kp # 128 add st64
     r 2 # 1 add w 2
   repeat
+  kp # 128 add ld64 w 5
+  r 5 L {{32768}} gt if
+    S {rtbe - rtbs} :rtbs "error: round-trip BPE decode > 32768!\n" :rtbe print_str
+    # 1 # 0 ~
+  then
+  r 5 r 9 r 8 sub gt if
+    S {rtce - rtcs} :rtcs "error: round-trip BPE decode > input!\n" :rtce print_str
+    # 1 # 0 ~
+  then
   r 4 w 0  r 8 w 3  r 5 w 1
   mem_eq_r0_r3_r1_p not if
     S {rt_e - rt_s} :rt_s "error: round-trip BPE decode mismatch in tokenize_file_to_bin!\n" :rt_e print_str
@@ -178,12 +204,21 @@
   then
   w 3
   r 3 file_size_fd w 4
+  r 4 # 0 lt if
+    S {rfne - rfns} :rfns "error: tokenize_records_to_bin negative input size\n" :rfne print_str
+    # 1 # 0 ~
+  then
+  r 4 L {{268435456}} gt if
+    S {rfse - rfss} :rfss "error: tokenize_records_to_bin input > 256 MiB\n" :rfse print_str
+    # 1 # 0 ~
+  then
   r 4 # 64 add dup kp # 80 add st64 # 3 ~ w 8
   r 3 r 8 r 4 read_full w 4
   r 3 close_fd
   r 8 r 4 add kp # 88 add st64
 
   r 4 # 1 shl L {{65536}} add dup kp # 72 add st64 # 3 ~ w 11
+  r 4 L {{16384}} add kp # 120 add st64
   # 0 w 12
   L {{16777216}} # 3 ~ dup w 13 L {{2097152}} vzero
   # 0 w 14
@@ -192,7 +227,7 @@
 
   r 8 kp # 104 add st64
   begin
-    kp # 104 add ld64 kp # 88 add ld64 lt
+    kp # 104 add ld64 kp # 88 add ld64 lt  r 12 kp # 120 add ld64 lt  and
   while
     // Scan record `[rec_start .. rec_end)` up to next `0x1e` (30) or EOF
     kp # 104 add ld64 dup w 10 w 9
@@ -201,12 +236,13 @@
     while
       r 9 # 1 add w 9
     repeat
+    r 9 kp # 88 add ld64 gt if kp # 88 add ld64 w 9 then
     r 9 kp # 88 add ld64 lt if r 9 # 1 add else r 9 then kp # 104 add st64
 
     // Remember record start offset `rec_base_tok = r12`
     r 12 kp # 112 add st64
     begin
-      r 10 r 9 lt  r 12 kp # 112 add ld64 sub L {{257}} lt  and
+      r 10 r 9 lt  r 12 kp # 112 add ld64 sub L {{257}} lt  and  r 12 kp # 120 add ld64 lt  and
     while
       r 10 r 9 next_bpe_chunk
       dup kp # 8 add st64
@@ -228,6 +264,14 @@
       kp # 112 add ld64 w 12
     then
   repeat
+  r 12 # 0 lt if
+    S {tn2e - tn2s} :tn2s "error: tokenize_records_to_bin negative token count\n" :tn2e print_str
+    # 1 # 0 ~
+  then
+  r 12 kp # 120 add ld64 L {{257}} add gt if
+    S {to2e - to2s} :to2s "error: tokenize_records_to_bin token buffer overflow\n" :to2e print_str
+    # 1 # 0 ~
+  then
 
   kp # 56 add ld64 open_wo
   dup r 11  r 12 # 1 shl  write_full

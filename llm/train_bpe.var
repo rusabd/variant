@@ -82,7 +82,7 @@
 )
 
 \word wht_probe_hit (
-  # 1 sub dup word_eq_r0 if
+  # 1 sub L {{99999}} umod64 dup word_eq_r0 if
     r 10 swap # 3 shl add dup ld64 # 1 add swap st64
     FALSE
   else
@@ -92,6 +92,7 @@
 )
 
 \word wht_probe_step (
+  r 6 L {{262143}} and w 6
   r 9 r 6 # 3 shl add ld64
   dup nonzero64 not if
     drop
@@ -118,8 +119,8 @@
 // `( word_idx signed_delta -- )`
 \word add_word_pairs_step (
   r 5 r 2 # 1 shl add
-  dup ld16 dup # 11 shl
-  rot # 2 add ld16 add # 3 shl r 14 add
+  dup ld16 L {{2047}} and dup # 11 shl
+  rot # 2 add ld16 L {{2047}} and add # 3 shl r 14 add
   dup ld64 r 4 add swap st64
   # 1 tp # 16 add ld64 rot # 3 shl add st64
   r 2 # 1 add w 2
@@ -127,7 +128,7 @@
 
 \word add_word_pairs (
   w 4 w 3
-  r 11 r 3 # 3 shl add ld64 w 1
+  r 11 r 3 # 3 shl add ld64 L {{33}} umod64 w 1
   r 1 # 1 gt if
     r 13 r 3 # 6 shl add w 5
     # 0 w 2
@@ -207,7 +208,7 @@
 
 \word word_has_best (
   w 3
-  r 11 r 3 # 3 shl add ld64 w 1
+  r 11 r 3 # 3 shl add ld64 L {{33}} umod64 w 1
   r 1 # 1 gt if word_scan_best else FALSE then
 )
 
@@ -229,10 +230,10 @@
 \word update_one_word (
   dup w 7 word_has_best if
     r 7  r 10 r 7 # 3 shl add ld64 neg  add_word_pairs
-    r 11 r 7 # 3 shl add ld64 w 1
+    r 11 r 7 # 3 shl add ld64 L {{33}} umod64 w 1
     r 13 r 7 # 6 shl add w 5
     # 0 w 2  # 0 w 6
-    begin r 2 r 1 lt while compact_word_step repeat
+    begin r 2 r 1 lt r 6 # 32 lt and while compact_word_step repeat
     r 6 r 11 r 7 # 3 shl add st64
     r 7  r 10 r 7 # 3 shl add ld64  add_word_pairs
   then
@@ -241,14 +242,14 @@
 // --- Record Merge & Decoded Token String into `vocab_buf` (`r15`) ---
 
 \word record_merge_hdr (
-  tp # 24 add ld64 w 3
-  tp # 32 add ld64 w 4
+  tp # 24 add ld64 L {{2047}} and w 3
+  tp # 32 add ld64 L {{2047}} and w 4
   tp # 56 add ld64 dup w 5 L {{256}} sub w 2
   r 15 # 24 add r 2 # 2 shl add
   r 3 over st16
   r 4 swap # 2 add st16
-  r 15 L {{7192}} add r 3 # 1 shl add ld16 w 6
-  r 15 L {{7192}} add r 4 # 1 shl add ld16 w 7
+  r 15 L {{7192}} add r 3 # 1 shl add ld16 dup # 32 gt if drop # 32 then w 6
+  r 15 L {{7192}} add r 4 # 1 shl add ld16 dup # 32 gt if drop # 32 then w 7
   r 15 L {{11288}} add r 5 # 5 shl add w 0
 )
 
@@ -294,7 +295,7 @@
   log_bpe_hdr
   tp # 56 add ld64 w 3
   r 15 L {{11288}} add r 3 # 5 shl add w 0
-  r 15 L {{7192}}  add r 3 # 1 shl add ld16 w 1
+  r 15 L {{7192}}  add r 3 # 1 shl add ld16 L {{33}} umod64 w 1
   print_esc_str
   # 39 print_char print_nl
 )
@@ -343,6 +344,7 @@
 \word sample_one_slice (
   tp # 80 add ld64  s6_get tp # 88 add ld64 imul64  # 0 # 0 # 0 # 0 # 8 # 5 ~ drop
   tp # 80 add ld64  tp # 96 add ld64  L {{65536}} read_full
+  dup L {{65536}} gt if drop L {{65536}} then
   tp # 96 add ld64 dup tp # 64 add st64 add tp # 72 add st64
   ingest_slice_buf
 )
@@ -388,7 +390,12 @@ dup # 0 lt if
   # 1 # 0 ~
 then
 tp # 80 add st64
-tp # 80 add ld64 file_size_fd L {{65536}} sub L {{128}} udiv64 tp # 88 add st64
+tp # 80 add ld64 file_size_fd
+dup L {{65536}} lt if
+  S {ws_e - ws_s} :ws_s "error: BPE training text corpus too small (< 65536 bytes)\n" :ws_e print_str
+  # 1 # 0 ~
+then
+L {{65536}} sub L {{128}} udiv64 tp # 88 add st64
 L {{65536}} # 3 ~ tp # 96 add st64
 
 # 0 s6_set
@@ -399,6 +406,7 @@ while
   s6_get # 1 add s6_set
 repeat
 tp # 80 add ld64 close_fd
+r 8 L {{98001}} umod64 w 8
 
 S {st1e - st1s} :st1s "[bpe] sampled 8 MiB -> unique multi-byte words=" :st1e print_str
 r 8 print_i64 print_nl
@@ -413,13 +421,13 @@ while
 repeat
 
 // Learn 1,792 merges (`256 .. 2047`)
-L {{256}} tp # 56 add st64
+# 0 tp # 104 add st64
 begin
-  tp # 56 add ld64 L {{2048}} lt
+  tp # 104 add ld64 L {{1792}} lt
 while
-  tp # 56 add ld64 tp # 48 add st64
+  tp # 104 add ld64 L {{256}} add dup tp # 56 add st64 tp # 48 add st64
   run_one_merge
-  tp # 56 add ld64 # 1 add tp # 56 add st64
+  tp # 104 add ld64 # 1 add tp # 104 add st64
 repeat
 
 // Write `llm/data/bpe_vocab.bin` (`76,824` bytes)
