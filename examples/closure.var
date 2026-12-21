@@ -12,32 +12,35 @@ j {->main}
 :tpl_end
 
 :main
-  // --- Clone #1 at heap_base + 0, specialize to +42, hook as 'A' ---
-  $ # {$ - 1 - tpl} -        // src = &tpl
-  % # 40 + [                 // dst = ctx.heap_base
-  # {tpl_end - tpl}          // len = 4
-  # 0                        // key = 0 (plain memmove)
-  v                          // replicate!
+  // Dynamic runtime code synthesis in heap_base requires explicit \unsafe_smc contract
+  \unsafe_smc (
+    // --- Clone #1 at heap_base + 0, specialize to +42, hook as 'A' ---
+    $ # {$ - 1 - tpl} -        // src = &tpl
+    % # 40 + [                 // dst = ctx.heap_base
+    # {tpl_end - tpl}          // len = 4
+    # 0                        // key = 0 (plain memmove)
+    v                          // replicate!
 
-  # 42                       // value = 42
-  % # 40 + [ # 1 +           // addr = heap_base + 1 (the literal byte after '#')
-  !                          // mutate clone #1!
+    # 42                       // value = 42
+    % # 40 + [ # 1 +           // addr = heap_base + 1 (the literal byte after '#')
+    !                          // mutate clone #1!
 
-  % # 40 + [ # 'A' H         // hook 'A' -> heap_base + 0
+    % # 40 + [ # 'A' H         // hook 'A' -> heap_base + 0
 
-  // --- Clone #2 at heap_base + 16, specialize to +100, hook as 'B' ---
-  $ # {$ - 1 - tpl} -        // src = &tpl
-  % # 40 + [ # 16 +          // dst = heap_base + 16
-  # {tpl_end - tpl}          // len = 4
-  # 0                        // key = 0
-  v                          // replicate!
+    // --- Clone #2 at heap_base + 16, specialize to +100, hook as 'B' ---
+    $ # {$ - 1 - tpl} -        // src = &tpl
+    % # 40 + [ # 16 +          // dst = heap_base + 16
+    # {tpl_end - tpl}          // len = 4
+    # 0                        // key = 0
+    v                          // replicate!
 
-  # 100
-  % # 40 + [ # 17 +          // addr = heap_base + 17
-  !                          // mutate clone #2!
+    # 100
+    % # 40 + [ # 17 +          // addr = heap_base + 17
+    !                          // mutate clone #2!
 
-  % # 40 + [ # 16 + # 'B' H  // hook 'B' -> heap_base + 16
+    % # 40 + [ # 16 + # 'B' H  // hook 'B' -> heap_base + 16
 
-  // Execute both cloned closures as 1-byte opcodes: 8 + 42 + 100 = 150
-  # 8 A B
+    // Execute both cloned closures as 1-byte opcodes: 8 + 42 + 100 = 150
+    # 8 A B
+  )
 ;

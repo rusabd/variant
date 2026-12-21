@@ -10,13 +10,15 @@ j {->main}
 :tpl_end
 
 :main
-  $ # {$ - 1 - tpl} -           // src = &tpl (ciphertext)
-  % # 40 + [                    // dst = heap_base
-  # {tpl_end - tpl}             // len = 4
-  # 0x33                        // key = 0x33 (decrypt during copy!)
-  v
+  \unsafe_smc (
+    $ # {$ - 1 - tpl} -           // src = &tpl (ciphertext)
+    % # 40 + [                    // dst = heap_base
+    # {tpl_end - tpl}             // len = 4
+    # 0x33                        // key = 0x33 (decrypt during copy!)
+    v
 
-  # 25 % # 40 + [ # 1 + !       // patch literal byte to 25
-  % # 40 + [ # 'Q' H            // hook 'Q' -> heap_base
-  # 17 Q                        // 17 + 25 = 42
+    # 25 % # 40 + [ # 1 + !       // patch literal byte to 25
+    % # 40 + [ # 'Q' H            // hook 'Q' -> heap_base
+    # 17 Q                        // 17 + 25 = 42
+  )
 ;

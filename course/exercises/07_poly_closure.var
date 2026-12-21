@@ -15,6 +15,9 @@ j {->main}
 :tpl_end
 
 :main
-  // TODO
-  # 0
+  // Dynamic runtime closure synthesis in heap_base is wrapped in \unsafe_smc (...)
+  \unsafe_smc (
+    // TODO
+    # 0
+  )
 ;

@@ -40,6 +40,8 @@ In Variant, **closures and partial application are just viral replication + muta
 3. Mutate the clone's embedded literal byte at `heap_base + 1` with `!` to bind a captured constant `c`.
 4. Hook `heap_base` into a 1-byte opcode via `H`!
 
+> **Proof-Carrying Bytecode (`.vpcc`) Note**: Static `\xor` decrypt-run-reencrypt payloads in code memory are verified automatically by the Z3 `.vpcc` prover. Synthesizing and hooking executable closures inside `heap_base` (`Data` memory) crosses the code/data domain boundary, so wrap dynamic closure synthesis in `\unsafe_smc ( ... )` (zero runtime bytes).
+
 ```text
 // Clone encrypted template directly into heap_base while decrypting with 0x33!
 $ # {$ - 1 - tpl} -   // src = &tpl (ciphertext!)

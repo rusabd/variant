@@ -780,322 +780,322 @@ def guard.after_fast_call_tos_in_rbp
   ok callee_tos_in_rbp_out
 
 /-- [variant_core::PRIM_NOP]
-    Source: 'src/lib.rs', lines 8:0-8:28
+    Source: 'src/lib.rs', lines 9:0-9:28
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_NOP : Std.U64 := 0#u64
 
 /-- [variant_core::PRIM_LIT8]
-    Source: 'src/lib.rs', lines 9:0-9:29
+    Source: 'src/lib.rs', lines 10:0-10:29
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_LIT8 : Std.U64 := 1#u64
 
 /-- [variant_core::PRIM_SUB]
-    Source: 'src/lib.rs', lines 10:0-10:28
+    Source: 'src/lib.rs', lines 11:0-11:28
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_SUB : Std.U64 := 2#u64
 
 /-- [variant_core::PRIM_XOR]
-    Source: 'src/lib.rs', lines 11:0-11:28
+    Source: 'src/lib.rs', lines 12:0-12:28
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_XOR : Std.U64 := 3#u64
 
 /-- [variant_core::PRIM_AND]
-    Source: 'src/lib.rs', lines 12:0-12:28
+    Source: 'src/lib.rs', lines 13:0-13:28
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_AND : Std.U64 := 4#u64
 
 /-- [variant_core::PRIM_SHIFT]
-    Source: 'src/lib.rs', lines 13:0-13:30
+    Source: 'src/lib.rs', lines 14:0-14:30
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_SHIFT : Std.U64 := 5#u64
 
 /-- [variant_core::PRIM_LOAD8]
-    Source: 'src/lib.rs', lines 14:0-14:30
+    Source: 'src/lib.rs', lines 15:0-15:30
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_LOAD8 : Std.U64 := 6#u64
 
 /-- [variant_core::PRIM_STORE8]
-    Source: 'src/lib.rs', lines 15:0-15:31
+    Source: 'src/lib.rs', lines 16:0-16:31
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_STORE8 : Std.U64 := 7#u64
 
 /-- [variant_core::PRIM_LOAD64]
-    Source: 'src/lib.rs', lines 16:0-16:31
+    Source: 'src/lib.rs', lines 17:0-17:31
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_LOAD64 : Std.U64 := 8#u64
 
 /-- [variant_core::PRIM_STORE64]
-    Source: 'src/lib.rs', lines 17:0-17:32
+    Source: 'src/lib.rs', lines 18:0-18:32
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_STORE64 : Std.U64 := 9#u64
 
 /-- [variant_core::PRIM_HERE]
-    Source: 'src/lib.rs', lines 18:0-18:30
+    Source: 'src/lib.rs', lines 19:0-19:30
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_HERE : Std.U64 := 10#u64
 
 /-- [variant_core::PRIM_CTX]
-    Source: 'src/lib.rs', lines 19:0-19:29
+    Source: 'src/lib.rs', lines 20:0-20:29
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_CTX : Std.U64 := 11#u64
 
 /-- [variant_core::PRIM_MUTATE]
-    Source: 'src/lib.rs', lines 20:0-20:32
+    Source: 'src/lib.rs', lines 21:0-21:32
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_MUTATE : Std.U64 := 12#u64
 
 /-- [variant_core::PRIM_VIRAL]
-    Source: 'src/lib.rs', lines 21:0-21:31
+    Source: 'src/lib.rs', lines 22:0-22:31
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_VIRAL : Std.U64 := 13#u64
 
 /-- [variant_core::PRIM_JUMP]
-    Source: 'src/lib.rs', lines 22:0-22:30
+    Source: 'src/lib.rs', lines 23:0-23:30
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_JUMP : Std.U64 := 14#u64
 
 /-- [variant_core::PRIM_RET]
-    Source: 'src/lib.rs', lines 23:0-23:29
+    Source: 'src/lib.rs', lines 24:0-24:29
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_RET : Std.U64 := 15#u64
 
 /-- [variant_core::PRIM_DUP]
-    Source: 'src/lib.rs', lines 24:0-24:29
+    Source: 'src/lib.rs', lines 25:0-25:29
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_DUP : Std.U64 := 16#u64
 
 /-- [variant_core::PRIM_SWAP]
-    Source: 'src/lib.rs', lines 25:0-25:30
+    Source: 'src/lib.rs', lines 26:0-26:30
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_SWAP : Std.U64 := 17#u64
 
 /-- [variant_core::PRIM_DROP]
-    Source: 'src/lib.rs', lines 26:0-26:30
+    Source: 'src/lib.rs', lines 27:0-27:30
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_DROP : Std.U64 := 18#u64
 
 /-- [variant_core::PRIM_SYS]
-    Source: 'src/lib.rs', lines 27:0-27:29
+    Source: 'src/lib.rs', lines 28:0-28:29
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_SYS : Std.U64 := 19#u64
 
 /-- [variant_core::PRIM_HOOK]
-    Source: 'src/lib.rs', lines 28:0-28:30
+    Source: 'src/lib.rs', lines 29:0-29:30
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_HOOK : Std.U64 := 20#u64
 
 /-- [variant_core::PRIM_REG_GET]
-    Source: 'src/lib.rs', lines 29:0-29:33
+    Source: 'src/lib.rs', lines 30:0-30:33
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_REG_GET : Std.U64 := 21#u64
 
 /-- [variant_core::PRIM_REG_PUT]
-    Source: 'src/lib.rs', lines 30:0-30:33
+    Source: 'src/lib.rs', lines 31:0-31:33
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_REG_PUT : Std.U64 := 22#u64
 
 /-- [variant_core::PRIM_OVER]
-    Source: 'src/lib.rs', lines 31:0-31:30
+    Source: 'src/lib.rs', lines 32:0-32:30
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_OVER : Std.U64 := 23#u64
 
 /-- [variant_core::PRIM_POKE]
-    Source: 'src/lib.rs', lines 32:0-32:30
+    Source: 'src/lib.rs', lines 33:0-33:30
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_POKE : Std.U64 := 24#u64
 
 /-- [variant_core::PRIM_TO_R]
-    Source: 'src/lib.rs', lines 33:0-33:30
+    Source: 'src/lib.rs', lines 34:0-34:30
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_TO_R : Std.U64 := 25#u64
 
 /-- [variant_core::PRIM_FROM_R]
-    Source: 'src/lib.rs', lines 34:0-34:32
+    Source: 'src/lib.rs', lines 35:0-35:32
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_FROM_R : Std.U64 := 26#u64
 
 /-- [variant_core::PRIM_VEC]
-    Source: 'src/lib.rs', lines 35:0-35:29
+    Source: 'src/lib.rs', lines 36:0-36:29
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_VEC : Std.U64 := 27#u64
 
 /-- [variant_core::PRIM_MUL]
-    Source: 'src/lib.rs', lines 36:0-36:29
+    Source: 'src/lib.rs', lines 37:0-37:29
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_MUL : Std.U64 := 28#u64
 
 /-- [variant_core::PRIM_UDIVMOD]
-    Source: 'src/lib.rs', lines 37:0-37:33
+    Source: 'src/lib.rs', lines 38:0-38:33
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_UDIVMOD : Std.U64 := 29#u64
 
 /-- [variant_core::PRIM_LOAD32]
-    Source: 'src/lib.rs', lines 38:0-38:32
+    Source: 'src/lib.rs', lines 39:0-39:32
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_LOAD32 : Std.U64 := 30#u64
 
 /-- [variant_core::PRIM_STORE32]
-    Source: 'src/lib.rs', lines 39:0-39:33
+    Source: 'src/lib.rs', lines 40:0-40:33
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_STORE32 : Std.U64 := 31#u64
 
 /-- [variant_core::PRIM_LIMIT]
-    Source: 'src/lib.rs', lines 41:0-41:31
+    Source: 'src/lib.rs', lines 42:0-42:31
     Visibility: public -/
 @[global_simps, irreducible] def PRIM_LIMIT : Std.U64 := 32#u64
 
 /-- [variant_core::NUM_REGS]
-    Source: 'src/lib.rs', lines 42:0-42:31
+    Source: 'src/lib.rs', lines 43:0-43:31
     Visibility: public -/
 @[global_simps, irreducible] def NUM_REGS : Std.Usize := 16#usize
 
 /-- [variant_core::HW_REG_COUNT]
-    Source: 'src/lib.rs', lines 43:0-43:34
+    Source: 'src/lib.rs', lines 44:0-44:34
     Visibility: public -/
 @[global_simps, irreducible] def HW_REG_COUNT : Std.Usize := 4#usize
 
 /-- [variant_core::REG_INDEX_MASK]
-    Source: 'src/lib.rs', lines 44:0-44:36
+    Source: 'src/lib.rs', lines 45:0-45:36
     Visibility: public -/
 @[global_simps, irreducible] def REG_INDEX_MASK : Std.U8 := 15#u8
 
 /-- [variant_core::VEC_F64_ADD]
-    Source: 'src/lib.rs', lines 47:0-47:31
+    Source: 'src/lib.rs', lines 48:0-48:31
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F64_ADD : Std.U64 := 0#u64
 
 /-- [variant_core::VEC_F64_MUL]
-    Source: 'src/lib.rs', lines 48:0-48:31
+    Source: 'src/lib.rs', lines 49:0-49:31
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F64_MUL : Std.U64 := 1#u64
 
 /-- [variant_core::VEC_F64_AXPY]
-    Source: 'src/lib.rs', lines 49:0-49:32
+    Source: 'src/lib.rs', lines 50:0-50:32
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F64_AXPY : Std.U64 := 2#u64
 
 /-- [variant_core::VEC_F64_DOT]
-    Source: 'src/lib.rs', lines 50:0-50:31
+    Source: 'src/lib.rs', lines 51:0-51:31
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F64_DOT : Std.U64 := 3#u64
 
 /-- [variant_core::VEC_F64_SCALE]
-    Source: 'src/lib.rs', lines 51:0-51:33
+    Source: 'src/lib.rs', lines 52:0-52:33
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F64_SCALE : Std.U64 := 4#u64
 
 /-- [variant_core::VEC_F64_RELU]
-    Source: 'src/lib.rs', lines 52:0-52:32
+    Source: 'src/lib.rs', lines 53:0-53:32
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F64_RELU : Std.U64 := 5#u64
 
 /-- [variant_core::VEC_F64_GEMM]
-    Source: 'src/lib.rs', lines 53:0-53:32
+    Source: 'src/lib.rs', lines 54:0-54:32
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F64_GEMM : Std.U64 := 6#u64
 
 /-- [variant_core::VEC_F32_AXPY]
-    Source: 'src/lib.rs', lines 54:0-54:32
+    Source: 'src/lib.rs', lines 55:0-55:32
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F32_AXPY : Std.U64 := 7#u64
 
 /-- [variant_core::VEC_F32_DOT]
-    Source: 'src/lib.rs', lines 55:0-55:31
+    Source: 'src/lib.rs', lines 56:0-56:31
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F32_DOT : Std.U64 := 8#u64
 
 /-- [variant_core::VEC_F32_GEMM]
-    Source: 'src/lib.rs', lines 56:0-56:32
+    Source: 'src/lib.rs', lines 57:0-57:32
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F32_GEMM : Std.U64 := 9#u64
 
 /-- [variant_core::VEC_F64_EXP]
-    Source: 'src/lib.rs', lines 57:0-57:32
+    Source: 'src/lib.rs', lines 58:0-58:32
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F64_EXP : Std.U64 := 10#u64
 
 /-- [variant_core::VEC_F64_RSQRT]
-    Source: 'src/lib.rs', lines 58:0-58:34
+    Source: 'src/lib.rs', lines 59:0-59:34
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F64_RSQRT : Std.U64 := 11#u64
 
 /-- [variant_core::VEC_F32_ADD]
-    Source: 'src/lib.rs', lines 59:0-59:32
+    Source: 'src/lib.rs', lines 60:0-60:32
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F32_ADD : Std.U64 := 12#u64
 
 /-- [variant_core::VEC_F32_MUL]
-    Source: 'src/lib.rs', lines 60:0-60:32
+    Source: 'src/lib.rs', lines 61:0-61:32
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F32_MUL : Std.U64 := 13#u64
 
 /-- [variant_core::VEC_F32_SCALE]
-    Source: 'src/lib.rs', lines 61:0-61:34
+    Source: 'src/lib.rs', lines 62:0-62:34
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F32_SCALE : Std.U64 := 14#u64
 
 /-- [variant_core::VEC_F32_RELU]
-    Source: 'src/lib.rs', lines 62:0-62:33
+    Source: 'src/lib.rs', lines 63:0-63:33
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F32_RELU : Std.U64 := 15#u64
 
 /-- [variant_core::VEC_F32_EXP]
-    Source: 'src/lib.rs', lines 63:0-63:32
+    Source: 'src/lib.rs', lines 64:0-64:32
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F32_EXP : Std.U64 := 16#u64
 
 /-- [variant_core::VEC_F32_RSQRT]
-    Source: 'src/lib.rs', lines 64:0-64:34
+    Source: 'src/lib.rs', lines 65:0-65:34
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F32_RSQRT : Std.U64 := 17#u64
 
 /-- [variant_core::VEC_F64_SUM]
-    Source: 'src/lib.rs', lines 65:0-65:32
+    Source: 'src/lib.rs', lines 66:0-66:32
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F64_SUM : Std.U64 := 18#u64
 
 /-- [variant_core::VEC_F64_MAX]
-    Source: 'src/lib.rs', lines 66:0-66:32
+    Source: 'src/lib.rs', lines 67:0-67:32
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F64_MAX : Std.U64 := 19#u64
 
 /-- [variant_core::VEC_F32_SUM]
-    Source: 'src/lib.rs', lines 67:0-67:32
+    Source: 'src/lib.rs', lines 68:0-68:32
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F32_SUM : Std.U64 := 20#u64
 
 /-- [variant_core::VEC_F32_MAX]
-    Source: 'src/lib.rs', lines 68:0-68:32
+    Source: 'src/lib.rs', lines 69:0-69:32
     Visibility: public -/
 @[global_simps, irreducible] def VEC_F32_MAX : Std.U64 := 21#u64
 
 /-- [variant_core::VEC_OP_COUNT]
-    Source: 'src/lib.rs', lines 69:0-69:33
+    Source: 'src/lib.rs', lines 70:0-70:33
     Visibility: public -/
 @[global_simps, irreducible] def VEC_OP_COUNT : Std.U64 := 22#u64
 
 /-- [variant_core::VEC_MODE_MASK]
-    Source: 'src/lib.rs', lines 70:0-70:36
+    Source: 'src/lib.rs', lines 71:0-71:36
     Visibility: public -/
 @[global_simps, irreducible] def VEC_MODE_MASK : Std.U64 := 31#u64
 
 /-- [variant_core::VEC_FLAG_ZERO_C]
-    Source: 'src/lib.rs', lines 71:0-71:38
+    Source: 'src/lib.rs', lines 72:0-72:38
     Visibility: public -/
 @[global_simps, irreducible] def VEC_FLAG_ZERO_C : Std.U64 := 32#u64
 
 /-- [variant_core::VEC_FLAG_TRANS_A]
-    Source: 'src/lib.rs', lines 72:0-72:39
+    Source: 'src/lib.rs', lines 73:0-73:39
     Visibility: public -/
 @[global_simps, irreducible] def VEC_FLAG_TRANS_A : Std.U64 := 64#u64
 
 /-- [variant_core::VEC_FLAG_TRANS_B]
-    Source: 'src/lib.rs', lines 73:0-73:39
+    Source: 'src/lib.rs', lines 74:0-74:39
     Visibility: public -/
 @[global_simps, irreducible] def VEC_FLAG_TRANS_B : Std.U64 := 128#u64
 
 /-- [variant_core::VEC_GEMM_FLAGS_MASK]
-    Source: 'src/lib.rs', lines 74:0-74:91
+    Source: 'src/lib.rs', lines 75:0-75:91
     Visibility: public -/
 @[global_simps, irreducible]
 def VEC_GEMM_FLAGS_MASK : Std.U64 :=
@@ -1103,19 +1103,19 @@ def VEC_GEMM_FLAGS_MASK : Std.U64 :=
   i ||| VEC_FLAG_TRANS_B
 
 /-- [variant_core::VEC_F64_GEMM_SET]
-    Source: 'src/lib.rs', lines 75:0-75:65
+    Source: 'src/lib.rs', lines 76:0-76:65
     Visibility: public -/
 @[global_simps, irreducible]
 def VEC_F64_GEMM_SET : Std.U64 := VEC_F64_GEMM ||| VEC_FLAG_ZERO_C
 
 /-- [variant_core::VEC_F32_GEMM_SET]
-    Source: 'src/lib.rs', lines 76:0-76:65
+    Source: 'src/lib.rs', lines 77:0-77:65
     Visibility: public -/
 @[global_simps, irreducible]
 def VEC_F32_GEMM_SET : Std.U64 := VEC_F32_GEMM ||| VEC_FLAG_ZERO_C
 
 /-- [variant_core::DEFAULT_OPS]
-    Source: 'src/lib.rs', lines 78:0-112:2
+    Source: 'src/lib.rs', lines 79:0-113:2
     Visibility: public -/
 @[global_simps, irreducible]
 def DEFAULT_OPS : RustM (Slice (Std.U8 × Std.U64)) :=
@@ -1134,10 +1134,558 @@ def DEFAULT_OPS : RustM (Slice (Std.U8 × Std.U64)) :=
       ])
 
 /-- [variant_core::is_primitive_entry]:
-    Source: 'src/lib.rs', lines 117:0-119:1
+    Source: 'src/lib.rs', lines 118:0-120:1
     Visibility: public -/
 def is_primitive_entry (ivt_entry : Std.U64) : RustM Bool := do
   ok (ivt_entry < PRIM_LIMIT)
+
+/-- [variant_core::pcc::PCC_MAX_STACK_DEPTH]
+    Source: 'src/pcc.rs', lines 8:0-8:43
+    Visibility: public -/
+@[global_simps, irreducible] def pcc.PCC_MAX_STACK_DEPTH : Std.U64 := 8192#u64
+
+/-- [variant_core::pcc::{impl core::clone::Clone for variant_core::pcc::ValTag}::clone]:
+    Source: 'src/pcc.rs', lines 12:9-12:14
+    Visibility: public -/
+def pcc.ValTag.Insts.CoreCloneClone.clone
+  (self : pcc.ValTag) : RustM pcc.ValTag := do
+  ok self
+
+/-- Trait implementation: [variant_core::pcc::{impl core::clone::Clone for variant_core::pcc::ValTag}]
+    Source: 'src/pcc.rs', lines 12:9-12:14 -/
+@[reducible]
+impl_def pcc.ValTag.Insts.CoreCloneClone : core.clone.Clone pcc.ValTag := {
+  clone := pcc.ValTag.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    pcc.ValTag.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [variant_core::pcc::{impl core::marker::Copy for variant_core::pcc::ValTag}]
+    Source: 'src/pcc.rs', lines 12:16-12:20 -/
+@[reducible]
+def pcc.ValTag.Insts.CoreMarkerCopy : core.marker.Copy pcc.ValTag := {
+  cloneCloneInst := pcc.ValTag.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [variant_core::pcc::{impl core::marker::StructuralPartialEq for variant_core::pcc::ValTag}]
+    Source: 'src/pcc.rs', lines 12:22-12:31 -/
+@[reducible]
+def pcc.ValTag.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq pcc.ValTag := {
+}
+
+/-- [variant_core::pcc::{impl core::cmp::PartialEq<variant_core::pcc::ValTag> for variant_core::pcc::ValTag}::eq]:
+    Source: 'src/pcc.rs', lines 12:22-12:31
+    Visibility: public -/
+def pcc.ValTag.Insts.CoreCmpPartialEqValTag.eq
+  (self : pcc.ValTag) (other : pcc.ValTag) : RustM Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [variant_core::pcc::{impl core::cmp::PartialEq<variant_core::pcc::ValTag> for variant_core::pcc::ValTag}]
+    Source: 'src/pcc.rs', lines 12:22-12:31 -/
+@[reducible]
+impl_def pcc.ValTag.Insts.CoreCmpPartialEqValTag : core.cmp.PartialEq
+  pcc.ValTag pcc.ValTag := {
+  eq := pcc.ValTag.Insts.CoreCmpPartialEqValTag.eq
+  ne := core.cmp.PartialEq.ne.default pcc.ValTag.Insts.CoreCmpPartialEqValTag
+}
+
+/-- Trait implementation: [variant_core::pcc::{impl core::cmp::Eq for variant_core::pcc::ValTag}]
+    Source: 'src/pcc.rs', lines 12:33-12:35 -/
+@[reducible]
+impl_def pcc.ValTag.Insts.CoreCmpEq : core.cmp.Eq pcc.ValTag := {
+  PartialEqInst := pcc.ValTag.Insts.CoreCmpPartialEqValTag
+}
+
+/-- [variant_core::pcc::{impl core::clone::Clone for variant_core::pcc::RegionState}::clone]:
+    Source: 'src/pcc.rs', lines 46:9-46:14
+    Visibility: public -/
+def pcc.RegionState.Insts.CoreCloneClone.clone
+  (self : pcc.RegionState) : RustM pcc.RegionState := do
+  ok self
+
+/-- Trait implementation: [variant_core::pcc::{impl core::clone::Clone for variant_core::pcc::RegionState}]
+    Source: 'src/pcc.rs', lines 46:9-46:14 -/
+@[reducible]
+impl_def pcc.RegionState.Insts.CoreCloneClone : core.clone.Clone
+  pcc.RegionState := {
+  clone := pcc.RegionState.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    pcc.RegionState.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [variant_core::pcc::{impl core::marker::Copy for variant_core::pcc::RegionState}]
+    Source: 'src/pcc.rs', lines 46:16-46:20 -/
+@[reducible]
+def pcc.RegionState.Insts.CoreMarkerCopy : core.marker.Copy pcc.RegionState
+  := {
+  cloneCloneInst := pcc.RegionState.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [variant_core::pcc::{impl core::marker::StructuralPartialEq for variant_core::pcc::RegionState}]
+    Source: 'src/pcc.rs', lines 46:22-46:31 -/
+@[reducible]
+def pcc.RegionState.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq pcc.RegionState := {
+}
+
+/-- [variant_core::pcc::{impl core::cmp::PartialEq<variant_core::pcc::RegionState> for variant_core::pcc::RegionState}::eq]:
+    Source: 'src/pcc.rs', lines 46:22-46:31
+    Visibility: public -/
+def pcc.RegionState.Insts.CoreCmpPartialEqRegionState.eq
+  (self : pcc.RegionState) (other : pcc.RegionState) : RustM Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [variant_core::pcc::{impl core::cmp::PartialEq<variant_core::pcc::RegionState> for variant_core::pcc::RegionState}]
+    Source: 'src/pcc.rs', lines 46:22-46:31 -/
+@[reducible]
+impl_def pcc.RegionState.Insts.CoreCmpPartialEqRegionState : core.cmp.PartialEq
+  pcc.RegionState pcc.RegionState := {
+  eq := pcc.RegionState.Insts.CoreCmpPartialEqRegionState.eq
+  ne := core.cmp.PartialEq.ne.default
+    pcc.RegionState.Insts.CoreCmpPartialEqRegionState
+}
+
+/-- Trait implementation: [variant_core::pcc::{impl core::cmp::Eq for variant_core::pcc::RegionState}]
+    Source: 'src/pcc.rs', lines 46:33-46:35 -/
+@[reducible]
+impl_def pcc.RegionState.Insts.CoreCmpEq : core.cmp.Eq pcc.RegionState := {
+  PartialEqInst := pcc.RegionState.Insts.CoreCmpPartialEqRegionState
+}
+
+/-- [variant_core::pcc::{impl core::clone::Clone for variant_core::pcc::RegionDomain}::clone]:
+    Source: 'src/pcc.rs', lines 55:9-55:14
+    Visibility: public -/
+def pcc.RegionDomain.Insts.CoreCloneClone.clone
+  (self : pcc.RegionDomain) : RustM pcc.RegionDomain := do
+  ok self
+
+/-- Trait implementation: [variant_core::pcc::{impl core::clone::Clone for variant_core::pcc::RegionDomain}]
+    Source: 'src/pcc.rs', lines 55:9-55:14 -/
+@[reducible]
+impl_def pcc.RegionDomain.Insts.CoreCloneClone : core.clone.Clone
+  pcc.RegionDomain := {
+  clone := pcc.RegionDomain.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    pcc.RegionDomain.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [variant_core::pcc::{impl core::marker::Copy for variant_core::pcc::RegionDomain}]
+    Source: 'src/pcc.rs', lines 55:16-55:20 -/
+@[reducible]
+def pcc.RegionDomain.Insts.CoreMarkerCopy : core.marker.Copy pcc.RegionDomain
+  := {
+  cloneCloneInst := pcc.RegionDomain.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [variant_core::pcc::{impl core::marker::StructuralPartialEq for variant_core::pcc::RegionDomain}]
+    Source: 'src/pcc.rs', lines 55:22-55:31 -/
+@[reducible]
+def pcc.RegionDomain.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq pcc.RegionDomain := {
+}
+
+/-- [variant_core::pcc::{impl core::cmp::PartialEq<variant_core::pcc::RegionDomain> for variant_core::pcc::RegionDomain}::eq]:
+    Source: 'src/pcc.rs', lines 55:22-55:31
+    Visibility: public -/
+def pcc.RegionDomain.Insts.CoreCmpPartialEqRegionDomain.eq
+  (self : pcc.RegionDomain) (other : pcc.RegionDomain) : RustM Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [variant_core::pcc::{impl core::cmp::PartialEq<variant_core::pcc::RegionDomain> for variant_core::pcc::RegionDomain}]
+    Source: 'src/pcc.rs', lines 55:22-55:31 -/
+@[reducible]
+impl_def pcc.RegionDomain.Insts.CoreCmpPartialEqRegionDomain :
+  core.cmp.PartialEq pcc.RegionDomain pcc.RegionDomain := {
+  eq := pcc.RegionDomain.Insts.CoreCmpPartialEqRegionDomain.eq
+  ne := core.cmp.PartialEq.ne.default
+    pcc.RegionDomain.Insts.CoreCmpPartialEqRegionDomain
+}
+
+/-- Trait implementation: [variant_core::pcc::{impl core::cmp::Eq for variant_core::pcc::RegionDomain}]
+    Source: 'src/pcc.rs', lines 55:33-55:35 -/
+@[reducible]
+impl_def pcc.RegionDomain.Insts.CoreCmpEq : core.cmp.Eq pcc.RegionDomain := {
+  PartialEqInst := pcc.RegionDomain.Insts.CoreCmpPartialEqRegionDomain
+}
+
+/-- [variant_core::pcc::is_canonical_bool_mask]:
+    Source: 'src/pcc.rs', lines 65:0-67:1
+    Visibility: public -/
+def pcc.is_canonical_bool_mask (bits : Std.U64) : RustM Bool := do
+  if bits = 0#u64
+  then ok true
+  else ok (bits = core.num.U64.MAX)
+
+/-- [variant_core::pcc::val_tag_compat]:
+    Source: 'src/pcc.rs', lines 74:0-94:1
+    Visibility: public -/
+def pcc.val_tag_compat
+  (actual : pcc.ValTag) (expected : pcc.ValTag) : RustM Bool := do
+  match expected with
+  | pcc.ValTag.Uninit => ok false
+  | pcc.ValTag.AnyBits =>
+    let b ←
+      match actual with
+      | pcc.ValTag.Uninit => ok true
+      | pcc.ValTag.AnyBits => ok false
+      | pcc.ValTag.BoolMask => ok false
+      | pcc.ValTag.U8 => ok false
+      | pcc.ValTag.U32 => ok false
+      | pcc.ValTag.Int64 => ok false
+      | pcc.ValTag.F32Bits => ok false
+      | pcc.ValTag.F64Bits => ok false
+      | pcc.ValTag.DataPtr => ok false
+      | pcc.ValTag.CodePtr => ok false
+      | pcc.ValTag.CtxPtr => ok false
+      | pcc.ValTag.PackedDims => ok false
+      | pcc.ValTag.FfiHandle => ok false
+      | pcc.ValTag.FfiFnPtr => ok false
+    ok (¬ b)
+  | pcc.ValTag.BoolMask =>
+    match actual with
+    | pcc.ValTag.Uninit => ok false
+    | pcc.ValTag.AnyBits => ok false
+    | pcc.ValTag.BoolMask => ok true
+    | pcc.ValTag.U8 => ok false
+    | pcc.ValTag.U32 => ok false
+    | pcc.ValTag.Int64 => ok false
+    | pcc.ValTag.F32Bits => ok false
+    | pcc.ValTag.F64Bits => ok false
+    | pcc.ValTag.DataPtr => ok false
+    | pcc.ValTag.CodePtr => ok false
+    | pcc.ValTag.CtxPtr => ok false
+    | pcc.ValTag.PackedDims => ok false
+    | pcc.ValTag.FfiHandle => ok false
+    | pcc.ValTag.FfiFnPtr => ok false
+  | pcc.ValTag.U8 =>
+    match actual with
+    | pcc.ValTag.Uninit => ok false
+    | pcc.ValTag.AnyBits => ok false
+    | pcc.ValTag.BoolMask => ok false
+    | pcc.ValTag.U8 => ok true
+    | pcc.ValTag.U32 => ok false
+    | pcc.ValTag.Int64 => ok false
+    | pcc.ValTag.F32Bits => ok false
+    | pcc.ValTag.F64Bits => ok false
+    | pcc.ValTag.DataPtr => ok false
+    | pcc.ValTag.CodePtr => ok false
+    | pcc.ValTag.CtxPtr => ok false
+    | pcc.ValTag.PackedDims => ok false
+    | pcc.ValTag.FfiHandle => ok false
+    | pcc.ValTag.FfiFnPtr => ok false
+  | pcc.ValTag.U32 =>
+    match actual with
+    | pcc.ValTag.Uninit => ok false
+    | pcc.ValTag.AnyBits => ok false
+    | pcc.ValTag.BoolMask => ok false
+    | pcc.ValTag.U8 => ok true
+    | pcc.ValTag.U32 => ok true
+    | pcc.ValTag.Int64 => ok false
+    | pcc.ValTag.F32Bits => ok false
+    | pcc.ValTag.F64Bits => ok false
+    | pcc.ValTag.DataPtr => ok false
+    | pcc.ValTag.CodePtr => ok false
+    | pcc.ValTag.CtxPtr => ok false
+    | pcc.ValTag.PackedDims => ok false
+    | pcc.ValTag.FfiHandle => ok false
+    | pcc.ValTag.FfiFnPtr => ok false
+  | pcc.ValTag.Int64 =>
+    match actual with
+    | pcc.ValTag.Uninit => ok false
+    | pcc.ValTag.AnyBits => ok false
+    | pcc.ValTag.BoolMask => ok true
+    | pcc.ValTag.U8 => ok true
+    | pcc.ValTag.U32 => ok true
+    | pcc.ValTag.Int64 => ok true
+    | pcc.ValTag.F32Bits => ok false
+    | pcc.ValTag.F64Bits => ok false
+    | pcc.ValTag.DataPtr => ok false
+    | pcc.ValTag.CodePtr => ok false
+    | pcc.ValTag.CtxPtr => ok false
+    | pcc.ValTag.PackedDims => ok true
+    | pcc.ValTag.FfiHandle => ok false
+    | pcc.ValTag.FfiFnPtr => ok false
+  | pcc.ValTag.F32Bits =>
+    match actual with
+    | pcc.ValTag.Uninit => ok false
+    | pcc.ValTag.AnyBits => ok false
+    | pcc.ValTag.BoolMask => ok false
+    | pcc.ValTag.U8 => ok false
+    | pcc.ValTag.U32 => ok false
+    | pcc.ValTag.Int64 => ok false
+    | pcc.ValTag.F32Bits => ok true
+    | pcc.ValTag.F64Bits => ok false
+    | pcc.ValTag.DataPtr => ok false
+    | pcc.ValTag.CodePtr => ok false
+    | pcc.ValTag.CtxPtr => ok false
+    | pcc.ValTag.PackedDims => ok false
+    | pcc.ValTag.FfiHandle => ok false
+    | pcc.ValTag.FfiFnPtr => ok false
+  | pcc.ValTag.F64Bits =>
+    match actual with
+    | pcc.ValTag.Uninit => ok false
+    | pcc.ValTag.AnyBits => ok false
+    | pcc.ValTag.BoolMask => ok false
+    | pcc.ValTag.U8 => ok false
+    | pcc.ValTag.U32 => ok false
+    | pcc.ValTag.Int64 => ok false
+    | pcc.ValTag.F32Bits => ok false
+    | pcc.ValTag.F64Bits => ok true
+    | pcc.ValTag.DataPtr => ok false
+    | pcc.ValTag.CodePtr => ok false
+    | pcc.ValTag.CtxPtr => ok false
+    | pcc.ValTag.PackedDims => ok false
+    | pcc.ValTag.FfiHandle => ok false
+    | pcc.ValTag.FfiFnPtr => ok false
+  | pcc.ValTag.DataPtr =>
+    match actual with
+    | pcc.ValTag.Uninit => ok false
+    | pcc.ValTag.AnyBits => ok false
+    | pcc.ValTag.BoolMask => ok false
+    | pcc.ValTag.U8 => ok false
+    | pcc.ValTag.U32 => ok false
+    | pcc.ValTag.Int64 => ok false
+    | pcc.ValTag.F32Bits => ok false
+    | pcc.ValTag.F64Bits => ok false
+    | pcc.ValTag.DataPtr => ok true
+    | pcc.ValTag.CodePtr => ok false
+    | pcc.ValTag.CtxPtr => ok false
+    | pcc.ValTag.PackedDims => ok false
+    | pcc.ValTag.FfiHandle => ok false
+    | pcc.ValTag.FfiFnPtr => ok false
+  | pcc.ValTag.CodePtr =>
+    match actual with
+    | pcc.ValTag.Uninit => ok false
+    | pcc.ValTag.AnyBits => ok false
+    | pcc.ValTag.BoolMask => ok false
+    | pcc.ValTag.U8 => ok false
+    | pcc.ValTag.U32 => ok false
+    | pcc.ValTag.Int64 => ok false
+    | pcc.ValTag.F32Bits => ok false
+    | pcc.ValTag.F64Bits => ok false
+    | pcc.ValTag.DataPtr => ok false
+    | pcc.ValTag.CodePtr => ok true
+    | pcc.ValTag.CtxPtr => ok false
+    | pcc.ValTag.PackedDims => ok false
+    | pcc.ValTag.FfiHandle => ok false
+    | pcc.ValTag.FfiFnPtr => ok false
+  | pcc.ValTag.CtxPtr =>
+    match actual with
+    | pcc.ValTag.Uninit => ok false
+    | pcc.ValTag.AnyBits => ok false
+    | pcc.ValTag.BoolMask => ok false
+    | pcc.ValTag.U8 => ok false
+    | pcc.ValTag.U32 => ok false
+    | pcc.ValTag.Int64 => ok false
+    | pcc.ValTag.F32Bits => ok false
+    | pcc.ValTag.F64Bits => ok false
+    | pcc.ValTag.DataPtr => ok false
+    | pcc.ValTag.CodePtr => ok false
+    | pcc.ValTag.CtxPtr => ok true
+    | pcc.ValTag.PackedDims => ok false
+    | pcc.ValTag.FfiHandle => ok false
+    | pcc.ValTag.FfiFnPtr => ok false
+  | pcc.ValTag.PackedDims =>
+    match actual with
+    | pcc.ValTag.Uninit => ok false
+    | pcc.ValTag.AnyBits => ok false
+    | pcc.ValTag.BoolMask => ok false
+    | pcc.ValTag.U8 => ok true
+    | pcc.ValTag.U32 => ok true
+    | pcc.ValTag.Int64 => ok true
+    | pcc.ValTag.F32Bits => ok false
+    | pcc.ValTag.F64Bits => ok false
+    | pcc.ValTag.DataPtr => ok false
+    | pcc.ValTag.CodePtr => ok false
+    | pcc.ValTag.CtxPtr => ok false
+    | pcc.ValTag.PackedDims => ok true
+    | pcc.ValTag.FfiHandle => ok false
+    | pcc.ValTag.FfiFnPtr => ok false
+  | pcc.ValTag.FfiHandle =>
+    match actual with
+    | pcc.ValTag.Uninit => ok false
+    | pcc.ValTag.AnyBits => ok false
+    | pcc.ValTag.BoolMask => ok false
+    | pcc.ValTag.U8 => ok false
+    | pcc.ValTag.U32 => ok false
+    | pcc.ValTag.Int64 => ok false
+    | pcc.ValTag.F32Bits => ok false
+    | pcc.ValTag.F64Bits => ok false
+    | pcc.ValTag.DataPtr => ok false
+    | pcc.ValTag.CodePtr => ok false
+    | pcc.ValTag.CtxPtr => ok false
+    | pcc.ValTag.PackedDims => ok false
+    | pcc.ValTag.FfiHandle => ok true
+    | pcc.ValTag.FfiFnPtr => ok false
+  | pcc.ValTag.FfiFnPtr =>
+    match actual with
+    | pcc.ValTag.Uninit => ok false
+    | pcc.ValTag.AnyBits => ok false
+    | pcc.ValTag.BoolMask => ok false
+    | pcc.ValTag.U8 => ok false
+    | pcc.ValTag.U32 => ok false
+    | pcc.ValTag.Int64 => ok false
+    | pcc.ValTag.F32Bits => ok false
+    | pcc.ValTag.F64Bits => ok false
+    | pcc.ValTag.DataPtr => ok false
+    | pcc.ValTag.CodePtr => ok false
+    | pcc.ValTag.CtxPtr => ok false
+    | pcc.ValTag.PackedDims => ok false
+    | pcc.ValTag.FfiHandle => ok false
+    | pcc.ValTag.FfiFnPtr => ok true
+
+/-- [variant_core::pcc::check_stack_step]:
+    Source: 'src/pcc.rs', lines 99:0-104:1
+    Visibility: public -/
+def pcc.check_stack_step
+  (depth : Std.U64) (pop_count : Std.U64) (push_count : Std.U64)
+  (max_depth : Std.U64) :
+  RustM Bool
+  := do
+  if max_depth <= pcc.PCC_MAX_STACK_DEPTH
+  then
+    if depth <= max_depth
+    then
+      if pop_count <= depth
+      then
+        let i ← depth - pop_count
+        let i1 ← max_depth - i
+        ok (push_count <= i1)
+      else ok false
+    else ok false
+  else ok false
+
+/-- [variant_core::pcc::apply_stack_step]:
+    Source: 'src/pcc.rs', lines 108:0-110:1
+    Visibility: public -/
+def pcc.apply_stack_step
+  (depth : Std.U64) (pop_count : Std.U64) (push_count : Std.U64) :
+  RustM Std.U64
+  := do
+  let i ← core.num.U64.wrapping_sub depth pop_count
+  core.num.U64.wrapping_add i push_count
+
+/-- [variant_core::pcc::check_jump_target_valid]:
+    Source: 'src/pcc.rs', lines 115:0-117:1
+    Visibility: public -/
+def pcc.check_jump_target_valid
+  (target_pc : Std.U64) (code_len : Std.U64) (is_insn_boundary : Bool) :
+  RustM Bool
+  := do
+  if is_insn_boundary
+  then ok (target_pc < code_len)
+  else ok false
+
+/-- [variant_core::pcc::check_reg_init_read]:
+    Source: 'src/pcc.rs', lines 122:0-125:1
+    Visibility: public -/
+def pcc.check_reg_init_read
+  (init_mask : Std.U16) (reg_idx : Std.U8) : RustM Bool := do
+  let i ← lift (reg_idx &&& 15#u8)
+  let i1 ← lift (UScalar.cast .U32 i)
+  let bit ← 1#u16 <<< i1
+  let i2 ← lift (init_mask &&& bit)
+  ok (i2 != 0#u16)
+
+/-- [variant_core::pcc::apply_reg_write]:
+    Source: 'src/pcc.rs', lines 129:0-132:1
+    Visibility: public -/
+def pcc.apply_reg_write
+  (init_mask : Std.U16) (reg_idx : Std.U8) : RustM Std.U16 := do
+  let i ← lift (reg_idx &&& 15#u8)
+  let i1 ← lift (UScalar.cast .U32 i)
+  let bit ← 1#u16 <<< i1
+  ok (init_mask ||| bit)
+
+/-- [variant_core::pcc::merge_reg_init_masks]:
+    Source: 'src/pcc.rs', lines 136:0-138:1
+    Visibility: public -/
+def pcc.merge_reg_init_masks
+  (mask_a : Std.U16) (mask_b : Std.U16) : RustM Std.U16 := do
+  ok (mask_a &&& mask_b)
+
+/-- [variant_core::pcc::check_data_region_access]:
+    Source: 'src/pcc.rs', lines 144:0-155:1
+    Visibility: public -/
+def pcc.check_data_region_access
+  (state : pcc.RegionState) (domain : pcc.RegionDomain) (region_size : Std.U64)
+  (off_hi : Std.U64) (access_bytes : Std.U64) :
+  RustM Bool
+  := do
+  let b ←
+    match state with
+    | pcc.RegionState.Unallocated => ok false
+    | pcc.RegionState.Live => ok true
+    | pcc.RegionState.Freed => ok false
+  if b
+  then
+    let b1 ←
+      match domain with
+      | pcc.RegionDomain.Data => ok true
+      | pcc.RegionDomain.Code => ok false
+      | pcc.RegionDomain.VmCtx => ok false
+      | pcc.RegionDomain.Stack => ok false
+    if b1
+    then
+      if access_bytes <= region_size
+      then let i ← region_size - access_bytes
+           ok (off_hi <= i)
+      else ok false
+    else ok false
+  else ok false
+
+/-- [variant_core::pcc::check_region_free]:
+    Source: 'src/pcc.rs', lines 160:0-172:1
+    Visibility: public -/
+def pcc.check_region_free
+  (state : pcc.RegionState) (domain : pcc.RegionDomain) (alloc_size : Std.U64)
+  (free_off : Std.U64) (free_size : Std.U64) :
+  RustM Bool
+  := do
+  let b ←
+    match state with
+    | pcc.RegionState.Unallocated => ok false
+    | pcc.RegionState.Live => ok true
+    | pcc.RegionState.Freed => ok false
+  if b
+  then
+    let b1 ←
+      match domain with
+      | pcc.RegionDomain.Data => ok true
+      | pcc.RegionDomain.Code => ok false
+      | pcc.RegionDomain.VmCtx => ok false
+      | pcc.RegionDomain.Stack => ok false
+    if b1
+    then
+      if alloc_size > 0#u64
+      then if free_off = 0#u64
+           then ok (free_size = alloc_size)
+           else ok false
+      else ok false
+    else ok false
+  else ok false
+
+/-- [variant_core::pcc::apply_region_free]:
+    Source: 'src/pcc.rs', lines 176:0-178:1
+    Visibility: public -/
+def pcc.apply_region_free : RustM pcc.RegionState := do
+  ok pcc.RegionState.Freed
+
+/-- [variant_core::pcc::check_ranking_decrease]:
+    Source: 'src/pcc.rs', lines 183:0-185:1
+    Visibility: public -/
+def pcc.check_ranking_decrease
+  (prev_rank : Std.U64) (next_rank : Std.U64) : RustM Bool := do
+  if prev_rank > 0#u64
+  then ok (next_rank < prev_rank)
+  else ok false
 
 /-- [variant_core::semantics::eval_jump_target]:
     Source: 'src/semantics.rs', lines 8:0-10:1

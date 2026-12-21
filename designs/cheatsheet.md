@@ -1,6 +1,6 @@
 # Variant Language Quick Cheat Sheet
 
-Full specification: [designs/language-spec.md](file:///home/ubuntu/dev/variant/designs/language-spec.md) | Benchmarks: [bench/README.md](file:///home/ubuntu/dev/variant/bench/README.md)
+Full specification: [designs/language-spec.md](file:///home/ubuntu/dev/variant/designs/language-spec.md) | PCC Verification: [designs/pcc-verification.md](file:///home/ubuntu/dev/variant/designs/pcc-verification.md) | Benchmarks: [bench/README.md](file:///home/ubuntu/dev/variant/bench/README.md)
 
 ---
 
@@ -111,6 +111,9 @@ Stack signature: `( a b dst len_or_dims # <op> V )` (or shorthand macros from [f
   - `\word name ( body... )` — allocates an unused IVT opcode (`0x80..0xFE`), emits a position-independent `k` hook installer (auto-upgrading bodies `> 127`B via `G {{rel64}}`), and binds `name` to that 1-byte call.
   - `\proc name ( body... )` — zero-IVT-slot procedure of unlimited count and body size, invoked via 9-byte `Z {{rel64}}` (compiled by JIT to `fast_blocks` inline / 1-insn `call rel32`).
   - `\meta_run ( ... )` / `\meta name ( ... )` — execute Variant code at **compile time** inside `meta_vm` (`heap+0` = `here`, `heap+64..` = output buffer) to synthesize/backpatch bytecode (`if`/`else`/`lelse`/`then`, `begin`/`while`/`repeat`, `begin`/`until`, auto-upgrading spans `> 127`B to `G {{rel64}}`).
+- **Proof-Carrying Bytecode (`.vpcc`) Verification Directives** *(emit 0 runtime bytes; see [pcc-verification.md](file:///home/ubuntu/dev/variant/designs/pcc-verification.md))*:
+  - `\unsafe_smc ( body... )` — explicit opt-in contract for dynamic runtime code synthesis / `Data`-memory IVT closure hooks (structured SMC, `forth.var` control flow, inline `# :cnt` counters, and static `\xor` payloads verify automatically).
+  - `\heap_bound(bytes)` / `\step_bound(steps)` — assert strict static upper bounds on total heap + `mmap` bytes and static step count.
 - **Float, Vector & Matrix Heap Directives** *(require `std.var` / `forth.var` / `linalg.var`)*:
   - `\f64(3.14)` / `\f32(3.14)` — push IEEE-754 bits via `L {{...}}`.
   - `\f64vec vx ( 1.0, 2.0, 3.0 )` / `\f64zeros vy ( 3 )` (and `\f32vec` / `\f32zeros`) — 64B-aligned heap vector; auto-binds `vx` (ptr) and `vx_len`.
@@ -168,9 +171,10 @@ j {->install}
 ```bash
 variant                                              # Launch interactive REPL
 variant repl --jit --load examples/linalg.var        # REPL with x86-64 JIT & linalg preloaded
-variant run prog.var --jit [--stack] [--profile] [--dump-jit] [--trace]
-variant asm prog.var -o prog.vbin                    # Assemble .var -> raw 1:1 bytecode
-variant -e '# 40 # 2 # 0 x - - ;' --jit --stack      # Run inline snippet (prints 42)
+variant run prog.var --jit [--stack] [--profile] [--dump-jit] [--trace] [--unchecked]
+variant asm prog.var -o prog.vbin [--unchecked]      # Assemble .var -> prog.vbin + verified sidecar prog.vpcc
+variant check prog.var                               # Prove all 8 safety domains via Z3 (or O(N) check on .vbin)
+variant -e '# 40 # 2 # 0 x - - ;' --jit --stack      # Verify & run inline snippet (prints 42)
 ```
 
 **REPL Slash Commands**:

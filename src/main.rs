@@ -1,23 +1,30 @@
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-use variant::asm::{Assembler, ElemType, assemble_file, assemble_file_with_symbols};
+use variant::asm::{
+    Assembler, ElemType, assemble_file, assemble_file_with_metadata, assemble_file_with_symbols,
+};
 #[cfg(target_arch = "x86_64")]
 use variant::jit::JitEngine;
+use variant::pcc::{
+    VpccReport, assemble_and_prove_file, assemble_and_prove_str, prove_program, verify_vpcc,
+    vpcc_sidecar_path,
+};
 use variant::vm::{HaltReason, PRIM_LIMIT, PRIM_NAMES, PRIM_NOP, PRIM_RET, Vm};
 
 fn usage() {
     eprintln!(
-        "variant — minimal self-modifying viral VM, x86-64 JIT & assembler
+        "variant — minimal self-modifying viral VM, x86-64 JIT, assembler & .vpcc verifier
 
 Usage:
   variant                                            Start interactive REPL
   variant repl [--jit] [--trace] [--load <file>]     Start interactive REPL
-  variant run <file> [--jit] [--profile] [--dump-jit] [--raw] [--trace] [--stack]
-                                                     Assemble (unless .vbin/--raw) and run
-  variant asm <in.var> [-o <out.vbin>]               Assemble .var to raw bytecode
-  variant -e <code> [--jit] [--profile] [--trace] [--stack]
-                                                     Assemble and run inline snippet"
+  variant run <file> [--jit] [--profile] [--dump-jit] [--raw] [--trace] [--stack] [--unchecked]
+                                                     Verify (.vpcc) and run (.var or .vbin)
+  variant asm <in.var> [-o <out.vbin>] [--unchecked] Assemble .var + emit verified .vpcc sidecar
+  variant check <file.var|file.vbin> [--raw]         Verify all 8 safety domains & print report
+  variant -e <code> [--jit] [--profile] [--trace] [--stack] [--unchecked]
+                                                     Verify and run inline snippet"
     );
 }
 
@@ -57,24 +64,21 @@ fn main() {
             run_repl(trace, use_jit, &preload);
         }
         "run" => {
-            if args.len() < 2 {
-                eprintln!("error: run requires a file path");
-                usage();
-                std::process::exit(1);
-            }
-            let file = PathBuf::from(&args[1]);
-            let mut raw = file.extension().and_then(|e| e.to_str()) == Some("vbin");
+            let mut file_opt: Option<PathBuf> = None;
+            let mut raw_flag = false;
             let mut trace = false;
             let mut show_stack = false;
             let mut use_jit = false;
             let mut profile = false;
             let mut dump_jit = false;
-            for flag in &args[2..] {
-                match flag.as_str() {
-                    "--raw" => raw = true,
+            let mut unchecked = false;
+            for arg in &args[1..] {
+                match arg.as_str() {
+                    "--raw" => raw_flag = true,
                     "--trace" => trace = true,
                     "--stack" => show_stack = true,
                     "--jit" => use_jit = true,
+                    "--unchecked" => unchecked = true,
                     "--profile" => {
                         profile = true;
                         use_jit = true;
@@ -84,21 +88,53 @@ fn main() {
                         profile = true;
                         use_jit = true;
                     }
-                    other => {
+                    other if other.starts_with('-') => {
                         eprintln!("error: unknown run option '{}'", other);
                         std::process::exit(1);
                     }
+                    path_s => {
+                        if file_opt.is_some() {
+                            eprintln!("error: unexpected extra argument '{}'", path_s);
+                            std::process::exit(1);
+                        }
+                        file_opt = Some(PathBuf::from(path_s));
+                    }
                 }
             }
+            let Some(file) = file_opt else {
+                eprintln!("error: run requires a file path");
+                usage();
+                std::process::exit(1);
+            };
+            let raw = raw_flag || file.extension().and_then(|e| e.to_str()) == Some("vbin");
             let (mut bytes, symbols) = if raw {
-                match std::fs::read(&file) {
-                    Ok(b) => (b, Vec::new()),
+                let raw_bytes = match std::fs::read(&file) {
+                    Ok(b) => b,
                     Err(e) => {
                         eprintln!("error: failed to read {}: {}", file.display(), e);
                         std::process::exit(1);
                     }
+                };
+                if !unchecked {
+                    let vpcc_path = vpcc_sidecar_path(&file);
+                    let vpcc_bytes = match std::fs::read(&vpcc_path) {
+                        Ok(c) => c,
+                        Err(_) => {
+                            eprintln!(
+                                "pcc error: missing sidecar certificate '{}' for '{}' (assemble with 'variant asm' or pass --unchecked)",
+                                vpcc_path.display(),
+                                file.display()
+                            );
+                            std::process::exit(1);
+                        }
+                    };
+                    if let Err(e) = verify_vpcc(&raw_bytes, &vpcc_bytes) {
+                        eprintln!("{}", e);
+                        std::process::exit(1);
+                    }
                 }
-            } else {
+                (raw_bytes, Vec::new())
+            } else if unchecked {
                 match assemble_file_with_symbols(&file) {
                     Ok(pair) => pair,
                     Err(e) => {
@@ -106,6 +142,19 @@ fn main() {
                         std::process::exit(1);
                     }
                 }
+            } else {
+                let (raw_bytes, meta) = match assemble_file_with_metadata(&file) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        eprintln!("assembly error: {}", e);
+                        std::process::exit(1);
+                    }
+                };
+                if let Err(e) = prove_program(&raw_bytes, &meta) {
+                    eprintln!("{}", e);
+                    std::process::exit(1);
+                }
+                (raw_bytes, meta.symbols)
             };
             // Safety trailing RET so programs that omit ';' halt cleanly instead of sledding.
             bytes.push(b';');
@@ -149,6 +198,7 @@ fn main() {
             }
             let input = PathBuf::from(&args[1]);
             let mut output: Option<PathBuf> = None;
+            let mut unchecked = false;
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
@@ -160,6 +210,7 @@ fn main() {
                         }
                         output = Some(PathBuf::from(&args[i]));
                     }
+                    "--unchecked" => unchecked = true,
                     other => {
                         eprintln!("error: unknown asm option '{}'", other);
                         std::process::exit(1);
@@ -167,26 +218,140 @@ fn main() {
                 }
                 i += 1;
             }
-            let bytes = match assemble_file(&input) {
-                Ok(b) => b,
-                Err(e) => {
-                    eprintln!("assembly error: {}", e);
-                    std::process::exit(1);
-                }
-            };
             let out_path = output.unwrap_or_else(|| input.with_extension("vbin"));
-            if out_path.as_os_str() == "-" {
-                if let Err(e) = io::stdout().write_all(&bytes) {
-                    eprintln!("error writing stdout: {}", e);
-                    std::process::exit(1);
+            if unchecked {
+                let bytes = match assemble_file(&input) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("assembly error: {}", e);
+                        std::process::exit(1);
+                    }
+                };
+                if out_path.as_os_str() == "-" {
+                    if let Err(e) = io::stdout().write_all(&bytes) {
+                        eprintln!("error writing stdout: {}", e);
+                        std::process::exit(1);
+                    }
+                } else {
+                    if let Err(e) = std::fs::write(&out_path, &bytes) {
+                        eprintln!("error writing {}: {}", out_path.display(), e);
+                        std::process::exit(1);
+                    }
+                    eprintln!(
+                        "assembled {} bytes (unchecked) -> {}",
+                        bytes.len(),
+                        out_path.display()
+                    );
                 }
             } else {
-                if let Err(e) = std::fs::write(&out_path, &bytes) {
-                    eprintln!("error writing {}: {}", out_path.display(), e);
-                    std::process::exit(1);
+                let (bytes, meta) = match assemble_file_with_metadata(&input) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        eprintln!("assembly error: {}", e);
+                        std::process::exit(1);
+                    }
+                };
+                let (vpcc_bytes, report) = match prove_program(&bytes, &meta) {
+                    Ok(res) => res,
+                    Err(e) => {
+                        eprintln!("{}", e);
+                        std::process::exit(1);
+                    }
+                };
+                if out_path.as_os_str() == "-" {
+                    if let Err(e) = io::stdout().write_all(&bytes) {
+                        eprintln!("error writing stdout: {}", e);
+                        std::process::exit(1);
+                    }
+                } else {
+                    let vpcc_path = vpcc_sidecar_path(&out_path);
+                    if let Err(e) = std::fs::write(&out_path, &bytes) {
+                        eprintln!("error writing {}: {}", out_path.display(), e);
+                        std::process::exit(1);
+                    }
+                    if let Err(e) = std::fs::write(&vpcc_path, &vpcc_bytes) {
+                        eprintln!("error writing {}: {}", vpcc_path.display(), e);
+                        std::process::exit(1);
+                    }
+                    eprintln!(
+                        "assembled & verified {} bytes -> {} (+ {} B cert -> {}, max_dstack={}, max_rstack={})",
+                        bytes.len(),
+                        out_path.display(),
+                        vpcc_bytes.len(),
+                        vpcc_path.display(),
+                        report.max_dstack,
+                        report.max_rstack
+                    );
                 }
-                eprintln!("assembled {} bytes -> {}", bytes.len(), out_path.display());
             }
+        }
+        "check" => {
+            if args.len() < 2 {
+                eprintln!("error: check requires a .var or .vbin file path");
+                usage();
+                std::process::exit(1);
+            }
+            let file = PathBuf::from(&args[1]);
+            let mut raw = file.extension().and_then(|e| e.to_str()) == Some("vbin");
+            for flag in &args[2..] {
+                match flag.as_str() {
+                    "--raw" => raw = true,
+                    other => {
+                        eprintln!("error: unknown check option '{}'", other);
+                        std::process::exit(1);
+                    }
+                }
+            }
+            let report: VpccReport = if raw {
+                let raw_bytes = match std::fs::read(&file) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("error: failed to read {}: {}", file.display(), e);
+                        std::process::exit(1);
+                    }
+                };
+                let vpcc_path = vpcc_sidecar_path(&file);
+                let vpcc_bytes = match std::fs::read(&vpcc_path) {
+                    Ok(c) => c,
+                    Err(_) => {
+                        eprintln!(
+                            "pcc error: missing sidecar certificate '{}' for '{}'",
+                            vpcc_path.display(),
+                            file.display()
+                        );
+                        std::process::exit(1);
+                    }
+                };
+                match verify_vpcc(&raw_bytes, &vpcc_bytes) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("{}", e);
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                match assemble_and_prove_file(&file) {
+                    Ok((_b, _c, _m, r)) => r,
+                    Err(e) => {
+                        eprintln!("{}", e);
+                        std::process::exit(1);
+                    }
+                }
+            };
+            println!(
+                "VERIFIED {}: code={} B, blocks={}, steps={}, mem_proofs={}, loops={}, max_dstack={}, max_rstack={}, static_heap={} B, max_mmap={} B, unsafe_smc={}",
+                file.display(),
+                report.code_len,
+                report.verified_blocks,
+                report.verified_steps,
+                report.verified_mem_ops,
+                report.verified_loops,
+                report.max_dstack,
+                report.max_rstack,
+                report.static_heap_bytes,
+                report.max_mmap_bytes,
+                report.has_unsafe_smc
+            );
         }
         "-e" | "eval" => {
             if args.len() < 2 {
@@ -199,11 +364,13 @@ fn main() {
             let mut use_jit = false;
             let mut profile = false;
             let mut dump_jit = false;
+            let mut unchecked = false;
             for flag in &args[2..] {
                 match flag.as_str() {
                     "--trace" => trace = true,
                     "--stack" => show_stack = true,
                     "--jit" => use_jit = true,
+                    "--unchecked" => unchecked = true,
                     "--profile" => {
                         profile = true;
                         use_jit = true;
@@ -219,12 +386,22 @@ fn main() {
                     }
                 }
             }
-            let mut asm = Assembler::new();
-            let (mut bytes, symbols) = match asm.assemble_with_symbols(code, None) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    eprintln!("assembly error: {}", e);
-                    std::process::exit(1);
+            let (mut bytes, symbols) = if unchecked {
+                let mut asm = Assembler::new();
+                match asm.assemble_with_symbols(code, None) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        eprintln!("assembly error: {}", e);
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                match assemble_and_prove_str(code, None) {
+                    Ok((b, _c, meta, _rep)) => (b, meta.symbols),
+                    Err(e) => {
+                        eprintln!("{}", e);
+                        std::process::exit(1);
+                    }
                 }
             };
             bytes.push(b';');

@@ -1368,4 +1368,234 @@ theorem eval_u32_zero_ext_idempotent_bounds_spec (val : Std.U64) :
     change (vbv &&& 4294967295#64) &&& 4294967295#64 = vbv &&& 4294967295#64
     bv_decide
 
+/-! ## 15. Proof-Carrying Bytecode (`.vpcc`) Load-Time Checker Kernel Soundness -/
+
+/-- Domain #1 (Stack-height balance): whenever `check_stack_step` succeeds, `pop_count ≤ depth`
+    (zero underflow), `max_depth ≤ 8192`, and `apply_stack_step` produces the exact natural-number
+    depth `depth - pop_count + push_count ≤ max_depth` with zero 64-bit wraparound. -/
+theorem pcc_stack_step_sound (depth pop_count push_count max_depth : Std.U64)
+    (h : pcc.check_stack_step depth pop_count push_count max_depth = ok true) :
+    pop_count.val ≤ depth.val ∧
+    depth.val ≤ max_depth.val ∧
+    max_depth.val ≤ 8192 ∧
+    ∃ next : Std.U64,
+      pcc.apply_stack_step depth pop_count push_count = ok next ∧
+      next.val = depth.val - pop_count.val + push_count.val ∧
+      next.val ≤ max_depth.val := by
+  simp only [pcc.check_stack_step, pcc.PCC_MAX_STACK_DEPTH] at h
+  split at h; swap; · simp at h
+  rename_i hmax
+  split at h; swap; · simp at h
+  rename_i hdm
+  split at h; swap; · simp at h
+  rename_i hpop
+  have hmax_nat : max_depth.val ≤ 8192 := by
+    have h1 : max_depth.val ≤ (8192#u64).val := hmax
+    have h2 : (8192#u64).val = 8192 := by decide
+    omega
+  have hdm_nat : depth.val ≤ max_depth.val := hdm
+  have hpop_nat : pop_count.val ≤ depth.val := hpop
+  rw [u64_sub_ok_of_le depth pop_count hpop_nat, bind_ok] at h
+  have hrem_val : (⟨depth.bv - pop_count.bv⟩ : Std.U64).val = depth.val - pop_count.val := by
+    have hbv : pop_count.bv ≤ depth.bv := by rw [BitVec.le_def]; exact hpop_nat
+    change (depth.bv - pop_count.bv).toNat = depth.val - pop_count.val
+    rw [BitVec.toNat_sub_of_le hbv]
+    rfl
+  have hrem_le : (⟨depth.bv - pop_count.bv⟩ : Std.U64).val ≤ max_depth.val := by omega
+  rw [u64_sub_ok_of_le max_depth ⟨depth.bv - pop_count.bv⟩ hrem_le, bind_ok] at h
+  have hpush_le : push_count ≤ (⟨max_depth.bv - (depth.bv - pop_count.bv)⟩ : Std.U64) :=
+    of_decide_eq_true (by simpa using h)
+  have hcap_val : (⟨max_depth.bv - (depth.bv - pop_count.bv)⟩ : Std.U64).val =
+      max_depth.val - (depth.val - pop_count.val) := by
+    have hbv : (depth.bv - pop_count.bv) ≤ max_depth.bv := by
+      rw [BitVec.le_def]
+      exact hrem_le
+    change (max_depth.bv - (depth.bv - pop_count.bv)).toNat = max_depth.val - (depth.val - pop_count.val)
+    rw [BitVec.toNat_sub_of_le hbv]
+    exact congrArg (max_depth.val - ·) hrem_val
+  have hpush_nat : push_count.val ≤ max_depth.val - (depth.val - pop_count.val) := by
+    have h1 : push_count.val ≤ (⟨max_depth.bv - (depth.bv - pop_count.bv)⟩ : Std.U64).val := hpush_le
+    omega
+  have hpc_bv : push_count.bv.toNat = push_count.val := rfl
+  refine ⟨hpop_nat, hdm_nat, hmax_nat, ⟨(depth.bv - pop_count.bv) + push_count.bv⟩, ?_, ?_, ?_⟩
+  · simp [pcc.apply_stack_step, wrapping_sub_u64_eq, wrapping_add_u64_eq]
+  · change ((depth.bv - pop_count.bv) + push_count.bv).toNat = depth.val - pop_count.val + push_count.val
+    rw [BitVec.toNat_add]
+    have heq : (depth.bv - pop_count.bv).toNat = depth.val - pop_count.val := hrem_val
+    rw [heq, hpc_bv]
+    exact Nat.mod_eq_of_lt (by omega)
+  · change ((depth.bv - pop_count.bv) + push_count.bv).toNat ≤ max_depth.val
+    rw [BitVec.toNat_add]
+    have heq : (depth.bv - pop_count.bv).toNat = depth.val - pop_count.val := hrem_val
+    rw [heq, hpc_bv, Nat.mod_eq_of_lt (by omega)]
+    omega
+
+/-- Domain #2 (Value-representation / tag safety): `Uninit` is rejected under every expected
+    tag, and `F32Bits`, `F64Bits`, `DataPtr`, and `CodePtr` cannot masquerade as one another. -/
+theorem pcc_val_tag_separation_sound (expected : pcc.ValTag) :
+    pcc.val_tag_compat .Uninit expected = ok false ∧
+    pcc.val_tag_compat .F32Bits .F64Bits = ok false ∧
+    pcc.val_tag_compat .F64Bits .F32Bits = ok false ∧
+    pcc.val_tag_compat .DataPtr .CodePtr = ok false ∧
+    pcc.val_tag_compat .CodePtr .DataPtr = ok false ∧
+    pcc.val_tag_compat .Int64 .DataPtr = ok false ∧
+    pcc.val_tag_compat .Int64 .BoolMask = ok false := by
+  refine ⟨?_, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  cases expected <;> simp [pcc.val_tag_compat]
+
+/-- Domain #3 (Control-flow well-formedness): jump target validation succeeds iff the target
+    lands on a decoded instruction boundary strictly within `[0, code_len)`. -/
+theorem pcc_jump_target_valid_sound (target_pc code_len : Std.U64) (is_insn_boundary : Bool) :
+    pcc.check_jump_target_valid target_pc code_len is_insn_boundary = ok true ↔
+      (is_insn_boundary = true ∧ target_pc.val < code_len.val) := by
+  unfold pcc.check_jump_target_valid
+  cases is_insn_boundary
+  · simp
+  · constructor
+    · intro h
+      have hlt : target_pc < code_len := of_decide_eq_true (by simpa using h)
+      exact ⟨rfl, hlt⟩
+    · rintro ⟨_, hlt⟩
+      have hlt' : target_pc < code_len := hlt
+      simpa using decide_eq_true hlt'
+
+private theorem u16_shl_masked_ok (reg_idx : Std.U8) :
+    1#u16 <<< (UScalar.cast .U32 (reg_idx &&& 15#u8)) =
+      ok (⟨1#16 <<< (reg_idx.bv &&& 15#8).toNat⟩ : Std.U16) := by
+  cases reg_idx with | mk rbv =>
+  dsimp only [UScalarTy.numBits] at rbv
+  simp only [HShiftLeft.hShiftLeft, UScalar.shiftLeft_UScalar, UScalar.shiftLeft]
+  have hlt : (UScalar.cast .U32 ((⟨rbv⟩ : Std.U8) &&& 15#u8)).val < UScalarTy.U16.numBits := by
+    change ((rbv &&& 15#8).zeroExtend 32).toNat < 16
+    have hbv : (rbv &&& 15#8).zeroExtend 32 < 16#32 := by bv_decide
+    rw [BitVec.lt_def] at hbv
+    exact hbv
+  simp only [hlt, ↓reduceIte]
+  apply congrArg ok
+  apply uscalar_ext
+  change 1#16 <<< ((rbv &&& 15#8).zeroExtend 32).toNat = 1#16 <<< (rbv &&& 15#8).toNat
+  rw [toNat_zeroExtend_u8_32]
+
+/-- Domain #3 (Initialized registers before use): writing `reg_idx` guarantees subsequent reads
+    of `reg_idx` pass `check_reg_init_read`, and CFG join (`merge_reg_init_masks`) passes iff
+    the register is initialized on BOTH incoming branches. -/
+theorem pcc_reg_init_read_after_write_and_merge_sound
+    (init_mask mask_a mask_b : Std.U16) (reg_idx : Std.U8) :
+    (do
+      let m' ← pcc.apply_reg_write init_mask reg_idx
+      pcc.check_reg_init_read m' reg_idx) = ok true ∧
+    ((do
+      let m ← pcc.merge_reg_init_masks mask_a mask_b
+      pcc.check_reg_init_read m reg_idx) = ok true ↔
+      (pcc.check_reg_init_read mask_a reg_idx = ok true ∧
+       pcc.check_reg_init_read mask_b reg_idx = ok true)) := by
+  have hshl := u16_shl_masked_ok reg_idx
+  cases init_mask with | mk mbv =>
+  cases mask_a with | mk abv =>
+  cases mask_b with | mk bbv =>
+  cases reg_idx with | mk rbv =>
+  dsimp only [UScalarTy.numBits] at mbv abv bbv rbv
+  simp only [pcc.apply_reg_write, pcc.check_reg_init_read, pcc.merge_reg_init_masks,
+    lift, hshl, bind_ok]
+  have uscalar_and_bv : ∀ x y : BitVec 16,
+      ((⟨x⟩ : Std.U16) &&& (⟨y⟩ : Std.U16)) = (⟨x &&& y⟩ : Std.U16) := by
+    intro x y; rfl
+  have uscalar_or_bv : ∀ x y : BitVec 16,
+      ((⟨x⟩ : Std.U16) ||| (⟨y⟩ : Std.U16)) = (⟨x ||| y⟩ : Std.U16) := by
+    intro x y; rfl
+  have uscalar_bne_zero : ∀ x : BitVec 16,
+      (((⟨x⟩ : Std.U16) != 0#u16) = true) ↔ ((x != 0#16) = true) := by
+    intro x
+    simp only [bne_iff_ne]
+    constructor
+    · intro h hc; apply h; subst hc; rfl
+    · intro h hc; apply h; exact congrArg UScalar.bv hc
+  have hshift_bv : 1#16 <<< (rbv &&& 15#8).toNat = 1#16 <<< (rbv &&& 15#8) := by
+    rw [← BitVec.shiftLeft_eq']
+  simp only [ok.injEq, uscalar_and_bv, uscalar_or_bv, uscalar_bne_zero, hshift_bv]
+  constructor
+  · bv_decide
+  · bv_decide
+
+/-- Domains #4, #5, #6, #7 (Local layout, slice bounds, no-wrap arithmetic, live Data domain):
+    whenever `check_data_region_access` returns `true`, the region is `Live`, belongs strictly
+    to `RegionDomain.Data`, and `off_hi + access_bytes ≤ region_size < 2^64` (zero wraparound). -/
+theorem pcc_data_region_access_sound
+    (state : pcc.RegionState) (domain : pcc.RegionDomain)
+    (region_size off_hi access_bytes : Std.U64)
+    (h : pcc.check_data_region_access state domain region_size off_hi access_bytes = ok true) :
+    state = .Live ∧
+    domain = .Data ∧
+    off_hi.val + access_bytes.val ≤ region_size.val ∧
+    off_hi.val + access_bytes.val < 2 ^ 64 := by
+  unfold pcc.check_data_region_access at h
+  cases state <;> simp only [bind_ok, ↓reduceIte, ok.injEq, Bool.false_eq_true] at h
+  cases domain <;> simp only [bind_ok, ↓reduceIte, ok.injEq, Bool.false_eq_true] at h
+  split at h; swap; · simp at h
+  rename_i hab
+  have hab_nat : access_bytes.val ≤ region_size.val := hab
+  rw [u64_sub_ok_of_le region_size access_bytes hab_nat, bind_ok] at h
+  have hoff : off_hi ≤ (⟨region_size.bv - access_bytes.bv⟩ : Std.U64) :=
+    of_decide_eq_true (by simpa using h)
+  have hsub_val : (⟨region_size.bv - access_bytes.bv⟩ : Std.U64).val =
+      region_size.val - access_bytes.val := by
+    have hbv : access_bytes.bv ≤ region_size.bv := by rw [BitVec.le_def]; exact hab_nat
+    change (region_size.bv - access_bytes.bv).toNat = region_size.val - access_bytes.val
+    rw [BitVec.toNat_sub_of_le hbv]
+    rfl
+  have hoff_nat : off_hi.val ≤ region_size.val - access_bytes.val := by
+    have h1 : off_hi.val ≤ (⟨region_size.bv - access_bytes.bv⟩ : Std.U64).val := hoff
+    omega
+  have hrs_lt : region_size.val < 2 ^ 64 := region_size.bv.isLt
+  exact ⟨rfl, rfl, by omega, by omega⟩
+
+/-- Domain #7 (Linear region `munmap` / `# 4 ~` safety):
+    `check_region_free` requires a `Live` `Data` region freed at exact base offset `0` with
+    `free_size = alloc_size > 0`, and once transitioned via `apply_region_free`, BOTH subsequent
+    memory accesses (`UAF`) AND subsequent `free` calls (`double-free`) are unconditionally rejected. -/
+theorem pcc_region_free_prevents_uaf_and_double_free_sound
+    (state : pcc.RegionState) (domain : pcc.RegionDomain)
+    (alloc_size free_off free_size : Std.U64)
+    (h : pcc.check_region_free state domain alloc_size free_off free_size = ok true) :
+    state = .Live ∧
+    domain = .Data ∧
+    0 < alloc_size.val ∧
+    free_off.val = 0 ∧
+    free_size = alloc_size ∧
+    (∀ (d : pcc.RegionDomain) (sz off bytes : Std.U64),
+      (do
+        let freed ← pcc.apply_region_free
+        pcc.check_data_region_access freed d sz off bytes) = ok false) ∧
+    (∀ (d : pcc.RegionDomain) (sz foff fsz : Std.U64),
+      (do
+        let freed ← pcc.apply_region_free
+        pcc.check_region_free freed d sz foff fsz) = ok false) := by
+  unfold pcc.check_region_free at h
+  cases state <;> simp only [bind_ok, ↓reduceIte, ok.injEq, Bool.false_eq_true] at h
+  cases domain <;> simp only [bind_ok, ↓reduceIte, ok.injEq, Bool.false_eq_true] at h
+  split at h; swap; · simp at h
+  rename_i hpos
+  split at h; swap; · simp at h
+  rename_i hoff0
+  have hfsz : free_size = alloc_size := of_decide_eq_true (by simpa using h)
+  have hpos_nat : 0 < alloc_size.val := hpos
+  have hoff_nat : free_off.val = 0 := by rw [hoff0]; rfl
+  refine ⟨rfl, rfl, hpos_nat, hoff_nat, hfsz, ?_, ?_⟩
+  · intro d sz off bytes
+    simp [pcc.apply_region_free, pcc.check_data_region_access]
+  · intro d sz foff fsz
+    simp [pcc.apply_region_free, pcc.check_region_free]
+
+/-- Domain #8 (Termination ranking step): `check_ranking_decrease` holds iff `next_rank < prev_rank`
+    in the well-founded natural-number order `(Nat, <)`. -/
+theorem pcc_ranking_decrease_well_founded_sound (prev_rank next_rank : Std.U64) :
+    pcc.check_ranking_decrease prev_rank next_rank = ok true ↔ next_rank.val < prev_rank.val := by
+  unfold pcc.check_ranking_decrease
+  by_cases hgt : prev_rank > 0#u64
+  · simp only [hgt, ↓reduceIte, ok.injEq, decide_eq_true_eq]
+    rfl
+  · simp only [hgt, ↓reduceIte, ok.injEq, Bool.false_eq_true, false_iff]
+    have hle : prev_rank.val ≤ 0 := Nat.le_of_not_lt hgt
+    omega
+
 end VariantCore.Verification

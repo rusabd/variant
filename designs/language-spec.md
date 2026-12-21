@@ -337,9 +337,10 @@ bench/
 
 - **CLI commands**:
   - `variant` / `variant repl [--jit] [--trace] [--load <file>]`
-  - `variant run <file> [--jit] [--profile] [--dump-jit] [--raw] [--trace] [--stack]`
-  - `variant asm <in.var> [-o <out.vbin>]`
-  - `variant -e <code> [--jit] [--profile] [--trace] [--stack]`
+  - `variant run <file> [--jit] [--profile] [--dump-jit] [--raw] [--trace] [--stack] [--unchecked]`
+  - `variant asm <in.var> [-o <out.vbin>] [--unchecked]` *(emits raw `<out.vbin>` + Proof-Carrying Bytecode sidecar `<out.vpcc>`)*
+  - `variant check <file.var|file.vbin> [--raw]` *(verifies all 8 static safety domains and prints resource bounds)*
+  - `variant -e <code> [--jit] [--profile] [--trace] [--stack] [--unchecked]`
 - **REPL commands**: `/stack` (`/s`), `/f64` (`/f`), `/f32`, `/show [name]`, `/vec <addr|name|rN> <len> [f32]`, `/mat <addr|name|rN> <rows> <cols> [f32]`, `/ivt`, `/dict`, `/jit`, `/trace`, `/clear`, `/reset`, `/load <file>`, `/asm <code>`, `/mem <addr> [len]`, `/help` (`/h`), `/quit` (`/q`, `/exit`).
 
 ### Interpreter Performance, Memory Arenas & Coherency Rules
@@ -387,10 +388,14 @@ Activated with `--jit` (or `/jit` in REPL), executing compiled native code from 
 
 ### Verification & Formal Proofs
 
-1. **Formal Verification (`variant-core` → `hax` → Lean 4)**:
-   - Core semantics in `variant-core/src/` are extracted to Lean 4 via `cargo hax into lean` and checked by `lake build` in `variant-core/proofs/lean/`.
-   - **50 `sorry`-free Lean 4 theorems** (`ProofObligations.lean`) prove ALU shift saturation/bounds, 64-bit wrapping `*` commutativity/distributivity & total `/` Euclidean identity (`q * b + r = a` for all `a, b`, `b != 0 -> r < b`), 32-bit `|`/`=` truncation/zero-extension bounds & idempotence, `fast_blocks` 0-arg `TOS`-in-`RBP` ABI soundness, domain-separated zero-guard data stores (`store_data_no_smc_guard`), unified `VmCtx` store-guard soundness, non-aliasing register index bounds/layout/read-after-write/non-interference/fused add-sub equivalence, widened `PRIM_VEC` mode/reduction/transpose/zero-C flags & GEMM dimension packing, `v` overlap copy direction and XOR involution, and semantic equivalence of JIT peephole/unroll rewrites.
-2. **Unit & Integration Tests (`cargo test --workspace`)**:
+1. **Proof-Carrying Bytecode (`.vpcc`) Static Verification (`src/pcc.rs`, [designs/pcc-verification.md](file:///home/ubuntu/dev/variant/designs/pcc-verification.md))**:
+   - Mandatory gate on `variant asm`, `variant run`, `variant check`, and `variant -e` (with `--unchecked` escape hatch), adding **0.0% runtime overhead** and **0 extra bytecode instructions**.
+   - **Assemble-Time Z3 `QF_BV` Prover**: Combines refinement abstract interpretation, linear `mmap` region capabilities (`Live -> Freed`), domain-separated non-aliasing enforcement, structured SMC tracking, and incremental SMT-LIB2 `QF_BV` queries to `z3` across all 8 safety domains (stack-height balance, value-representation/tag safety, control-flow well-formedness & initialized registers/locals, local memory-layout validity, array/matrix slice bounds, arithmetic/overflow safety, alias/lifetime/UAF safety, and termination/time/heap bounds).
+   - **Load-Time $O(N)$ Certificate Verifier (`verify_vpcc`)**: Checks the 128-bit bytecode digest and linearly verifies every block, instruction boundary, stack/register transition, linear region proof, and loop witness in microseconds using the Lean-verified `variant-core::pcc` kernel.
+2. **Formal Verification (`variant-core` → `hax` → Lean 4)**:
+   - Core semantics and `.vpcc` checker predicates in `variant-core/src/` are extracted to Lean 4 via `cargo hax into lean` and checked by `lake build` in `variant-core/proofs/lean/`.
+   - **57 `sorry`-free Lean 4 theorems** (`ProofObligations.lean`) prove `.vpcc` stack-step balance (`pcc_stack_step_sound`), value-tag representation separation (`pcc_val_tag_separation_sound`), instruction-boundary jump validity (`pcc_jump_target_valid_sound`), register initialization & CFG join soundness (`pcc_reg_init_read_after_write_and_merge_sound`), non-wrapping live `Data`-region bounds (`pcc_data_region_access_sound`), linear `munmap` UAF & double-free impossibility (`pcc_region_free_prevents_uaf_and_double_free_sound`), well-founded ranking decrease (`pcc_ranking_decrease_well_founded_sound`), ALU shift saturation/bounds, 64-bit wrapping `*` & total `/` Euclidean identity, 32-bit `|`/`=` truncation/zero-extension bounds, `fast_blocks` `TOS`-in-`RBP` ABI soundness, zero-guard data stores (`store_data_no_smc_guard`), `PRIM_VEC` mode/reduction/transpose/zero-C flags & GEMM dimension packing, `v` overlap copy direction and XOR involution, and JIT peephole/unroll rewrites.
+3. **Unit & Integration Tests (`cargo test --workspace`)**:
    - `variant-core` unit tests (4 tests) and `tests/integration.rs` (40 end-to-end tests) verifying all 32 primitives (`|`/`=` page-exact `PROT_NONE` guard-page safety), non-aliasing registers (`r0..r15`), all `V` vector/matrix/reduction AVX2+FMA modes (including `vsum`/`vmax`/`ssum`/`smax`, inline `f32` JIT AVX2, `ZERO_C`/`TRANS_A`/`TRANS_B` across 1T/16T `f64`/`f32`, single-pass `vexp`/`sexp`/`vrsqrt`/`srsqrt`, JIT-fused `vadd + vrelu`, `n == 1` GEMV, and multi-threaded parity), full-range IEEE-754 scalar conversions (`f32 <-> f64`, `i64 <-> f64`, `u64_to_f64_u01`), unlimited `\proc`, `>127`B auto-upgraded branches (`if`/`lelse`/`while`/`until`), `\include_once`, REPL, metaprogramming, self-modifying `if`, IVT hooking, polymorphic `\xor` payloads, viral closures, raw C FFI, and interpreter-vs-JIT parity.
-3. **Interactive Course Verification (`python3 course/verify.py --solutions`)**:
-   - Verifies all 8 lessons end-to-end across both interpreter and JIT modes.
+4. **Interactive Course Verification (`python3 course/verify.py --solutions`)**:
+   - Verifies all 8 lessons end-to-end (with `.vpcc` verification enabled) across both interpreter and JIT modes.

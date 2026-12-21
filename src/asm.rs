@@ -18,11 +18,57 @@ pub enum ElemType {
 #[derive(Debug, Clone)]
 pub struct HeapArrayInfo {
     pub offset: usize,
+    pub logical_bytes: usize,
     pub cap_bytes: usize,
     pub elem_type: ElemType,
     pub rows: usize,
     pub cols: usize,
     pub is_matrix: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct StaticArrayMeta {
+    pub name: String,
+    pub offset: usize,
+    pub logical_bytes: usize,
+    pub cap_bytes: usize,
+    pub elem_type: ElemType,
+    pub rows: usize,
+    pub cols: usize,
+    pub is_matrix: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct XorSpanMeta {
+    pub start: usize,
+    pub end: usize,
+    pub key: u8,
+    pub plaintext: Vec<u8>,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct UnsafeSmcSpan {
+    pub start: usize,
+    pub end: usize,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AsmMetadata {
+    pub symbols: Vec<(usize, String)>,
+    pub labels: HashMap<String, usize>,
+    pub static_arrays: Vec<StaticArrayMeta>,
+    pub static_heap_end: usize,
+    pub xor_spans: Vec<XorSpanMeta>,
+    pub unsafe_smc_spans: Vec<UnsafeSmcSpan>,
+    pub heap_bound: Option<u64>,
+    pub step_bound: Option<u64>,
+    pub f32_lit_pcs: HashSet<usize>,
+    pub f64_lit_pcs: HashSet<usize>,
+    pub dims_lit_pcs: HashSet<usize>,
+    pub array_init_spans: Vec<(usize, usize)>,
+    pub pc_lines: Vec<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -77,10 +123,8 @@ impl Assembler {
     }
 
     pub fn assemble(&mut self, src: &str, base_dir: Option<&Path>) -> Result<Vec<u8>, String> {
-        self.procs.clear();
-        let mut chunk = ChunkState::new();
-        self.parse_into(src, base_dir, &mut chunk, 0, false, None)?;
-        chunk.finish()
+        let (bytes, _) = self.assemble_with_metadata(src, base_dir)?;
+        Ok(bytes)
     }
 
     pub fn assemble_with_symbols(
@@ -88,6 +132,15 @@ impl Assembler {
         src: &str,
         base_dir: Option<&Path>,
     ) -> Result<(Vec<u8>, Vec<(usize, String)>), String> {
+        let (bytes, meta) = self.assemble_with_metadata(src, base_dir)?;
+        Ok((bytes, meta.symbols))
+    }
+
+    pub fn assemble_with_metadata(
+        &mut self,
+        src: &str,
+        base_dir: Option<&Path>,
+    ) -> Result<(Vec<u8>, AsmMetadata), String> {
         self.procs.clear();
         let mut chunk = ChunkState::new();
         self.parse_into(src, base_dir, &mut chunk, 0, false, None)?;
@@ -100,8 +153,27 @@ impl Assembler {
         syms.extend(chunk.word_symbols.iter().cloned());
         syms.sort_by_key(|(off, _)| *off);
         syms.dedup_by(|a, b| a.0 == b.0);
-        let bytes = chunk.finish()?;
-        Ok((bytes, syms))
+        let mut static_arrays: Vec<StaticArrayMeta> = self
+            .arrays
+            .iter()
+            .map(|(name, info)| StaticArrayMeta {
+                name: name.clone(),
+                offset: info.offset,
+                logical_bytes: info.logical_bytes,
+                cap_bytes: info.cap_bytes,
+                elem_type: info.elem_type,
+                rows: info.rows,
+                cols: info.cols,
+                is_matrix: info.is_matrix,
+            })
+            .collect();
+        static_arrays.sort_by_key(|a| a.offset);
+        let static_heap_end = if self.arrays.is_empty() {
+            0
+        } else {
+            self.next_heap_offset
+        };
+        chunk.finish_with_metadata(syms, static_arrays, static_heap_end)
     }
 
     pub fn assemble_file(&mut self, path: &Path) -> Result<Vec<u8>, String> {
@@ -117,6 +189,15 @@ impl Assembler {
         let src = std::fs::read_to_string(path)
             .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
         self.assemble_with_symbols(&src, path.parent())
+    }
+
+    pub fn assemble_file_with_metadata(
+        &mut self,
+        path: &Path,
+    ) -> Result<(Vec<u8>, AsmMetadata), String> {
+        let src = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
+        self.assemble_with_metadata(&src, path.parent())
     }
 
     pub fn defined_words(&self) -> Vec<(&str, u8)> {
@@ -178,6 +259,7 @@ impl Assembler {
             name.to_string(),
             HeapArrayInfo {
                 offset,
+                logical_bytes: byte_len,
                 cap_bytes,
                 elem_type,
                 rows,
@@ -293,6 +375,7 @@ impl Assembler {
             ));
         }
         chunk.out.resize(new_here, 0);
+        chunk.pc_lines.resize(new_here, line as u32);
         if new_here > 0 {
             unsafe {
                 std::ptr::copy_nonoverlapping(out_ptr, chunk.out.as_mut_ptr(), new_here);
@@ -318,6 +401,7 @@ impl Assembler {
         let mut line = 1usize;
 
         while i < bytes.len() {
+            chunk.cur_line = line as u32;
             let c = bytes[i];
 
             // Whitespace
@@ -772,6 +856,7 @@ impl Assembler {
                         let val: f64 = arg.trim().parse().map_err(|_| {
                             format!("line {}: invalid f64 literal '{}'", dir_line, arg.trim())
                         })?;
+                        chunk.f64_lit_pcs.insert(chunk.out.len());
                         emit_lit_u64_l(chunk, val.to_bits());
                     }
                     "f32" => {
@@ -782,6 +867,7 @@ impl Assembler {
                         let val: f32 = arg.trim().parse().map_err(|_| {
                             format!("line {}: invalid f32 literal '{}'", dir_line, arg.trim())
                         })?;
+                        chunk.f32_lit_pcs.insert(chunk.out.len());
                         emit_lit_u64_l(chunk, val.to_bits() as u64);
                     }
                     "dims" => {
@@ -816,6 +902,7 @@ impl Assembler {
                                 ));
                             }
                         };
+                        chunk.dims_lit_pcs.insert(chunk.out.len());
                         emit_push_u64_compact(chunk, packed);
                     }
                     "f64vec" | "f32vec" => {
@@ -895,6 +982,56 @@ impl Assembler {
                         let off = self.alloc_heap_array(&name, rows * cols * elem_bytes, etype, rows, cols, true);
                         emit_zero_heap_bytes(chunk, off, rows * cols * elem_bytes);
                     }
+                    "unsafe_smc" => {
+                        let dir_line = line;
+                        let (body, next_i, nl) = parse_balanced_body(src, i, line)?;
+                        i = next_i;
+                        line += nl;
+                        let span_start = chunk.out.len();
+                        self.parse_into(&body, base_dir, chunk, depth + 1, false, scope)?;
+                        let span_end = chunk.out.len();
+                        chunk.unsafe_smc_spans.push(UnsafeSmcSpan {
+                            start: span_start,
+                            end: span_end,
+                            line: dir_line,
+                        });
+                    }
+                    "heap_bound" => {
+                        let dir_line = line;
+                        let (arg, next_i, nl) = parse_balanced_body(src, i, line)?;
+                        let val = eval_expr(
+                            &arg,
+                            &chunk.labels,
+                            chunk.out.len(),
+                            scope,
+                            &chunk.scope_locals,
+                        )
+                        .map_err(|e| format!("line {}: in \\heap_bound({}): {}", dir_line, arg, e))?;
+                        if val < 0 {
+                            return Err(format!("line {}: \\heap_bound must be >= 0", dir_line));
+                        }
+                        chunk.heap_bound = Some(val as u64);
+                        i = next_i;
+                        line += nl;
+                    }
+                    "step_bound" => {
+                        let dir_line = line;
+                        let (arg, next_i, nl) = parse_balanced_body(src, i, line)?;
+                        let val = eval_expr(
+                            &arg,
+                            &chunk.labels,
+                            chunk.out.len(),
+                            scope,
+                            &chunk.scope_locals,
+                        )
+                        .map_err(|e| format!("line {}: in \\step_bound({}): {}", dir_line, arg, e))?;
+                        if val <= 0 {
+                            return Err(format!("line {}: \\step_bound must be > 0", dir_line));
+                        }
+                        chunk.step_bound = Some(val as u64);
+                        i = next_i;
+                        line += nl;
+                    }
                     _ => {
                         return Err(format!("line {}: unknown directive '\\{}'", line, dir));
                     }
@@ -957,34 +1094,60 @@ impl Default for Assembler {
 
 struct ChunkState {
     out: Vec<u8>,
+    pc_lines: Vec<u32>,
+    cur_line: u32,
     labels: HashMap<String, usize>,
     word_symbols: Vec<(usize, String)>,
     scope_locals: HashMap<usize, HashSet<String>>,
     fixups: Vec<Fixup>,
     xor_spans: Vec<XorSpan>,
+    unsafe_smc_spans: Vec<UnsafeSmcSpan>,
+    heap_bound: Option<u64>,
+    step_bound: Option<u64>,
+    f32_lit_pcs: HashSet<usize>,
+    f64_lit_pcs: HashSet<usize>,
+    dims_lit_pcs: HashSet<usize>,
+    array_init_spans: Vec<(usize, usize)>,
 }
 
 impl ChunkState {
     fn new() -> Self {
         Self {
             out: Vec::new(),
+            pc_lines: Vec::new(),
+            cur_line: 1,
             labels: HashMap::new(),
             word_symbols: Vec::new(),
             scope_locals: HashMap::new(),
             fixups: Vec::new(),
             xor_spans: Vec::new(),
+            unsafe_smc_spans: Vec::new(),
+            heap_bound: None,
+            step_bound: None,
+            f32_lit_pcs: HashSet::new(),
+            f64_lit_pcs: HashSet::new(),
+            dims_lit_pcs: HashSet::new(),
+            array_init_spans: Vec::new(),
         }
     }
 
     fn emit_byte(&mut self, b: u8) {
         self.out.push(b);
+        self.pc_lines.push(self.cur_line);
     }
 
     fn emit_bytes(&mut self, bs: &[u8]) {
         self.out.extend_from_slice(bs);
+        self.pc_lines
+            .extend(std::iter::repeat(self.cur_line).take(bs.len()));
     }
 
-    fn finish(mut self) -> Result<Vec<u8>, String> {
+    fn finish_with_metadata(
+        mut self,
+        symbols: Vec<(usize, String)>,
+        static_arrays: Vec<StaticArrayMeta>,
+        static_heap_end: usize,
+    ) -> Result<(Vec<u8>, AsmMetadata), String> {
         for f in &self.fixups {
             let val = eval_expr(&f.expr, &self.labels, f.offset, f.scope, &self.scope_locals)
                 .map_err(|e| {
@@ -1009,6 +1172,7 @@ impl ChunkState {
             }
         }
 
+        let mut xor_metas = Vec::with_capacity(self.xor_spans.len());
         for span in &self.xor_spans {
             let key = eval_expr(
                 &span.key_expr,
@@ -1019,12 +1183,35 @@ impl ChunkState {
             )
             .map_err(|e| format!("line {}: in \\xor({}): {}", span.line, span.key_expr, e))?;
             let k = (key & 0xFF) as u8;
+            let plaintext = self.out[span.start..span.end].to_vec();
             for b in &mut self.out[span.start..span.end] {
                 *b ^= k;
             }
+            xor_metas.push(XorSpanMeta {
+                start: span.start,
+                end: span.end,
+                key: k,
+                plaintext,
+                line: span.line,
+            });
         }
 
-        Ok(self.out)
+        let meta = AsmMetadata {
+            symbols,
+            labels: self.labels,
+            static_arrays,
+            static_heap_end,
+            xor_spans: xor_metas,
+            unsafe_smc_spans: self.unsafe_smc_spans,
+            heap_bound: self.heap_bound,
+            step_bound: self.step_bound,
+            f32_lit_pcs: self.f32_lit_pcs,
+            f64_lit_pcs: self.f64_lit_pcs,
+            dims_lit_pcs: self.dims_lit_pcs,
+            array_init_spans: self.array_init_spans,
+            pc_lines: self.pc_lines,
+        };
+        Ok((self.out, meta))
     }
 }
 
@@ -1047,7 +1234,9 @@ fn patch_or_upgrade_body_skip(
         g_hdr[0] = b'G';
         g_hdr[1..9].copy_from_slice(&(body_len as u64).to_le_bytes());
         let old_start = *body_start;
+        let hdr_line = chunk.pc_lines.get(jmp_pos).copied().unwrap_or(chunk.cur_line);
         chunk.out.splice(jmp_pos..old_start, g_hdr);
+        chunk.pc_lines.splice(jmp_pos..old_start, [hdr_line; 9]);
         for off in chunk.labels.values_mut() {
             if *off >= old_start {
                 *off += 7;
@@ -1071,6 +1260,32 @@ fn patch_or_upgrade_body_skip(
                 s.end += 7;
             }
         }
+        for s in &mut chunk.unsafe_smc_spans {
+            if s.start >= old_start {
+                s.start += 7;
+            }
+            if s.end >= old_start {
+                s.end += 7;
+            }
+        }
+        let shift_set = |set: &mut HashSet<usize>| {
+            let moved: HashSet<usize> = set
+                .iter()
+                .map(|&p| if p >= old_start { p + 7 } else { p })
+                .collect();
+            *set = moved;
+        };
+        shift_set(&mut chunk.f32_lit_pcs);
+        shift_set(&mut chunk.f64_lit_pcs);
+        shift_set(&mut chunk.dims_lit_pcs);
+        for (s, e) in &mut chunk.array_init_spans {
+            if *s >= old_start {
+                *s += 7;
+            }
+            if *e >= old_start {
+                *e += 7;
+            }
+        }
         *body_start += 7;
         *body_end += 7;
     }
@@ -1084,6 +1299,19 @@ pub fn assemble_file(path: &Path) -> Result<Vec<u8>, String> {
 pub fn assemble_file_with_symbols(path: &Path) -> Result<(Vec<u8>, Vec<(usize, String)>), String> {
     let mut asm = Assembler::new();
     asm.assemble_file_with_symbols(path)
+}
+
+pub fn assemble_str_with_metadata(
+    src: &str,
+    base_dir: Option<&Path>,
+) -> Result<(Vec<u8>, AsmMetadata), String> {
+    let mut asm = Assembler::new();
+    asm.assemble_with_metadata(src, base_dir)
+}
+
+pub fn assemble_file_with_metadata(path: &Path) -> Result<(Vec<u8>, AsmMetadata), String> {
+    let mut asm = Assembler::new();
+    asm.assemble_file_with_metadata(path)
 }
 
 fn parse_ident_arg(src: &str, mut i: usize, line: usize) -> Result<(String, usize, usize), String> {
@@ -1548,6 +1776,7 @@ fn emit_init_qwords(chunk: &mut ChunkState, off: usize, qwords: &[u64]) {
         emit_zero_heap_bytes(chunk, off, qwords.len() * 8);
         return;
     }
+    let span_start = chunk.out.len();
     emit_push_heap_ptr(chunk, off); // stack: ( base )
     for (idx, &bits) in qwords.iter().enumerate() {
         let byte_off = idx * 8;
@@ -1560,6 +1789,7 @@ fn emit_init_qwords(chunk: &mut ChunkState, off: usize, qwords: &[u64]) {
         chunk.emit_byte(b']'); // ( base )
     }
     chunk.emit_byte(b'p'); // ( )
+    chunk.array_init_spans.push((span_start, chunk.out.len()));
 }
 
 fn emit_init_f64_array(chunk: &mut ChunkState, off: usize, vals: &[f64]) {
@@ -1586,6 +1816,7 @@ fn emit_init_f32_array(chunk: &mut ChunkState, off: usize, vals: &[f32]) {
 /// Emit O(log N) stack-only viral-copy zero-initialization for `byte_len` bytes at `heap + off`.
 /// Uses disjoint `v`-doubling (`8 -> 16 -> 32 -> ...`) with zero registers clobbered.
 fn emit_zero_heap_bytes(chunk: &mut ChunkState, off: usize, byte_len: usize) {
+    let span_start = chunk.out.len();
     let total = ((byte_len.max(8) + 7) / 8) * 8;
     emit_push_heap_ptr(chunk, off); // ( base )
     chunk.emit_bytes(&[b'#', 0, b'o', b']']); // *(u64*)base = 0
@@ -1600,6 +1831,7 @@ fn emit_zero_heap_bytes(chunk: &mut ChunkState, off: usize, byte_len: usize) {
         cur += step;
     }
     chunk.emit_byte(b'p'); // ( )
+    chunk.array_init_spans.push((span_start, chunk.out.len()));
 }
 
 fn strip_line_comments(s: &str) -> String {

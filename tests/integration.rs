@@ -304,6 +304,7 @@ fn cli_asm_and_raw_vbin_execution() {
         .output()
         .expect("run vbin failed");
     let _ = std::fs::remove_file(&tmp_bin);
+    let _ = std::fs::remove_file(tmp_bin.with_extension("vpcc"));
 
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -2640,4 +2641,428 @@ fn test_linalg_ieee754_scalar_conversions_full_range_and_u01_bounds() {
         let got = eval_both(4, d.to_bits()) as i64;
         assert_eq!(got, want, "f64_round_i64({d}) got {got} want {want}");
     }
+}
+
+// ============================================================================
+// Proof-Carrying Bytecode (`.vpcc`) & All 8 Static Safety Domains Tests
+// ============================================================================
+
+fn expect_pcc_err(src: &str, expected_domain_tag: &str) {
+    let res = variant::pcc::assemble_and_prove_str(src, Some(Path::new("examples")));
+    let err = res.expect_err(&format!(
+        "expected PCC rejection [{}], but program verified:\n{}",
+        expected_domain_tag, src
+    ));
+    assert!(
+        err.contains(expected_domain_tag),
+        "expected error containing '{}', got: {}\nsrc:\n{}",
+        expected_domain_tag,
+        err,
+        src
+    );
+}
+
+#[test]
+fn pcc_positive_cli_asm_check_and_tamper_rejection() {
+    let bin = env!("CARGO_BIN_EXE_variant");
+
+    // 1. `variant check` succeeds on safe programs (including polymorphic `\xor` and `\unsafe_smc` contract)
+    for (file, want_unsafe_smc) in [
+        ("examples/fib.var", "unsafe_smc=false"),
+        ("examples/poly.var", "unsafe_smc=false"),
+        ("examples/closure.var", "unsafe_smc=true"),
+        ("examples/calc.var", "unsafe_smc=false"),
+    ] {
+        let out = Command::new(bin)
+            .args(["check", file])
+            .output()
+            .expect("variant check failed to spawn");
+        assert!(
+            out.status.success(),
+            "variant check {} failed:\n{}",
+            file,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("VERIFIED"), "stdout: {}", stdout);
+        assert!(stdout.contains(want_unsafe_smc), "stdout: {}", stdout);
+    }
+
+    // 2. `variant asm` emits 1:1 `.vbin` (zero extra bytes!) + `.vpcc` sidecar, and `variant run` verifies it
+    let raw_expected = assemble_file(Path::new("examples/fib_forth.var")).unwrap();
+    let tmp_vbin = std::env::temp_dir().join("variant_pcc_test_fib.vbin");
+    let tmp_vpcc = tmp_vbin.with_extension("vpcc");
+    let _ = std::fs::remove_file(&tmp_vbin);
+    let _ = std::fs::remove_file(&tmp_vpcc);
+
+    let asm_out = Command::new(bin)
+        .args(["asm", "examples/fib_forth.var", "-o"])
+        .arg(&tmp_vbin)
+        .output()
+        .expect("variant asm failed");
+    assert!(
+        asm_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&asm_out.stderr)
+    );
+    let vbin_bytes = std::fs::read(&tmp_vbin).expect("read .vbin");
+    assert_eq!(
+        vbin_bytes, raw_expected,
+        ".vbin must retain 1:1 zero-overhead Variant bytecode"
+    );
+    assert!(tmp_vpcc.exists(), "expected sidecar .vpcc file");
+
+    let run_ok = Command::new(bin)
+        .arg("run")
+        .arg(&tmp_vbin)
+        .arg("--stack")
+        .output()
+        .expect("variant run .vbin");
+    assert!(run_ok.status.success());
+    assert!(String::from_utf8_lossy(&run_ok.stdout).contains("7540113804746346429"));
+
+    // 3. 1-byte tampered `.vbin` must be rejected by the 128-bit `.vpcc` digest check!
+    let mut tampered = vbin_bytes.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    std::fs::write(&tmp_vbin, &tampered).unwrap();
+    let run_tampered = Command::new(bin)
+        .arg("run")
+        .arg(&tmp_vbin)
+        .output()
+        .expect("variant run tampered");
+    assert!(!run_tampered.status.success(), "tampered .vbin must fail");
+    assert!(
+        String::from_utf8_lossy(&run_tampered.stderr).contains("digest mismatch"),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_tampered.stderr)
+    );
+
+    // 4. Missing `.vpcc` must be rejected by default, and allowed only under explicit `--unchecked`!
+    std::fs::write(&tmp_vbin, &vbin_bytes).unwrap();
+    std::fs::remove_file(&tmp_vpcc).unwrap();
+    let run_missing = Command::new(bin)
+        .arg("run")
+        .arg(&tmp_vbin)
+        .output()
+        .expect("variant run missing .vpcc");
+    assert!(!run_missing.status.success(), "missing .vpcc must fail");
+    assert!(
+        String::from_utf8_lossy(&run_missing.stderr).contains("missing sidecar certificate"),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_missing.stderr)
+    );
+
+    let run_unchecked = Command::new(bin)
+        .args(["run", "--unchecked"])
+        .arg(&tmp_vbin)
+        .arg("--stack")
+        .output()
+        .expect("variant run --unchecked");
+    let _ = std::fs::remove_file(&tmp_vbin);
+    assert!(run_unchecked.status.success());
+    assert!(String::from_utf8_lossy(&run_unchecked.stdout).contains("7540113804746346429"));
+}
+
+#[test]
+fn pcc_rejects_domain1_stack_balance_violations() {
+    // 1. Data stack underflow
+    expect_pcc_err("# 1 - ;", "[stack-balance]");
+
+    // 2. Branch stack-height mismatch (`if` pushes 2 items, `else` pushes 1)
+    expect_pcc_err(
+        r#"
+        \include("forth.var")
+        # 1 # 2 lt if
+            # 10 # 20
+        else
+            # 30
+        then
+        ;
+        "#,
+        "[stack-balance]",
+    );
+
+    // 3. Loop stack-height drift (pushes 1 extra value per iteration)
+    expect_pcc_err(
+        r#"
+        \include("forth.var")
+        # 0 w 0
+        begin
+            r 0 # 5 lt
+        while
+            # 42
+            r 0 # 1 add w 0
+        repeat
+        ;
+        "#,
+        "[stack-balance]",
+    );
+
+    // 4. Unbalanced return stack (`t` without matching `f` before return `;`)
+    expect_pcc_err("# 99 t ;", "[stack-balance]");
+}
+
+#[test]
+fn pcc_rejects_domain2_value_tag_violations() {
+    // 1. Non-BoolMask integer passed to Forth `if`
+    expect_pcc_err(
+        r#"
+        \include("forth.var")
+        # 5 if # 1 then ;
+        "#,
+        "[value-tag]",
+    );
+
+    // 2. Non-BoolMask integer passed to `std.var` `?`
+    expect_pcc_err(
+        r#"
+        \include("std.var")
+        # 7 ? 2 # 1 ;
+        "#,
+        "[value-tag]",
+    );
+
+    // 3. Float width mismatch: passing `\f32vec` (4B elements) to `f64` SIMD `vadd` (8B elements)
+    expect_pcc_err(
+        r#"
+        \include("linalg.var")
+        \f32vec A (1.0 2.0 3.0 4.0)
+        A A A # 4 vadd ;
+        "#,
+        "[value-tag]",
+    );
+
+    // 4. Dereferencing raw integer as DataPtr
+    expect_pcc_err("# 100 [ ;", "[value-tag]");
+}
+
+#[test]
+fn pcc_rejects_domain3_control_flow_and_uninit_locals() {
+    // 1a. Out-of-bounds jump target
+    expect_pcc_err("j 10 ;", "[control-flow]");
+
+    // 1b. Conditional branch target landing in the middle of a multi-byte `# 42` instruction
+    expect_pcc_err(
+        r#"
+        \include("std.var")
+        # 1 # 2 - # 63 > ? 1 # 42 _ ;
+        "#,
+        "[control-flow]",
+    );
+
+    // 2. Reading uninitialized register `r 7` before any write `w 7`
+    expect_pcc_err("r 7 ;", "[uninit-local]");
+
+    // 3. Reading register initialized on only one branch of an `if/else` join
+    expect_pcc_err(
+        r#"
+        \include("forth.var")
+        # 1 # 2 lt if
+            # 10 w 4
+        then
+        r 4 ;
+        "#,
+        "[uninit-local]",
+    );
+}
+
+#[test]
+fn pcc_rejects_domain4_local_memory_layout_collisions() {
+    // 1a. Storing non-f64 integer into a static `\f64vec` array at `heap + 4096`
+    expect_pcc_err(
+        r#"
+        \include("linalg.var")
+        \f64vec V (1.0 2.0 3.0 4.0)
+        # 99 heap L {{4096}} add st64 ;
+        "#,
+        "[local-layout]",
+    );
+
+    // 1b. Raw interior scratch access colliding with static `\f64vec` array `heap + 4096..4160`
+    expect_pcc_err(
+        r#"
+        \include("linalg.var")
+        \f64vec V (1.0 2.0 3.0 4.0)
+        \f64(1.0) heap L {{4100}} add st64 ;
+        "#,
+        "[local-layout]",
+    );
+
+    // 2. Misaligned partial overlap corrupting a typed `F64Bits` local slot at `heap + 64`
+    expect_pcc_err(
+        r#"
+        \include("linalg.var")
+        \f64(3.14) heap # 64 add st64
+        # 0 heap # 68 add st64 ;
+        "#,
+        "[local-layout]",
+    );
+}
+
+#[test]
+fn pcc_rejects_domain5_array_and_slice_bounds() {
+    // 1. Off-by-one read on a 4-element `\f32vec` (`index 4` = bytes `16..20 > 16` logical bytes,
+    //    even though the underlying 64B cache-line allocation has padding!)
+    expect_pcc_err(
+        r#"
+        \include("linalg.var")
+        \f32vec A (1.0 2.0 3.0 4.0)
+        A # 4 f32_get ;
+        "#,
+        "[bounds]",
+    );
+
+    // 2. Classic 8-byte `ld64` over-reading past the end of a 4096-byte dynamic `mmap` buffer (`4092 + 8 > 4096`)
+    expect_pcc_err(
+        r#"
+        \include("forth.var")
+        L {{4096}} # 3 ~ dup L {{4092}} add ld64 drop L {{4096}} # 4 ~ drop ;
+        "#,
+        "[bounds]",
+    );
+}
+
+#[test]
+fn pcc_rejects_domain6_arithmetic_and_overflow_hazards() {
+    // 1. Division/modulo by constant zero
+    expect_pcc_err("# 10 # 0 / ;", "[arithmetic/div-by-zero]");
+
+    // 2. Division by symbolic expression that Z3 `QF_BV` proves is identically zero (`r0 - r0 == 0`)
+    expect_pcc_err(
+        r#"
+        \include("forth.var")
+        # 7 w 0
+        # 100 r 0 r 0 sub udiv ;
+        "#,
+        "[arithmetic/div-by-zero]",
+    );
+
+    // 3. Invalid shift count `>= 64`
+    expect_pcc_err(
+        r#"
+        \include("forth.var")
+        # 1 # 64 shl ;
+        "#,
+        "[arithmetic/shift-overflow]",
+    );
+}
+
+#[test]
+fn pcc_rejects_domain7_alias_lifetime_uaf_and_uncontracted_smc() {
+    // 1. Use-after-free (`ld8` after `# 4 ~` `munmap`)
+    expect_pcc_err(
+        r#"
+        \include("forth.var")
+        # 64 # 3 ~ dup # 64 # 4 ~ drop ld8 ;
+        "#,
+        "[lifetime/uaf]",
+    );
+
+    // 2. Double-free (`# 4 ~` twice on same region)
+    expect_pcc_err(
+        r#"
+        \include("forth.var")
+        # 64 # 3 ~ dup # 64 # 4 ~ drop # 64 # 4 ~ drop ;
+        "#,
+        "[lifetime/double-free]",
+    );
+
+    // 3. Mismatched `munmap` byte length (`alloc(64)` freed with `32`)
+    expect_pcc_err(
+        r#"
+        \include("forth.var")
+        # 64 # 3 ~ # 32 # 4 ~ drop ;
+        "#,
+        "[lifetime/free]",
+    );
+
+    // 4. Attempting to `munmap` `StaticHeap`
+    expect_pcc_err(
+        r#"
+        \include("forth.var")
+        heap # 64 # 4 ~ drop ;
+        "#,
+        "[lifetime/free]",
+    );
+
+    // 5. Block write (`v`) into `Code` domain (`$`) violating Domain-Separated Non-Aliasing
+    expect_pcc_err("$ $ # 1 # 0 v ;", "[alias/domain]");
+
+    // 6. GEMM output `C` aliasing input matrix `A` (`C == A` causes corrupt numerical accumulation)
+    expect_pcc_err(
+        r#"
+        \include("linalg.var")
+        \f64mat M (1.0 2.0 ; 3.0 4.0)
+        \f64mat B (1.0 0.0 ; 0.0 1.0)
+        M B M # 2 # 2 # 2 dgemm_mnk ;
+        "#,
+        "[alias/vec]",
+    );
+
+    // 7. Dynamic heap code execution (`k` hooking `DataPtr` in `heap`) without `\unsafe_smc` contract
+    expect_pcc_err(
+        r#"
+        \include("std.var")
+        % # 40 + [ # 'C' k ;
+        "#,
+        "[alias/smc]",
+    );
+}
+
+#[test]
+fn pcc_rejects_domain8_nontermination_and_heap_bounds() {
+    // 1. Unconditional infinite backward jump
+    expect_pcc_err(":inf j {inf - ($ + 1)} ;", "[termination]");
+
+    // 2. Stationary `while` loop (`r0` never modified inside body)
+    expect_pcc_err(
+        r#"
+        \include("forth.var")
+        # 0 w 0
+        begin
+            r 0 # 10 lt
+        while
+            # 1 drop
+        repeat
+        ;
+        "#,
+        "[termination]",
+    );
+
+    // 3. Unbounded direct recursion with no base-case exit
+    expect_pcc_err(
+        r#"
+        \include("forth.var")
+        \word boom ( boom )
+        boom ;
+        "#,
+        "[termination]",
+    );
+
+    // 4. Dynamic `mmap` allocation leaked inside a loop without matching `munmap`
+    expect_pcc_err(
+        r#"
+        \include("forth.var")
+        # 0 w 0
+        begin
+            r 0 # 4 lt
+        while
+            # 64 # 3 ~ drop
+            r 0 # 1 add w 0
+        repeat
+        ;
+        "#,
+        "[lifetime/heap-bound]",
+    );
+
+    // 5. Declared `\heap_bound(1024)` exceeded by `4096`-byte allocation
+    expect_pcc_err(
+        r#"
+        \include("forth.var")
+        \heap_bound(1024)
+        L {{4096}} # 3 ~ L {{4096}} # 4 ~ drop ;
+        "#,
+        "[heap-bound]",
+    );
 }

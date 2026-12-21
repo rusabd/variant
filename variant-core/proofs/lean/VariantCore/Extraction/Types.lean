@@ -52,6 +52,45 @@ inductive guard.BlockExitKind where
 | TerminalUnderflow : guard.BlockExitKind
 | TrampolineResume : guard.BlockExitKind
 
+/-- [variant_core::pcc::ValTag]
+    Source: 'src/pcc.rs', lines 13:0-42:1
+    Visibility: public -/
+@[discriminant isize]
+inductive pcc.ValTag where
+| Uninit : pcc.ValTag
+| AnyBits : pcc.ValTag
+| BoolMask : pcc.ValTag
+| U8 : pcc.ValTag
+| U32 : pcc.ValTag
+| Int64 : pcc.ValTag
+| F32Bits : pcc.ValTag
+| F64Bits : pcc.ValTag
+| DataPtr : pcc.ValTag
+| CodePtr : pcc.ValTag
+| CtxPtr : pcc.ValTag
+| PackedDims : pcc.ValTag
+| FfiHandle : pcc.ValTag
+| FfiFnPtr : pcc.ValTag
+
+/-- [variant_core::pcc::RegionState]
+    Source: 'src/pcc.rs', lines 47:0-51:1
+    Visibility: public -/
+@[discriminant isize]
+inductive pcc.RegionState where
+| Unallocated : pcc.RegionState
+| Live : pcc.RegionState
+| Freed : pcc.RegionState
+
+/-- [variant_core::pcc::RegionDomain]
+    Source: 'src/pcc.rs', lines 56:0-61:1
+    Visibility: public -/
+@[discriminant isize]
+inductive pcc.RegionDomain where
+| Data : pcc.RegionDomain
+| Code : pcc.RegionDomain
+| VmCtx : pcc.RegionDomain
+| Stack : pcc.RegionDomain
+
 /-- [variant_core::semantics::StackOp]
     Source: 'src/semantics.rs', lines 45:0-55:1
     Visibility: public -/

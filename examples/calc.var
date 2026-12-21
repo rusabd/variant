@@ -307,10 +307,11 @@
   r 10 r 14 add w 13
 )
 
-// Entry point: stream lines from stdin (fd = 0) until EOF
+// Entry point: stream lines from stdin (fd = 0) until EOF (64 KiB line buffer cap)
 heap L {{256}} add w 10
 r 10 w 13
 begin
+  r 13 heap L {{65536}} add lt not if # 1 # 0 ~ then
   # 0 r 13 L {{4096}} # 1 ~ w 14
   r 14 # 0 gt
 while
