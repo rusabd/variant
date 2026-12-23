@@ -405,6 +405,32 @@
   then
 )
 
+// Prefills one batch chunk (`bs <= 32`) starting at `bpe_out_ids[c7]`, returns `1` if prefill complete, `0` otherwise
+\proc cli_prefill_chunk (
+  c6_get c7_get sub c9_set // rem_tok
+  mp ld64 # 1 sub cp # 32 add ld64 sub c0_set // rem_ctx
+  c0_get c9_get lt if c0_get c9_set then
+  c9_get # 32 gt if # 32 c9_set then
+  c9_get # 0 gt if
+    // Copy `c9` token IDs into `batch_ids` (`mp[448]`)
+    # 0 c1_set
+    begin c1_get c9_get lt while
+      bpe_out_ids c7_get c1_get add L {{16383}} and # 3 shl add ld64
+      mp L {{448}} add ld64 c1_get # 31 and # 3 shl add st64
+      c1_get # 1 add c1_set
+    repeat
+    cp # 32 add ld64
+    c9_get
+    c7_get c9_get add c6_get eq64  cp # 32 add ld64 c9_get add mp ld64 # 1 sub ge  or  # 1 and
+    qwen35_forward_batch
+    cp # 32 add ld64 c9_get add cp # 32 add st64
+    c7_get c9_get add c7_set
+    c7_get c6_get lt cp # 32 add ld64 mp ld64 # 1 sub lt and if # 0 else # 1 then
+  lelse
+    # 1
+  then
+)
+
 // `( line_len -- )` : runs one ChatML turn using `line_buf[0..line_len]`, preserving multi-turn state
 \proc cli_run_turn (
   c5_set
@@ -423,18 +449,16 @@
   // Encode incremental turn tokens
   bpe_in_len bpe_qwen_encode c6_set // n_prefill
 
-  // Prefill incremental tokens (branchless `need_logits = (i+1 == n_prefill) & 1`)
+  // Batched prefill (`bs <= 32` tokens per 64-layer weight sweep!)
   clock_ms c8_set
   # 0 c7_set // i = 0..n_prefill
-  begin c7_get c6_get lt while
-    cp # 32 add ld64 mp ld64 # 1 sub lt if
-      bpe_out_ids c7_get L {{16383}} and # 3 shl add ld64
-      cp # 32 add ld64
-      c7_get # 1 add c6_get eq64 # 1 and
-      qwen35_forward_token
-      cp # 32 add ld64 # 1 add cp # 32 add st64
+  # 0 cp L {{184}} add st64
+  begin cp L {{184}} add ld64 L {{16384}} lt while
+    cli_prefill_chunk # 0 eq64 if
+      cp L {{184}} add ld64 # 1 add cp L {{184}} add st64
+    else
+      L {{16384}} cp L {{184}} add st64
     then
-    c7_get # 1 add c7_set
   repeat
   clock_ms c8_get sub cp L {{176}} add st64 // prefill_ms
 

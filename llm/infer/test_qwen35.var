@@ -1,6 +1,8 @@
 \include_once("bpe_qwen.var")
 \include_once("sampler.var")
 
+\proc tp ( hp L {{2560}} add )
+
 S {p1e - p1s} :p1s "llm/infer/models/Qwen3.5-0.8B-Q4_K_M.gguf\0" :p1e drop gguf_load
 bpe_qwen_init
 L {{2048}} qwen35_init
@@ -9,43 +11,43 @@ sampler_init
 // Encode exact ChatML prompt (matching llama-completion reference)
 bpe_in_reset
 S {pr1e - pr1s} :pr1s "<|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n\n" :pr1e bpe_in_append
-bpe_in_len bpe_qwen_encode mp L {{456}} add st64 // n_prompt
+bpe_in_len bpe_qwen_encode tp # 56 add st64 // n_prompt
 
-S {m0e - m0s} :m0s "[qwen35] prompt_toks=" :m0e print_str mp L {{456}} add ld64 print_i64 print_nl
+S {m0e - m0s} :m0s "[qwen35] prompt_toks=" :m0e print_str tp # 56 add ld64 print_i64 print_nl
 
 // Prefill all prompt tokens (compute logits only on the last prompt token!)
-clock_ms mp L {{416}} add st64
-# 0 mp L {{408}} add st64 // pos = 0
-begin mp L {{408}} add ld64 mp L {{456}} add ld64 lt while
-  bpe_out_ids mp L {{408}} add ld64 L {{16383}} and # 3 shl add ld64
-  mp L {{408}} add ld64
-  dup # 1 add mp L {{456}} add ld64 eq64 if # 1 else # 0 then
+clock_ms tp # 16 add st64
+# 0 tp # 8 add st64 // pos = 0
+begin tp # 8 add ld64 tp # 56 add ld64 lt while
+  bpe_out_ids tp # 8 add ld64 L {{16383}} and # 3 shl add ld64
+  tp # 8 add ld64
+  dup # 1 add tp # 56 add ld64 eq64 if # 1 else # 0 then
   qwen35_forward_token
-  mp L {{408}} add ld64 # 1 add mp L {{408}} add st64
+  tp # 8 add ld64 # 1 add tp # 8 add st64
 repeat
-clock_ms mp L {{416}} add ld64 sub mp L {{424}} add st64
+clock_ms tp # 16 add ld64 sub tp # 24 add st64
 
 // Decode 48 tokens greedily, printing token IDs & decoded text
-clock_ms mp L {{416}} add st64
+clock_ms tp # 16 add st64
 S {o1e - o1s} :o1s "[out] " :o1e print_str
-# 0 mp L {{432}} add st64 // gen = 0
-begin mp L {{432}} add ld64 # 48 lt while
-  sample_argmax dup mp L {{440}} add st64
+# 0 tp # 32 add st64 // gen = 0
+begin tp # 32 add ld64 # 48 lt while
+  sample_argmax dup tp # 40 add st64
   dup gp L {{176}} add ld64 eq64 if
-    drop # 48 mp L {{432}} add st64
+    drop # 48 tp # 32 add st64
   lelse
     bpe_qwen_decode_print
-    mp L {{440}} add ld64
-    mp L {{408}} add ld64
+    tp # 40 add ld64
+    tp # 8 add ld64
     # 1 qwen35_forward_token
-    mp L {{408}} add ld64 # 1 add mp L {{408}} add st64
-    mp L {{432}} add ld64 # 1 add mp L {{432}} add st64
+    tp # 8 add ld64 # 1 add tp # 8 add st64
+    tp # 32 add ld64 # 1 add tp # 32 add st64
   then
 repeat
-clock_ms mp L {{416}} add ld64 sub mp L {{448}} add st64
+clock_ms tp # 16 add ld64 sub tp # 48 add st64
 
 print_nl
-S {s1e - s1s} :s1s "[stats] prefill_ms=" :s1e print_str mp L {{424}} add ld64 print_i64
-S {s2e - s2s} :s2s " decode_ms=" :s2e print_str mp L {{448}} add ld64 print_i64
+S {s1e - s1s} :s1s "[stats] prefill_ms=" :s1e print_str tp # 24 add ld64 print_i64
+S {s2e - s2s} :s2s " decode_ms=" :s2e print_str tp # 48 add ld64 print_i64
 print_nl
 ;

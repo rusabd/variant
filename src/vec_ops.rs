@@ -2337,7 +2337,7 @@ impl ParallelPool {
                     loop {
                         let mut g = slot.epoch.load(Ordering::Acquire);
                         if g == my_gen {
-                            for _ in 0..100_000 {
+                            for _ in 0..1_000_000 {
                                 std::hint::spin_loop();
                                 g = slot.epoch.load(Ordering::Acquire);
                                 if g != my_gen {
