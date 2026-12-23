@@ -1156,6 +1156,40 @@ impl SymExpr {
         }
     }
 
+    fn has_mul_or_div(&self) -> bool {
+        match self {
+            SymExpr::Const(_) | SymExpr::Var(_) => false,
+            SymExpr::Mul(_, _) | SymExpr::UDiv(_, _) | SymExpr::URem(_, _) => true,
+            SymExpr::Not(a) => a.has_mul_or_div(),
+            SymExpr::Add(a, b)
+            | SymExpr::Sub(a, b)
+            | SymExpr::Xor(a, b)
+            | SymExpr::And(a, b)
+            | SymExpr::Shl(a, b)
+            | SymExpr::AShr(a, b)
+            | SymExpr::Eq(a, b)
+            | SymExpr::ULe(a, b) => a.has_mul_or_div() || b.has_mul_or_div(),
+        }
+    }
+
+    fn node_count(&self) -> usize {
+        match self {
+            SymExpr::Const(_) | SymExpr::Var(_) => 1,
+            SymExpr::Not(a) => 1 + a.node_count(),
+            SymExpr::Add(a, b)
+            | SymExpr::Sub(a, b)
+            | SymExpr::Mul(a, b)
+            | SymExpr::UDiv(a, b)
+            | SymExpr::URem(a, b)
+            | SymExpr::Xor(a, b)
+            | SymExpr::And(a, b)
+            | SymExpr::Shl(a, b)
+            | SymExpr::AShr(a, b)
+            | SymExpr::Eq(a, b)
+            | SymExpr::ULe(a, b) => 1 + a.node_count() + b.node_count(),
+        }
+    }
+
     fn add(a: &Arc<Self>, b: &Arc<Self>) -> Arc<Self> {
         match (a.as_ref(), b.as_ref()) {
             (SymExpr::Const(x), SymExpr::Const(y)) => Self::c(x.wrapping_add(*y)),
@@ -1471,6 +1505,8 @@ struct DynRegionInfo {
     const_size: Option<u64>,
     /// Optional pointer origin stored inside this region (e.g. `binary_trees` nodes storing arena pointers).
     stored_ptr_region: Option<u16>,
+    /// True for read-only file-backed mappings (`# 9 ~`); statically forbids any store.
+    read_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2843,12 +2879,51 @@ impl<'a> Prover<'a> {
                 return Ok(true);
             }
         }
+        let (pre_sliced, was_sliced) = self.build_sliced_smt_preamble(conds, &[expr]);
+        if matches!(expr, SymExpr::Var(_)) && !pre_sliced.contains("(assert ") {
+            return Ok(false);
+        }
         let es = expr.to_smt();
         let goal = format!(
             "(and (bvsge {es} #x0000000000000000) (bvule {es} #x{:016x}))",
             cap
         );
-        self.z3_prove_valid_sliced(conds, &[expr], &goal)
+        if self.z3.prove_valid(&pre_sliced, &goal)? {
+            return Ok(true);
+        }
+        if was_sliced {
+            let pre_full = self.build_smt_preamble(conds, &[expr]);
+            return self.z3.prove_valid(&pre_full, &goal);
+        }
+        Ok(false)
+    }
+
+    /// Fast fail-closed cap probe for speculative join-point refinements (sliced preamble, short tactic budget).
+    fn z3_prove_u64_cap_fast(
+        &mut self,
+        conds: &[Arc<SymExpr>],
+        expr: &SymExpr,
+        cap: u64,
+    ) -> Result<bool, String> {
+        if let Some(c) = expr.as_const() {
+            return Ok((c as i64) >= 0 && c <= cap);
+        }
+        let env = self.build_u64_interval_env(conds, &[expr]);
+        if let Some((_, hi)) = Self::eval_u64_interval(expr, &env) {
+            if hi <= cap && hi <= (i64::MAX as u64) {
+                return Ok(true);
+            }
+        }
+        let (pre_sliced, _) = self.build_sliced_smt_preamble(conds, &[expr]);
+        if matches!(expr, SymExpr::Var(_)) && !pre_sliced.contains("(assert ") {
+            return Ok(false);
+        }
+        let es = expr.to_smt();
+        let goal = format!(
+            "(and (bvsge {es} #x0000000000000000) (bvule {es} #x{:016x}))",
+            cap
+        );
+        self.z3.prove_valid_fast(&pre_sliced, &goal)
     }
 
     fn z3_prove_bool_mask(&mut self, state: &AnalysisState, val: &AbsVal) -> Result<bool, String> {
@@ -3395,6 +3470,16 @@ impl<'a> Prover<'a> {
                 .dyn_regions
                 .get(&pinfo.region_id)
                 .ok_or_else(|| self.err_at(pc, "lifetime", "unknown dynamic region"))?;
+            if is_write && dinfo.read_only {
+                return Err(self.err_at(
+                    pc,
+                    "lifetime/readonly",
+                    format!(
+                        "cannot write to read-only file-mapped region #{}",
+                        pinfo.region_id
+                    ),
+                ));
+            }
             let cert_c = dinfo.const_size.unwrap_or(1u64 << 48);
             (
                 Arc::clone(&dinfo.size_expr),
@@ -3893,6 +3978,50 @@ impl<'a> Prover<'a> {
         Ok((cert_off, cert_bytes))
     }
 
+    fn extract_ext_qop(expr: &SymExpr) -> Option<(u64, Option<u64>, Option<Arc<SymExpr>>)> {
+        // Returns `(tag (0x100 or 0x200), optional_const_ty, optional_w_bytes_expr)`
+        if let Some(c) = expr.as_const() {
+            let tag = c & 0xFF00;
+            let ty = c & 0x3F;
+            if (tag == crate::qops::VEC_QMATMUL_TAG || tag == crate::qops::VEC_QDEQUANT_ROW_TAG)
+                && crate::qops::ggml_block_info(ty).is_some()
+            {
+                let w_cap = c >> 16;
+                let cap_e = if w_cap > 0 { Some(SymExpr::c(w_cap)) } else { None };
+                return Some((tag, Some(ty), cap_e));
+            }
+            return None;
+        }
+        // Match symbolic `w_bytes << 16 + (tag + ty_expr)` or `(tag + ty_expr) + (w_bytes << 16)`
+        fn find_tag_and_cap(e: &SymExpr, tag_out: &mut Option<u64>, cap_out: &mut Option<Arc<SymExpr>>) {
+            match e {
+                SymExpr::Const(c) => {
+                    let t = c & 0xFF00;
+                    if t == crate::qops::VEC_QMATMUL_TAG || t == crate::qops::VEC_QDEQUANT_ROW_TAG {
+                        *tag_out = Some(t);
+                    }
+                }
+                SymExpr::Shl(inner, amt) if amt.as_const() == Some(16) => {
+                    *cap_out = Some(Arc::clone(inner));
+                }
+                SymExpr::Add(a, b) | SymExpr::Xor(a, b) => {
+                    find_tag_and_cap(a, tag_out, cap_out);
+                    find_tag_and_cap(b, tag_out, cap_out);
+                }
+                _ => {}
+            }
+        }
+        let mut tag_out = None;
+        let mut cap_out = None;
+        find_tag_and_cap(expr, &mut tag_out, &mut cap_out);
+        if let Some(t) = tag_out {
+            if cap_out.is_some() {
+                return Some((t, None, cap_out));
+            }
+        }
+        None
+    }
+
     fn verify_prim_vec(
         &mut self,
         pc: usize,
@@ -3903,13 +4032,119 @@ impl<'a> Prover<'a> {
         len_or_dims: &AbsVal,
         op_val: &AbsVal,
     ) -> Result<(), String> {
+        // Extended quantized / F16 / SiLU / Sigmoid inference ops (`op >= 22`)
+        if let Some((qtag, const_ty, w_cap_expr)) = Self::extract_ext_qop(op_val.expr.as_ref()) {
+            if self.dry_probe_mode {
+                return Ok(());
+            }
+            if qtag == crate::qops::VEC_QMATMUL_TAG {
+                if a.ptr.is_none() || b.ptr.is_none() || dst.ptr.is_none() {
+                    return Err(self.err_at(
+                        pc,
+                        "value-tag",
+                        "PRIM_VEC QMATMUL requires DataPtr for 'a', 'b' (weights), and 'dst'",
+                    ));
+                }
+                if let (Some(pa), Some(pb), Some(pc_ptr)) = (&a.ptr, &b.ptr, &dst.ptr) {
+                    if pa.region_id == pc_ptr.region_id && pa.offset == pc_ptr.offset {
+                        return Err(self.err_at(pc, "alias/vec", "QMATMUL 'dst' aliases input 'a'"));
+                    }
+                    if pb.region_id == pc_ptr.region_id && pb.offset == pc_ptr.offset {
+                        return Err(self.err_at(pc, "alias/vec", "QMATMUL 'dst' aliases weight 'b'"));
+                    }
+                }
+                let (a_bytes, c_bytes, opt_exact_w) = if let Some(packed) = len_or_dims.expr.as_const() {
+                    let (m, n, k) = decode_gemm_dims(packed);
+                    let ab = m.checked_mul(k).and_then(|x| x.checked_mul(4))
+                        .ok_or_else(|| self.err_at(pc, "overflow", "QMATMUL A byte size overflow"))?;
+                    let cb = m.checked_mul(n).and_then(|x| x.checked_mul(4))
+                        .ok_or_else(|| self.err_at(pc, "overflow", "QMATMUL C byte size overflow"))?;
+                    let ew = const_ty.and_then(|ty| {
+                        crate::qops::ggml_row_bytes(ty, k as usize)
+                            .and_then(|rb| (rb as u64).checked_mul(n))
+                    });
+                    (SymExpr::c(ab), SymExpr::c(cb), ew)
+                } else {
+                    (SymExpr::c(4), SymExpr::c(4), None)
+                };
+                let w_bytes = if let Some(ce) = w_cap_expr {
+                    ce
+                } else if let Some(ew) = opt_exact_w {
+                    SymExpr::c(ew)
+                } else {
+                    return Err(self.err_at(
+                        pc,
+                        "bounds",
+                        "QMATMUL with symbolic dims or ggml_type must encode proven weight byte cap in (op >> 16)",
+                    ));
+                };
+                let _ = self.check_ptr_access(pc, state, a, &a_bytes, false, false, None)?;
+                let _ = self.check_ptr_access(pc, state, b, &w_bytes, false, false, None)?;
+                let _ = self.check_ptr_access(pc, state, dst, &c_bytes, true, false, None)?;
+                return Ok(());
+            } else {
+                // VEC_QDEQUANT_ROW: a = quant row, dst = f32[k], len = k
+                if a.ptr.is_none() || dst.ptr.is_none() {
+                    return Err(self.err_at(
+                        pc,
+                        "value-tag",
+                        "PRIM_VEC QDEQUANT_ROW requires DataPtr for 'a' and 'dst'",
+                    ));
+                }
+                let dst_bytes = SymExpr::mul(&len_or_dims.expr, &SymExpr::c(4));
+                let w_bytes = if let Some(ce) = w_cap_expr {
+                    ce
+                } else if let (Some(ty), Some(kc)) = (const_ty, len_or_dims.expr.as_const()) {
+                    let rb = crate::qops::ggml_row_bytes(ty, kc as usize)
+                        .ok_or_else(|| self.err_at(pc, "bounds", "QDEQUANT_ROW k not divisible by block size"))?;
+                    SymExpr::c(rb as u64)
+                } else {
+                    return Err(self.err_at(
+                        pc,
+                        "bounds",
+                        "QDEQUANT_ROW with symbolic ggml_type/k must encode proven row byte cap in (op >> 16)",
+                    ));
+                };
+                let _ = self.check_ptr_access(pc, state, a, &w_bytes, false, false, None)?;
+                let _ = self.check_ptr_access(pc, state, dst, &dst_bytes, true, false, None)?;
+                return Ok(());
+            }
+        }
         let Some(op) = op_val.expr.as_const() else {
             return Err(self.err_at(
                 pc,
                 "value-tag",
-                "PRIM_VEC ('V') mode opcode must be a compile-time constant in 0..=21 (+ GEMM flags)",
+                "PRIM_VEC ('V') mode opcode must be a compile-time constant in 0..=25 (+ GEMM flags) or QMATMUL/QDEQUANT_ROW",
             ));
         };
+        if matches!(
+            op,
+            crate::qops::VEC_F32_SILU
+                | crate::qops::VEC_F32_SIGMOID
+                | crate::qops::VEC_F32_TO_F16
+                | crate::qops::VEC_F16_TO_F32
+        ) {
+            if self.dry_probe_mode {
+                return Ok(());
+            }
+            if a.ptr.is_none() || dst.ptr.is_none() {
+                return Err(self.err_at(
+                    pc,
+                    "value-tag",
+                    format!("PRIM_VEC ('V') mode {} requires DataPtr for 'a' and 'dst'", op),
+                ));
+            }
+            let (a_eb, dst_eb) = match op {
+                crate::qops::VEC_F32_TO_F16 => (4u64, 2u64),
+                crate::qops::VEC_F16_TO_F32 => (2u64, 4u64),
+                _ => (4u64, 4u64),
+            };
+            let a_bytes = SymExpr::mul(&len_or_dims.expr, &SymExpr::c(a_eb));
+            let dst_bytes = SymExpr::mul(&len_or_dims.expr, &SymExpr::c(dst_eb));
+            let _ = self.check_ptr_access(pc, state, a, &a_bytes, false, false, None)?;
+            let _ = self.check_ptr_access(pc, state, dst, &dst_bytes, true, false, None)?;
+            return Ok(());
+        }
         if !vec_is_valid_op(op) {
             return Err(self.err_at(
                 pc,
@@ -4554,6 +4789,20 @@ impl<'a> Prover<'a> {
                 });
             }
         }
+        // Order Z3 ranking candidates: variables that actually appear in the loop guard
+        // (`back_state.path_conds` added since loop entry) and have no mul/div come FIRST,
+        // avoiding wasting Z3 timeouts on unrelated hash accumulators or boolean flags.
+        let mut guard_vars_prio = HashSet::new();
+        for c in &back_state.path_conds[entry_state.path_conds.len()..] {
+            c.collect_vars(&mut guard_vars_prio);
+        }
+        candidates.sort_by_key(|(p, n)| {
+            let mut pvars = HashSet::new();
+            p.collect_vars(&mut pvars);
+            let in_guard = pvars.iter().any(|v| guard_vars_prio.contains(v));
+            let has_mul = p.has_mul_or_div() || n.has_mul_or_div();
+            (!in_guard, has_mul, p.node_count() + n.node_count())
+        });
         for (prev_m, next_m) in &candidates {
             let goal = format!("(bvult {} {})", next_m.to_smt(), prev_m.to_smt());
             if self.z3_prove_valid_fast_sliced(
@@ -5723,7 +5972,7 @@ impl<'a> Prover<'a> {
                     for (cap_e, cap_conds, other_conds, other_e) in cap_candidates {
                         if let Some(cap_c) = cap_e.as_const() {
                             if (1..=(1u64 << 30)).contains(&cap_c)
-                                && self.z3_prove_u64_cap(other_conds, other_e, cap_c)?
+                                && self.z3_prove_u64_cap_fast(other_conds, other_e, cap_c)?
                             {
                                 let oe_s = other_e.to_smt();
                                 let also_le_other = oe_s.len() <= 120 && {
@@ -5731,7 +5980,7 @@ impl<'a> Prover<'a> {
                                         "(and (bvsge {oe_s} #x0000000000000000) (bvuge {oe_s} #x{:016x}))",
                                         cap_c
                                     );
-                                    self.z3_prove_valid_sliced(cap_conds, &[other_e], &g_ge)?
+                                    self.z3_prove_valid_fast_sliced(cap_conds, &[other_e], &g_ge)?
                                 };
                                 let cs = if also_le_other {
                                     format!(
@@ -5759,7 +6008,7 @@ impl<'a> Prover<'a> {
                                     other_e.to_smt(),
                                     other_e.to_smt()
                                 );
-                                if self.z3_prove_valid_sliced(
+                                if self.z3_prove_valid_fast_sliced(
                                     other_conds,
                                     &[other_e, cap_e],
                                     &goal,
@@ -5810,8 +6059,8 @@ impl<'a> Prover<'a> {
                     if let Some((cap, _)) = self.tight_int_cap {
                         if let SymExpr::Var(vid) = jv.expr.as_ref() {
                             if self
-                                .z3_prove_u64_cap(&a.path_conds, a.regs[r].expr.as_ref(), cap)?
-                                && self.z3_prove_u64_cap(
+                                .z3_prove_u64_cap_fast(&a.path_conds, a.regs[r].expr.as_ref(), cap)?
+                                && self.z3_prove_u64_cap_fast(
                                     &b.path_conds,
                                     b.regs[r].expr.as_ref(),
                                     cap,
@@ -5844,7 +6093,7 @@ impl<'a> Prover<'a> {
                             if let Some((cap_c, other_conds, other_e)) = const_side {
                                 let oe_smt = other_e.to_smt();
                                 if oe_smt.len() <= 120
-                                    && self.z3_prove_u64_cap(&out.path_conds, other_e, cap_c)?
+                                    && self.z3_prove_u64_cap_fast(&out.path_conds, other_e, cap_c)?
                                 {
                                     self.var_constraints.insert(
                                         *vid,
@@ -5861,13 +6110,11 @@ impl<'a> Prover<'a> {
                                     let pos_ok = if pos_fast {
                                         true
                                     } else {
-                                        let pre_o =
-                                            self.build_smt_preamble(other_conds, &[other_e]);
                                         let g_pos = format!(
                                             "(and (bvuge {oe_smt} #x0000000000000001) (bvule {oe_smt} #x{:016x}))",
                                             cap_c
                                         );
-                                        self.z3.prove_valid_fast(&pre_o, &g_pos)?
+                                        self.z3_prove_valid_fast_sliced(other_conds, &[other_e], &g_pos)?
                                     };
                                     if pos_ok {
                                         self.var_constraints.insert(
@@ -5878,7 +6125,7 @@ impl<'a> Prover<'a> {
                                             ),
                                         );
                                         jv.expr = Arc::new(SymExpr::Var(*vid));
-                                    } else if self.z3_prove_u64_cap(other_conds, other_e, cap_c)? {
+                                    } else if self.z3_prove_u64_cap_fast(other_conds, other_e, cap_c)? {
                                         self.var_constraints.insert(
                                             *vid,
                                             format!(
@@ -5961,7 +6208,7 @@ impl<'a> Prover<'a> {
                                     sa.val.expr.to_smt(),
                                     sa.val.expr.to_smt()
                                 );
-                                self.z3_prove_valid_sliced(
+                                self.z3_prove_valid_fast_sliced(
                                     &a.path_conds,
                                     &[sa.val.expr.as_ref(), cap_e.as_ref()],
                                     &ga,
@@ -5989,7 +6236,7 @@ impl<'a> Prover<'a> {
                                         sb.val.expr.to_smt(),
                                         sb.val.expr.to_smt()
                                     );
-                                    self.z3_prove_valid_sliced(
+                                    self.z3_prove_valid_fast_sliced(
                                         &b.path_conds,
                                         &[sb.val.expr.as_ref(), cap_e.as_ref()],
                                         &gb,
@@ -6022,7 +6269,7 @@ impl<'a> Prover<'a> {
                                 if let Some((cap_c, other_conds, other_e)) = const_side {
                                     let oe_smt = other_e.to_smt();
                                     if oe_smt.len() <= 120
-                                        && self.z3_prove_u64_cap(&out.path_conds, other_e, cap_c)?
+                                        && self.z3_prove_u64_cap_fast(&out.path_conds, other_e, cap_c)?
                                     {
                                         self.var_constraints.insert(
                                             *vid,
@@ -6040,13 +6287,11 @@ impl<'a> Prover<'a> {
                                         let pos_ok = if pos_fast {
                                             true
                                         } else {
-                                            let pre_o =
-                                                self.build_smt_preamble(other_conds, &[other_e]);
                                             let g_pos = format!(
                                                 "(and (bvuge {oe_smt} #x0000000000000001) (bvule {oe_smt} #x{:016x}))",
                                                 cap_c
                                             );
-                                            self.z3.prove_valid_fast(&pre_o, &g_pos)?
+                                            self.z3_prove_valid_fast_sliced(other_conds, &[other_e], &g_pos)?
                                         };
                                         if pos_ok {
                                             self.var_constraints.insert(
@@ -6057,7 +6302,7 @@ impl<'a> Prover<'a> {
                                                 ),
                                             );
                                             jv.expr = Arc::new(SymExpr::Var(*vid));
-                                        } else if self.z3_prove_u64_cap(other_conds, other_e, cap_c)? {
+                                        } else if self.z3_prove_u64_cap_fast(other_conds, other_e, cap_c)? {
                                             self.var_constraints.insert(
                                                 *vid,
                                                 format!(
@@ -9226,6 +9471,7 @@ impl<'a> Prover<'a> {
                         size_expr: Arc::clone(&sz.expr),
                         const_size: const_sz,
                         stored_ptr_region: None,
+                        read_only: false,
                     },
                 );
                 state.region_states.insert(rid, RegionState::Live);
@@ -9534,6 +9780,157 @@ impl<'a> Prover<'a> {
                 state.dstack.truncate(n - total_pop);
                 let v = self.fresh_tagged_var(ValTag::Int64);
                 state.dstack.push(AbsVal::sym(ValTag::Int64, v));
+                Ok(Some(pc + 1))
+            }
+            // 9: mmap_file_ro(fd, size, 9) -> read-only DataPtr
+            9 => {
+                if state.dstack.len() < 3 {
+                    return Err(self.err_at(
+                        pc,
+                        "stack-balance",
+                        "mmap_file_ro trap (~9) requires (fd size 9)",
+                    ));
+                }
+                let n = state.dstack.len();
+                let sz = state.dstack[n - 2].clone();
+                if let Some(cs) = sz.expr.as_const() {
+                    if cs == 0 {
+                        return Err(self.err_at(
+                            pc,
+                            "lifetime/heap-bound",
+                            "zero-byte mmap_file_ro ('# 0 # 9 ~') returns null",
+                        ));
+                    }
+                    if cs > (1u64 << 48) {
+                        return Err(self.err_at(
+                            pc,
+                            "lifetime/heap-bound",
+                            format!("mmap_file_ro size {} exceeds 48-bit virtual address space", cs),
+                        ));
+                    }
+                } else {
+                    state.path_conds.push(Arc::new(SymExpr::ULe(
+                        SymExpr::c(1),
+                        Arc::clone(&sz.expr),
+                    )));
+                    state.path_conds.push(Arc::new(SymExpr::ULe(
+                        Arc::clone(&sz.expr),
+                        SymExpr::c(1u64 << 48),
+                    )));
+                }
+                self.record_step(pc, 1, state, 3, 1, 0, 0, 0, Vec::new())?;
+                state.dstack.truncate(n - 3);
+                let rid = self.next_dyn_rid;
+                self.next_dyn_rid += 1;
+                let const_sz = sz.expr.as_const();
+                self.dyn_regions.insert(
+                    rid,
+                    DynRegionInfo {
+                        region_id: rid,
+                        alloc_pc: pc,
+                        size_expr: Arc::clone(&sz.expr),
+                        const_size: const_sz,
+                        stored_ptr_region: None,
+                        read_only: true,
+                    },
+                );
+                state.region_states.insert(rid, RegionState::Live);
+                let cert_sz = const_sz.unwrap_or(1u64 << 48);
+                self.record_mem_proof(CertMemProof {
+                    pc: pc as u32,
+                    region_id: rid,
+                    domain: RegionDomain::Data,
+                    op_kind: MemOpKind::Alloc,
+                    region_size: cert_sz,
+                    off_hi: 0,
+                    access_bytes: 0,
+                });
+                state.dstack.push(AbsVal::ptr(
+                    ValTag::DataPtr,
+                    rid,
+                    RegionDomain::Data,
+                    PtrElemHint::Any,
+                    SymExpr::c(0),
+                    const_sz,
+                ));
+                Ok(Some(pc + 1))
+            }
+            // 10: munmap_file(ptr, size, 10) -> res
+            10 => {
+                if state.dstack.len() < 3 {
+                    return Err(self.err_at(
+                        pc,
+                        "stack-balance",
+                        "munmap_file trap (~10) requires (ptr size 10)",
+                    ));
+                }
+                let n = state.dstack.len();
+                let ptr_v = state.dstack[n - 3].clone();
+                let sz_v = state.dstack[n - 2].clone();
+                self.record_step(
+                    pc,
+                    1,
+                    state,
+                    3,
+                    1,
+                    0,
+                    0,
+                    0,
+                    vec![(ptr_v.tag, ValTag::DataPtr)],
+                )?;
+                state.dstack.truncate(n - 3);
+                let Some(pi) = &ptr_v.ptr else {
+                    return Err(self.err_at(
+                        pc,
+                        "lifetime/free",
+                        "cannot munmap_file ('# 10 ~') a non-pointer integer value",
+                    ));
+                };
+                let cur_st = state
+                    .region_states
+                    .get(&pi.region_id)
+                    .copied()
+                    .unwrap_or(RegionState::Unallocated);
+                if cur_st != RegionState::Live {
+                    return Err(self.err_at(
+                        pc,
+                        "lifetime/free",
+                        format!("invalid munmap_file on non-live region #{}", pi.region_id),
+                    ));
+                }
+                if pi.offset.as_const() != Some(0) {
+                    return Err(self.err_at(
+                        pc,
+                        "lifetime/free",
+                        "invalid interior-pointer munmap_file ('# 10 ~'): offset must be 0",
+                    ));
+                }
+                let dinfo = self
+                    .dyn_regions
+                    .get(&pi.region_id)
+                    .ok_or_else(|| self.err_at(pc, "lifetime/free", "unknown region"))?;
+                if sz_v.expr != dinfo.size_expr {
+                    return Err(self.err_at(
+                        pc,
+                        "lifetime/free",
+                        format!(
+                            "munmap_file size mismatch on region #{}: mapped {:?}, unmapped with {:?}",
+                            pi.region_id, dinfo.size_expr, sz_v.expr
+                        ),
+                    ));
+                }
+                let cert_sz = dinfo.const_size.unwrap_or(1u64 << 48);
+                self.record_mem_proof(CertMemProof {
+                    pc: pc as u32,
+                    region_id: pi.region_id,
+                    domain: RegionDomain::Data,
+                    op_kind: MemOpKind::Free,
+                    region_size: cert_sz,
+                    off_hi: 0,
+                    access_bytes: cert_sz,
+                });
+                state.region_states.insert(pi.region_id, apply_region_free());
+                state.dstack.push(AbsVal::const_int(0, ValTag::Int64));
                 Ok(Some(pc + 1))
             }
             other => Err(self.err_at(pc, "control-flow", format!("unknown trap ID {}", other))),

@@ -10,6 +10,8 @@ pub const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
 pub const RTLD_LAZY: i32 = 0x00001;
 const PAGE_BYTES: usize = 4096;
 #[cfg(target_os = "linux")]
+const MADV_WILLNEED: i32 = 3;
+#[cfg(target_os = "linux")]
 const MADV_HUGEPAGE: i32 = 14;
 const HUGEPAGE_BYTES: usize = 2 * 1024 * 1024;
 
@@ -134,6 +136,41 @@ pub fn free_rw(ptr: *mut u8, size: usize) -> i32 {
     #[cfg(not(target_os = "linux"))]
     let body_len = (size + PAGE_BYTES - 1) & !(PAGE_BYTES - 1);
     unsafe { munmap(ptr as *mut c_void, body_len.saturating_add(PAGE_BYTES)) }
+}
+
+/// Map `size` bytes of an open file descriptor `fd` read-only via `mmap(PROT_READ, MAP_PRIVATE)`.
+/// Calls `madvise(MADV_WILLNEED)` on Linux to pre-fault pages into RAM without disk duplication.
+pub fn mmap_file_ro(fd: i32, size: usize) -> *mut u8 {
+    if fd < 0 || size == 0 {
+        return std::ptr::null_mut();
+    }
+    let ptr = unsafe {
+        mmap(
+            std::ptr::null_mut(),
+            size,
+            PROT_READ,
+            MAP_PRIVATE,
+            fd,
+            0,
+        )
+    };
+    if ptr == MAP_FAILED {
+        std::ptr::null_mut()
+    } else {
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let _ = madvise(ptr, size, MADV_WILLNEED);
+        }
+        ptr as *mut u8
+    }
+}
+
+/// Unmap a read-only file mapping created by `mmap_file_ro`.
+pub fn munmap_file(ptr: *mut u8, size: usize) -> i32 {
+    if ptr.is_null() || size == 0 {
+        return 0;
+    }
+    unsafe { munmap(ptr as *mut c_void, size) }
 }
 
 pub enum TrapOutcome {
@@ -281,6 +318,22 @@ where
                 }
             };
             push(res);
+            TrapOutcome::Continue
+        }
+        // 9: mmap_file_ro(fd, size) -> ptr
+        9 => {
+            let size = pop() as usize;
+            let fd = pop() as i32;
+            let ptr = mmap_file_ro(fd, size);
+            push(ptr as u64);
+            TrapOutcome::Continue
+        }
+        // 10: munmap_file(ptr, size) -> res
+        10 => {
+            let size = pop() as usize;
+            let ptr = pop() as *mut u8;
+            let res = munmap_file(ptr, size);
+            push(res as i64 as u64);
             TrapOutcome::Continue
         }
         _ => {

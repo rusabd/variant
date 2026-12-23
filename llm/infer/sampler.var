@@ -1,0 +1,168 @@
+// llm/infer/sampler.var — Pure-Variant Greedy / Temperature / Top-K / Top-P / Min-P Sampler
+//
+// Operates directly on `logits` (`mp + 208 ld64`, `n_vocab <= 262144` `f32`s).
+// Uses AVX2 `smax` (`# 21 V`) for ~0.2 ms greedy argmax and fast top-K filtering.
+// Heap layout: `sp = hp + 2048 .. hp + 2559` (512 bytes):
+//   sp + 0  : temp_f64     (0.0 = exact greedy argmax)
+//   sp + 8  : top_k        (default 40, capped <= 256)
+//   sp + 16 : top_p_f64    (default 0.95)
+//   sp + 24 : min_p_f64    (default 0.05)
+//   sp + 32 : cand_ids     (256 * 8 B) top-K candidate token IDs
+//   sp + 40 : cand_probs   (256 * 8 B) top-K candidate `f64` logits / probs
+//   sp + 48..127 : internal scratch `p0..p9`
+
+\include_once("qwen35_ops.var")
+
+\proc sp ( hp L {{2048}} add )
+
+\macro p0_get ( sp # 48 add ld64 )
+\macro p0_set ( sp # 48 add st64 )
+\macro p1_get ( sp # 56 add ld64 )
+\macro p1_set ( sp # 56 add st64 )
+\macro p2_get ( sp # 64 add ld64 )
+\macro p2_set ( sp # 64 add st64 )
+\macro p3_get ( sp # 72 add ld64 )
+\macro p3_set ( sp # 72 add st64 )
+\macro p4_get ( sp # 80 add ld64 )
+\macro p4_set ( sp # 80 add st64 )
+\macro p5_get ( sp # 88 add ld64 )
+\macro p5_set ( sp # 88 add st64 )
+
+// `( -- )` : initializes sampler buffers with defaults (`temp=0.0`, `top_k=40`, `top_p=0.95`, `min_p=0.05`)
+\proc sampler_init (
+  \f64(0.0)  sp st64
+  # 40       sp # 8 add st64
+  \f64(0.95) sp # 16 add st64
+  \f64(0.05) sp # 24 add st64
+  L {{2048}} # 3 ~ sp # 32 add st64
+  L {{2048}} # 3 ~ sp # 40 add st64
+  L {{0x123456789abcdef}} rng_seed
+)
+
+// `( -- best_id )` : AVX2 `smax` + raw u32 scan argmax over `logits[0..n_vocab]` (~0.2 ms!)
+\proc sample_argmax (
+  gp L {{160}} add ld64 dup L {{262144}} gt if drop L {{262144}} then w 1
+  mp L {{208}} add ld64 # 0 mp L {{216}} add ld64 r 1 smax
+  mp L {{216}} add ld64 ld32 w 2 // exact max f32 bit pattern
+  # 0 # 2 sub p1_set
+  # 0 w 0
+  begin r 0 r 1 lt while
+    p1_get # 0 lt if
+      mp L {{208}} add ld64 r 0 L {{262143}} and # 2 shl add ld32 r 2 eq64 if
+        r 0 p1_set
+      then
+    then
+    r 0 # 1 add w 0
+  repeat
+  p1_get dup # 0 lt if drop # 0 then
+)
+
+// `( tok_id k_max -- )` : inserts `(tok_id, p2_get)` into sorted descending top-K buffer `[0..k_max]`
+\proc sampler_insert_step (
+  w 4 w 5 // r4 = k_max, r5 = tok_id
+  p2_get sp # 40 add ld64 r 4 # 1 sub # 255 and # 3 shl add ld64 f64_gt if
+    # 0 p3_set
+    # 2 w 6 // keep_shifting (> 1)
+    r 4 # 1 sub w 2
+    begin r 2 # 0 gt while
+      r 6 # 1 gt if
+        sp # 40 add ld64 r 2 # 1 sub # 255 and # 3 shl add ld64 p2_get f64_lt if
+          sp # 40 add ld64 r 2 # 1 sub # 255 and # 3 shl add ld64
+          sp # 40 add ld64 r 2 # 255 and # 3 shl add st64
+          sp # 32 add ld64 r 2 # 1 sub # 255 and # 3 shl add ld64
+          sp # 32 add ld64 r 2 # 255 and # 3 shl add st64
+        else
+          r 2 p3_set # 1 w 6
+        then
+      then
+      r 2 # 1 sub w 2
+    repeat
+    r 5 sp # 32 add ld64 p3_get # 255 and # 3 shl add st64
+    p2_get sp # 40 add ld64 p3_get # 255 and # 3 shl add st64
+  then
+)
+
+// `( -- tok_id )` : stochastic temperature + top-K + min-P + top-P sampler (`temp > 0`)
+\proc sampler_sample_stochastic (
+  sp # 8 add ld64 dup # 1 lt if drop # 1 then dup L {{256}} gt if drop L {{256}} then w 3 // K
+  # 0 w 0
+  begin r 0 r 3 lt while
+    # 0 sp # 32 add ld64 r 0 # 255 and # 3 shl add st64
+    \f64(-1e30) sp # 40 add ld64 r 0 # 255 and # 3 shl add st64
+    r 0 # 1 add w 0
+  repeat
+
+  // Fast threshold via AVX2 `smax`: skip logits < `max_logit - 20.0` before top-K insert
+  gp L {{160}} add ld64 dup L {{262144}} gt if drop L {{262144}} then w 1
+  mp L {{208}} add ld64 # 0 mp L {{216}} add ld64 r 1 smax
+  mp L {{216}} add ld64 ld32 f32_to_f64 \f64(20.0) fsub p4_set
+  # 0 w 0
+  begin r 0 r 1 lt while
+    mp L {{208}} add ld64 r 0 L {{262143}} and # 2 shl add ld32 f32_to_f64 dup p4_get f64_gt if
+      p2_set r 0 r 3 sampler_insert_step
+    else
+      drop
+    then
+    r 0 # 1 add w 0
+  repeat
+
+  // Softmax over top-K with temperature
+  sp # 40 add ld64 ld64 p0_set // max_logit
+  \f64(0.0) p1_set // sum_exp
+  # 0 w 0
+  begin r 0 r 3 lt while
+    sp # 40 add ld64 r 0 # 255 and # 3 shl add ld64
+    p0_get fsub sp ld64 fdiv fexp
+    dup p1_get fadd p1_set
+    sp # 40 add ld64 r 0 # 255 and # 3 shl add st64
+    r 0 # 1 add w 0
+  repeat
+
+  // Min-p + Top-p cutoff
+  sp # 40 add ld64 ld64 sp # 24 add ld64 fmul p4_set
+  p1_get sp # 16 add ld64 fmul p5_set
+  \f64(0.0) p2_set // cum
+  # 0 w 4 // active_k
+  # 2 w 6 // active flag (> 1)
+  # 0 w 0
+  begin r 0 r 3 lt while
+    r 6 # 1 gt if
+      sp # 40 add ld64 r 0 # 255 and # 3 shl add ld64
+      dup p4_get f64_lt r 4 # 0 gt and if
+        drop # 1 w 6
+      else
+        p2_get fadd p2_set
+        r 4 # 1 add w 4
+        p2_get p5_get f64_gt if # 1 w 6 then
+      then
+    then
+    r 0 # 1 add w 0
+  repeat
+
+  // Draw uniform `u in [0, cum)` and select token
+  rng_f64_u01 p2_get fmul p3_set
+  \f64(0.0) p4_set
+  sp # 32 add ld64 ld64 p5_set
+  # 2 w 6
+  # 0 w 0
+  begin r 0 r 4 lt while
+    r 6 # 1 gt if
+      p4_get sp # 40 add ld64 r 0 # 255 and # 3 shl add ld64 fadd p4_set
+      p4_get p3_get f64_gt if
+        sp # 32 add ld64 r 0 # 255 and # 3 shl add ld64 p5_set
+        # 1 w 6
+      then
+    then
+    r 0 # 1 add w 0
+  repeat
+  p5_get
+)
+
+// `( -- tok_id )` : dispatches greedy (`temp < 1e-6`) vs stochastic sampler (single exit)
+\proc sampler_sample (
+  sp ld64 \f64(1e-6) f64_lt if
+    sample_argmax
+  else
+    sampler_sample_stochastic
+  then
+)

@@ -1,0 +1,22 @@
+\include_once("gguf.var")
+
+S {p1e - p1s} :p1s "llm/infer/models/Qwen3.5-0.8B-Q4_K_M.gguf\0" :p1e drop gguf_load
+
+S {m1e - m1s} :m1s "[gguf] loaded! layers=" :m1e print_str gp # 40 add ld64 print_i64
+S {m2e - m2s} :m2s " embd=" :m2e print_str gp # 48 add ld64 print_i64
+S {m3e - m3s} :m3s " ff=" :m3e print_str gp # 56 add ld64 print_i64
+S {m4e - m4s} :m4s " heads=" :m4e print_str gp # 64 add ld64 print_i64
+S {m5e - m5s} :m5s " kv=" :m5e print_str gp # 72 add ld64 print_i64
+S {m6e - m6s} :m6s " hdim=" :m6e print_str gp # 80 add ld64 print_i64
+S {m7e - m7s} :m7s " rope=" :m7e print_str gp # 88 add ld64 print_i64
+S {m8e - m8s} :m8s " vocab=" :m8e print_str gp L {{160}} add ld64 print_i64
+S {m9e - m9s} :m9s " merges=" :m9e print_str gp L {{168}} add ld64 print_i64
+S {mae - mas} :mas " data_off=" :mae print_str gp # 32 add ld64 print_i64
+print_nl
+
+// Verify global slot 0 (token_embd) & slot 2 (output) & blk.0 ssm_conv1d & blk.3 attn_q
+S {t1e - t1s} :t1s "  token_embd: type=" :t1e print_str gp L {{216}} add ld64 # 8 add ld64 print_i64
+S {t2e - t2s} :t2s " bytes=" :t2e print_str gp L {{216}} add ld64 # 24 add ld64 print_i64
+S {t3e - t3s} :t3s " output_bytes=" :t3e print_str gp L {{216}} add ld64 # 88 add ld64 print_i64
+print_nl
+;

@@ -1,0 +1,50 @@
+\include_once("bpe_qwen.var")
+
+S {p1e - p1s} :p1s "llm/infer/models/Qwen3.5-0.8B-Q4_K_M.gguf\0" :p1e drop gguf_load
+clock_ms w 14
+bpe_qwen_init
+clock_ms r 14 sub w 15
+
+S {i1e - i1s} :i1s "[bpe] init_ms=" :i1e print_str r 15 print_i64
+S {i2e - i2s} :i2s " n_special=" :i2e print_str bp # 56 add ld64 print_i64
+print_nl
+
+// Helper: encode `in_buf`, print `[id0, id1, ...]` and round-trip decoded string
+\word run_case (
+  bpe_in_len bpe_qwen_encode w 12
+  S {c1e - c1s} :c1s "IDS: [" :c1e print_str
+  # 0 w 13
+  begin r 13 r 12 lt while
+    r 13 # 0 gt if S {c2e - c2s} :c2s ", " :c2e print_str then
+    bpe_out_ids r 13 L {{16383}} and # 3 shl add ld64 print_i64
+    r 13 # 1 add w 13
+  repeat
+  S {c3e - c3s} :c3s "]\nDEC: " :c3e print_str
+  # 0 w 13
+  begin r 13 r 12 lt while
+    bpe_out_ids r 13 L {{16383}} and # 3 shl add ld64 bpe_qwen_decode_print
+    r 13 # 1 add w 13
+  repeat
+  print_nl
+)
+
+// Case 1: ChatML prompt
+bpe_in_reset
+S {s1e - s1s} :s1s "<|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n\n" :s1e bpe_in_append
+run_case
+
+// Case 2: Contractions & digits
+bpe_in_reset
+S {s2e - s2s} :s2s "I'm sure it's 12345 + 67 = 12412! Don't you think?" :s2e bpe_in_append
+run_case
+
+// Case 3: Python code
+bpe_in_reset
+S {s3e - s3s} :s3s "def fib(n):\n    return n if n < 2 else fib(n-1) + fib(n-2)\n" :s3e bpe_in_append
+run_case
+
+// Case 4: Spaces, newlines, underscores, digits
+bpe_in_reset
+S {s4e - s4s} :s4s "   hello   world\n\n  foo_bar_baz-99!" :s4e bpe_in_append
+run_case
+;

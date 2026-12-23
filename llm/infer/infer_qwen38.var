@@ -1,0 +1,524 @@
+// llm/infer/infer_qwen38.var — Pure-Variant Qwen3.5 / Qwen3.8 Hybrid Inference CLI & Chat REPL
+//
+// 100% pure Variant at runtime: read-only GGUF v3 mmap, 248K GPT-2/Qwen3.5 BPE + ChatML,
+// hybrid Gated DeltaNet + Gated Full-Attention forward pass (`f16` KV cache, AVX2 quantized
+// matvecs), greedy/top-k/top-p/min-p sampler, single-prompt CLI & stateful multi-turn REPL.
+//
+// Configuration via environment variables (read directly from `/proc/self/environ`):
+//   MODEL      : path to `.gguf` (default: `llm/infer/models/Qwen3.8-27B-UD-Q4_K_M.gguf`)
+//   PROMPT     : optional single-prompt CLI input (runs 1 turn & exits; if unset, reads stdin)
+//   CTX        : context length <= 8192 (default: 8192)
+//   MAX_TOKENS : max generated tokens per turn (default: 256)
+//   TEMP       : temperature in hundredths, e.g. 0=greedy, 60=0.60 (default: 0)
+//   THINK      : 1 for `<think>` reasoning mode, 0 for `/no_think` direct answers (default: 0)
+//
+// Interactive REPL commands (when reading turns from stdin):
+//   /think, /no_think, /reset, /temp <0..200>, /max <N>, /quit, /exit
+//
+// Heap header `cp = hp + 2560 .. hp + 3071` (512 bytes):
+//   cp + 0   : env_buf        (65536 B) raw `/proc/self/environ`
+//   cp + 8   : env_len        actual byte length read
+//   cp + 16  : model_path     (1024 B) NUL-terminated GGUF path
+//   cp + 24  : line_buf       (8192 B) stdin / PROMPT line buffer
+//   cp + 32  : cur_pos        current sequence position in KV/DeltaNet state
+//   cp + 40  : turn_cnt       number of completed turns since last reset
+//   cp + 48  : max_tokens     max generated tokens per turn
+//   cp + 56  : think_mode     0 = `/no_think`, 1 = `/think`
+//   cp + 64  : has_prompt_env 1 if `PROMPT=` env var was provided
+//   cp + 72  : prompt_env_len byte length of `PROMPT=` value in `line_buf`
+//   cp + 80  : ctx_cfg        configured `max_ctx`
+//   cp + 88  : quit_flag      0 = running, 1 = quit
+//   cp + 96..255 : scratch `c0..c19`
+
+\include_once("bpe_qwen.var")
+\include_once("sampler.var")
+
+\proc cp ( hp L {{2560}} add )
+
+\macro c0_get ( cp # 96 add ld64 )   \macro c0_set ( cp # 96 add st64 )
+\macro c1_get ( cp # 104 add ld64 )  \macro c1_set ( cp # 104 add st64 )
+\macro c2_get ( cp # 112 add ld64 )  \macro c2_set ( cp # 112 add st64 )
+\macro c3_get ( cp # 120 add ld64 )  \macro c3_set ( cp # 120 add st64 )
+\macro c4_get ( cp L {{128}} add ld64 ) \macro c4_set ( cp L {{128}} add st64 )
+\macro c5_get ( cp L {{136}} add ld64 ) \macro c5_set ( cp L {{136}} add st64 )
+\macro c6_get ( cp L {{144}} add ld64 ) \macro c6_set ( cp L {{144}} add st64 )
+\macro c7_get ( cp L {{152}} add ld64 ) \macro c7_set ( cp L {{152}} add st64 )
+\macro c8_get ( cp L {{160}} add ld64 ) \macro c8_set ( cp L {{160}} add st64 )
+\macro c9_get ( cp L {{168}} add ld64 ) \macro c9_set ( cp L {{168}} add st64 )
+
+// --- `/proc/self/environ` Parser & Integer Helper ---
+
+// `( ptr len -- val )` : parses non-negative decimal integer from `env_buf[off..]` or `line_buf[off..]`
+\proc cli_parse_u64_line (
+  c1_set c0_set // c0=off, c1=len in `line_buf`
+  # 0 c2_set
+  # 0 c3_set
+  begin c3_get c1_get lt while
+    cp # 24 add ld64 c0_get c3_get add L {{8191}} and add ld8
+    dup # 48 ge over # 57 le and if
+      # 48 sub c2_get # 10 mul add c2_set
+    else
+      drop
+    then
+    c3_get # 1 add c3_set
+  repeat
+  c2_get
+)
+
+// `( env_off env_vlen -- val )` : parses non-negative decimal integer from `env_buf[env_off..]`
+\proc cli_parse_u64_env (
+  c1_set c0_set
+  # 0 c2_set
+  # 0 c3_set
+  begin c3_get c1_get lt while
+    cp ld64 c0_get c3_get add L {{65535}} and add ld8
+    dup # 48 ge over # 57 le and if
+      # 48 sub c2_get # 10 mul add c2_set
+    else
+      drop
+    then
+    c3_get # 1 add c3_set
+  repeat
+  c2_get
+)
+
+// `( pos key_ptr key_len -- match_flag )` : checks if `env_buf[pos..pos+key_len] == key_ptr`
+\proc cli_env_prefix_eq (
+  c2_set c1_set c0_set
+  TRUE c3_set
+  # 0 c4_set
+  begin c4_get c2_get lt while
+    c0_get c4_get add cp # 8 add ld64 lt if
+      cp ld64 c0_get c4_get add L {{65535}} and add ld8
+      c1_get c4_get add ld8
+      eq64 not if FALSE c3_set then
+    else
+      FALSE c3_set
+    then
+    c4_get # 1 add c4_set
+  repeat
+  c3_get
+)
+
+// `( key_ptr key_len -- val_off val_len )` : finds `KEY=...` in `env_buf` (val_off = -1 if absent)
+\proc cli_env_find (
+  c6_set c5_set // key_ptr=c5, key_len=c6
+  # 0 # 2 sub c7_set // found_off
+  # 0 c8_set         // found_len
+  # 0 w 0 // p = 0
+  cp # 8 add ld64 w 1 // end
+  # 1 w 2 // at_entry_start (1=yes, 0=no)
+  begin r 0 r 1 lt while
+    r 2 # 1 eq64 c7_get # 0 lt and if
+      r 0 c5_get c6_get cli_env_prefix_eq if
+        r 0 c6_get add c7_set
+      then
+    then
+    cp ld64 r 0 L {{65535}} and add ld8 # 0 eq64 if
+      c7_get # 0 ge c8_get # 0 eq64 and if
+        r 0 c7_get sub c8_set
+      then
+      # 1 w 2
+    else
+      # 0 w 2
+    then
+    r 0 # 1 add w 0
+  repeat
+  c7_get # 0 ge c8_get # 0 eq64 and if
+    r 1 c7_get sub c8_set
+  then
+  c7_get dup # 0 lt if drop # 0 # 1 sub then
+  c8_get
+)
+
+// `( -- )` : reads `/proc/self/environ` into `env_buf` (`fd >= 0`, capped to `65535` B)
+\proc cli_load_environ (
+  # 0 cp # 8 add st64
+  S {pe1e - pe1s} :pe1s "/proc/self/environ\0" :pe1e drop open_ro w 3
+  r 3 # 0 ge if
+    # 0 w 4 // total read
+    # 0 w 5 // loop guard (max 256 chunks)
+    begin r 5 L {{256}} lt while
+      L {{65535}} r 4 sub dup # 0 gt if
+        // sys_read(fd, buf + total, rem): `a0=fd, a1=ptr, a2=len, nr=0`
+        r 3 swap cp ld64 r 4 L {{65535}} and add swap # 0 # 0 # 0 # 0 # 5 ~
+        dup # 0 gt if
+          r 4 add dup L {{65535}} gt if drop L {{65535}} then w 4
+        else
+          drop L {{256}} w 5
+        then
+      else
+        drop L {{256}} w 5
+      then
+      r 5 # 1 add w 5
+    repeat
+    r 4 cp # 8 add st64
+    r 3 close_fd
+  then
+)
+
+// `( src_ptr src_len -- )` : copies C-string into `model_path` (`cp + 16`, NUL-terminated, max 1023 B)
+\proc cli_set_model_default (
+  c1_set c0_set
+  c1_get L {{1023}} gt if L {{1023}} c1_set then
+  # 0 c2_set
+  begin c2_get c1_get lt while
+    c0_get c2_get add ld8
+    cp # 16 add ld64 c2_get L {{1023}} and add st8
+    c2_get # 1 add c2_set
+  repeat
+  # 0 cp # 16 add ld64 c1_get L {{1023}} and add st8
+)
+
+// `( env_off env_len -- )` : copies `env_buf[off..off+len]` into `model_path` (NUL-terminated)
+\proc cli_set_model_from_env (
+  c1_set c0_set
+  c1_get L {{1023}} gt if L {{1023}} c1_set then
+  # 0 c2_set
+  begin c2_get c1_get lt while
+    cp ld64 c0_get c2_get add L {{65535}} and add ld8
+    cp # 16 add ld64 c2_get L {{1023}} and add st8
+    c2_get # 1 add c2_set
+  repeat
+  # 0 cp # 16 add ld64 c1_get L {{1023}} and add st8
+)
+
+// `( env_off env_len -- )` : copies `PROMPT=` env value into `line_buf`
+\proc cli_set_prompt_from_env (
+  c1_set c0_set
+  c1_get L {{8191}} gt if L {{8191}} c1_set then
+  # 0 c2_set
+  begin c2_get c1_get lt while
+    cp ld64 c0_get c2_get add L {{65535}} and add ld8
+    cp # 24 add ld64 c2_get L {{8191}} and add st8
+    c2_get # 1 add c2_set
+  repeat
+  # 1 cp # 64 add st64
+  c1_get cp # 72 add st64
+)
+
+// `( temp_pct -- )` : sets `sp[0] = temp_pct / 100.0`
+\proc cli_set_temp_pct (
+  dup # 0 lt if drop # 0 then
+  dup L {{500}} gt if drop L {{500}} then
+  i64_to_f64 \f64(100.0) fdiv sp st64
+)
+
+// `( -- )` : allocates CLI buffers, loads `/proc/self/environ`, applies config defaults & overrides
+\proc cli_init_config (
+  L {{65536}} # 3 ~ cp st64
+  # 0         cp # 8 add st64
+  L {{1024}}  # 3 ~ cp # 16 add st64
+  L {{8192}}  # 3 ~ cp # 24 add st64
+  # 0         cp # 32 add st64 // cur_pos
+  # 0         cp # 40 add st64 // turn_cnt
+  L {{256}}   cp # 48 add st64 // max_tokens
+  # 0         cp # 56 add st64 // think_mode = 0 (/no_think)
+  # 0         cp # 64 add st64 // has_prompt_env
+  # 0         cp # 72 add st64 // prompt_env_len
+  L {{8192}}  cp # 80 add st64 // ctx_cfg
+  # 0         cp # 88 add st64 // quit_flag
+
+  S {dm1e - dm1s} :dm1s "llm/infer/models/Qwen3.8-27B-UD-Q4_K_M.gguf" :dm1e cli_set_model_default
+  cli_load_environ
+
+  S {ek1e - ek1s} :ek1s "MODEL=" :ek1e cli_env_find
+  over # 0 ge over # 0 gt and if cli_set_model_from_env else drop drop then
+
+  S {ek2e - ek2s} :ek2s "CTX=" :ek2e cli_env_find
+  over # 0 ge over # 0 gt and if
+    cli_parse_u64_env dup # 64 lt if drop # 64 then dup L {{8192}} gt if drop L {{8192}} then
+    cp # 80 add st64
+  else drop drop then
+
+  S {ek3e - ek3s} :ek3s "MAX_TOKENS=" :ek3e cli_env_find
+  over # 0 ge over # 0 gt and if
+    cli_parse_u64_env dup # 1 lt if drop # 1 then dup L {{8192}} gt if drop L {{8192}} then
+    cp # 48 add st64
+  else drop drop then
+
+  S {ek4e - ek4s} :ek4s "THINK=" :ek4e cli_env_find
+  over # 0 ge over # 0 gt and if
+    cli_parse_u64_env # 0 gt if # 1 else # 0 then cp # 56 add st64
+  else drop drop then
+
+  S {ek5e - ek5s} :ek5s "PROMPT=" :ek5e cli_env_find
+  over # 0 ge over # 0 gt and if cli_set_prompt_from_env else drop drop then
+)
+
+// Apply `TEMP=` after `sampler_init`
+\proc cli_apply_temp_env (
+  S {ek6e - ek6s} :ek6s "TEMP=" :ek6e cli_env_find
+  over # 0 ge over # 0 gt and if
+    cli_parse_u64_env cli_set_temp_pct
+  else drop drop then
+)
+
+// --- Stdin Line Reader & REPL Slash Command Dispatcher ---
+
+// `( -- line_len_or_neg1 )` : reads one line from stdin (`fd=0`) into `line_buf`; returns `-1` on EOF with 0 bytes
+\proc cli_read_line (
+  # 0 c0_set // len
+  # 0 c1_set // got_eof
+  # 0 w 0    // i (monotonic up to 8191)
+  begin r 0 L {{8191}} lt while
+    // sys_read(0, line_buf + len, 1)
+    # 0  cp # 24 add ld64 c0_get L {{8191}} and add  # 1  # 0 # 0 # 0 # 0 # 5 ~
+    dup # 1 lt if
+      drop # 1 c1_set L {{8191}} w 0
+    lelse
+      drop
+      cp # 24 add ld64 c0_get L {{8191}} and add ld8
+      dup # 10 eq64 if
+        drop L {{8191}} w 0
+      else
+        # 13 eq64 not if c0_get # 1 add c0_set then
+        r 0 # 1 add w 0
+      then
+    then
+  repeat
+  c0_get # 0 eq64 c1_get # 1 eq64 and if # 0 # 1 sub else c0_get then
+)
+
+// `( line_len cmd_ptr cmd_len -- eq_flag )` : exact match of `line_buf[0..line_len]` against `cmd`
+\proc cli_line_eq (
+  c2_set c1_set c0_set
+  FALSE c3_set
+  c0_get c2_get eq64 if
+    TRUE c3_set
+    # 0 c4_set
+    begin c4_get c2_get lt while
+      cp # 24 add ld64 c4_get L {{8191}} and add ld8
+      c1_get c4_get add ld8
+      eq64 not if FALSE c3_set then
+      c4_get # 1 add c4_set
+    repeat
+  then
+  c3_get
+)
+
+// `( line_len pfx_ptr pfx_len -- eq_flag )` : prefix match of `line_buf`
+\proc cli_line_starts (
+  c2_set c1_set c0_set
+  FALSE c3_set
+  c0_get c2_get ge if
+    TRUE c3_set
+    # 0 c4_set
+    begin c4_get c2_get lt while
+      cp # 24 add ld64 c4_get L {{8191}} and add ld8
+      c1_get c4_get add ld8
+      eq64 not if FALSE c3_set then
+      c4_get # 1 add c4_set
+    repeat
+  then
+  c3_get
+)
+
+// `( line_len -- handled_flag )` : handles `/quit`, `/exit`, `/reset`, `/think`, `/no_think`, `/temp N`, `/max N`
+\proc cli_handle_cmd (
+  c5_set
+  # 0 c6_set
+  c5_get S {cm1e - cm1s} :cm1s "/quit" :cm1e cli_line_eq
+  c5_get S {cm2e - cm2s} :cm2s "/exit" :cm2e cli_line_eq or if
+    # 1 cp # 88 add st64
+    # 1 c6_set
+  then
+  c6_get # 0 eq64 if
+    c5_get S {cm3e - cm3s} :cm3s "/reset" :cm3e cli_line_eq if
+      qwen35_reset_state
+      # 0 cp # 32 add st64
+      # 0 cp # 40 add st64
+      S {rm1e - rm1s} :rm1s "[state reset]\n" :rm1e print_str
+      # 1 c6_set
+    then
+  then
+  c6_get # 0 eq64 if
+    c5_get S {cm4e - cm4s} :cm4s "/think" :cm4e cli_line_eq if
+      # 1 cp # 56 add st64
+      S {rm2e - rm2s} :rm2s "[think mode: ON]\n" :rm2e print_str
+      # 1 c6_set
+    then
+  then
+  c6_get # 0 eq64 if
+    c5_get S {cm5e - cm5s} :cm5s "/no_think" :cm5e cli_line_eq if
+      # 0 cp # 56 add st64
+      S {rm3e - rm3s} :rm3s "[think mode: OFF]\n" :rm3e print_str
+      # 1 c6_set
+    then
+  then
+  c6_get # 0 eq64 if
+    c5_get S {cm6e - cm6s} :cm6s "/temp " :cm6e cli_line_starts if
+      # 6 c5_get # 6 sub cli_parse_u64_line cli_set_temp_pct
+      S {rm4e - rm4s} :rm4s "[temp=" :rm4e print_str sp ld64 print_f64 S {rm5e - rm5s} :rm5s "]\n" :rm5e print_str
+      # 1 c6_set
+    then
+  then
+  c6_get # 0 eq64 if
+    c5_get S {cm7e - cm7s} :cm7s "/max " :cm7e cli_line_starts if
+      # 5 c5_get # 5 sub cli_parse_u64_line
+      dup # 1 lt if drop # 1 then dup L {{8192}} gt if drop L {{8192}} then
+      cp # 48 add st64
+      S {rm6e - rm6s} :rm6s "[max_tokens=" :rm6e print_str cp # 48 add ld64 print_i64 S {rm7e - rm7s} :rm7s "]\n" :rm7e print_str
+      # 1 c6_set
+    then
+  then
+  c6_get
+)
+
+// --- One Complete Chat Turn (ChatML Encode -> Prefill -> Streaming Decode + Stats) ---
+
+// `( line_len -- )` : appends `line_buf[0..line_len]` into `bpe_in_buf`
+\proc cli_append_line_to_bpe (
+  c0_set
+  # 0 c1_set
+  begin c1_get c0_get lt while
+    bp # 104 add ld64 dup BPE_IN_CAP lt if
+      cp # 24 add ld64 c1_get L {{8191}} and add ld8
+      over bpe_in_buf add st8
+      # 1 add bp # 104 add st64
+    else
+      drop
+    then
+    c1_get # 1 add c1_set
+  repeat
+)
+
+// `( tok_cnt elapsed_ms -- )` : prints `X.XX tok/s`
+\proc cli_print_tps (
+  dup # 1 lt if drop # 1 then
+  i64_to_f64 swap i64_to_f64 \f64(1000.0) fmul swap fdiv print_f64
+)
+
+// One decode step of `cli_run_turn`: returns `1` if EOS/stopped, `0` otherwise
+\proc cli_decode_one_step (
+  sampler_sample c9_set
+  c9_get gp L {{176}} add ld64 eq64
+  c9_get gp L {{184}} add ld64 eq64 or
+  cp # 32 add ld64 mp ld64 # 1 sub ge or if
+    # 1
+  lelse
+    c9_get bpe_qwen_decode_print
+    c9_get cp # 32 add ld64 # 1 qwen35_forward_token
+    cp # 32 add ld64 # 1 add cp # 32 add st64
+    c7_get # 1 add c7_set
+    # 0
+  then
+)
+
+// `( line_len -- )` : runs one ChatML turn using `line_buf[0..line_len]`, preserving multi-turn state
+\proc cli_run_turn (
+  c5_set
+  bpe_in_reset
+  // If continuing an existing conversation, close previous assistant turn first
+  cp # 40 add ld64 # 0 gt if
+    S {ch0e - ch0s} :ch0s "<|im_end|>\n" :ch0e bpe_in_append
+  then
+  S {ch1e - ch1s} :ch1s "<|im_start|>user\n" :ch1e bpe_in_append
+  c5_get cli_append_line_to_bpe
+  S {ch2e - ch2s} :ch2s "<|im_end|>\n<|im_start|>assistant\n<think>\n" :ch2e bpe_in_append
+  cp # 56 add ld64 # 0 eq64 if
+    S {ch3e - ch3s} :ch3s "</think>\n\n" :ch3e bpe_in_append
+  then
+
+  // Encode incremental turn tokens
+  bpe_in_len bpe_qwen_encode c6_set // n_prefill
+
+  // Prefill incremental tokens (branchless `need_logits = (i+1 == n_prefill) & 1`)
+  clock_ms c8_set
+  # 0 c7_set // i = 0..n_prefill
+  begin c7_get c6_get lt while
+    cp # 32 add ld64 mp ld64 # 1 sub lt if
+      bpe_out_ids c7_get L {{16383}} and # 3 shl add ld64
+      cp # 32 add ld64
+      c7_get # 1 add c6_get eq64 # 1 and
+      qwen35_forward_token
+      cp # 32 add ld64 # 1 add cp # 32 add st64
+    then
+    c7_get # 1 add c7_set
+  repeat
+  clock_ms c8_get sub cp L {{176}} add st64 // prefill_ms
+
+  // Decode up to `max_tokens` streaming directly to stdout
+  clock_ms c8_set
+  # 0 c7_set // gen_cnt
+  # 0 cp L {{184}} add st64 // step_i
+  cp # 48 add ld64 cp L {{192}} add st64 // max_steps
+  # 0 cp L {{200}} add st64 // done_flag
+  begin cp L {{184}} add ld64 cp L {{192}} add ld64 lt while
+    cp L {{200}} add ld64 # 0 eq64 if
+      cli_decode_one_step cp L {{200}} add st64
+    then
+    cp L {{184}} add ld64 # 1 add cp L {{184}} add st64
+  repeat
+  clock_ms c8_get sub cp L {{208}} add st64 // decode_ms
+
+  cp # 40 add ld64 # 1 add cp # 40 add st64
+  print_nl
+  S {st1e - st1s} :st1s "[prefill: " :st1e print_str c6_get print_i64
+  S {st2e - st2s} :st2s " tok @ " :st2e print_str c6_get cp L {{176}} add ld64 cli_print_tps
+  S {st3e - st3s} :st3s " tok/s | decode: " :st3e print_str c7_get print_i64
+  S {st4e - st4s} :st4s " tok @ " :st4e print_str c7_get cp L {{208}} add ld64 cli_print_tps
+  S {st5e - st5s} :st5s " tok/s | ctx: " :st5e print_str cp # 32 add ld64 print_i64
+  S {st6e - st6s} :st6s "/" :st6e print_str mp ld64 print_i64
+  S {st7e - st7s} :st7s "]\n" :st7e print_str
+)
+
+// `( -- line_len_or_neg1 )` : returns `PROMPT=` length on single-prompt mode, or reads next stdin line
+\proc cli_next_input (
+  cp # 64 add ld64 # 1 eq64 if
+    # 1 cp # 88 add st64
+    cp # 72 add ld64
+  lelse
+    cli_read_line
+  then
+)
+
+// One iteration of the single-prompt / interactive stdin REPL loop (single call site of `cli_run_turn`)
+\proc cli_repl_step (
+  cp # 88 add ld64 # 0 eq64 if
+    cli_next_input
+    dup # 0 lt if
+      drop # 1 cp # 88 add st64
+    lelse
+      dup # 0 gt if
+        dup cli_handle_cmd # 0 eq64 if
+          cli_run_turn
+        else
+          drop
+        then
+      else
+        drop
+      then
+    then
+  then
+)
+
+// --- Main Entrypoint ---
+
+cli_init_config
+clock_ms cp L {{216}} add st64
+cp # 16 add ld64 gguf_load
+bpe_qwen_init
+cp # 80 add ld64 qwen35_init
+sampler_init
+cli_apply_temp_env
+clock_ms cp L {{216}} add ld64 sub cp L {{224}} add st64
+
+S {bn1e - bn1s} :bn1s "[variant-qwen35] loaded " :bn1e print_str
+gp # 40 add ld64 print_i64 S {bn2e - bn2s} :bn2s "L d=" :bn2e print_str
+gp # 48 add ld64 print_i64 S {bn3e - bn3s} :bn3s " ff=" :bn3e print_str
+gp # 56 add ld64 print_i64 S {bn4e - bn4s} :bn4s " vocab=" :bn4e print_str
+gp L {{160}} add ld64 print_i64 S {bn5e - bn5s} :bn5s " ctx=" :bn5e print_str
+mp ld64 print_i64 S {bn6e - bn6s} :bn6s " init=" :bn6e print_str
+cp L {{224}} add ld64 print_i64 S {bn7e - bn7s} :bn7s "ms\n" :bn7e print_str
+
+# 0 cp L {{232}} add st64
+begin cp L {{232}} add ld64 L {{1000000}} lt while
+  cp # 88 add ld64 # 0 eq64 if
+    cli_repl_step
+    cp L {{232}} add ld64 # 1 add cp L {{232}} add st64
+  else
+    L {{1000000}} cp L {{232}} add st64
+  then
+repeat
+;

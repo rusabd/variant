@@ -1,0 +1,488 @@
+// llm/infer/gguf.var — Pure-Variant GGUF v3 Read-Only mmap Loader & Tensor Table
+//
+// Maps an arbitrary `.gguf` file directly into memory read-only via Trap `# 9 ~`
+// (`mmap_file_ro`, zero disk copy, zero RAM duplication), parses GGUF v3 headers,
+// KV metadata (extracting all `qwen35` hyperparameters + tokenizer array offsets),
+// and builds an O(1) tensor descriptor table (`file_off, ggml_type, ne0, byte_size`)
+// for all layers `0..n_layer-1` plus global tensors (`token_embd`, `output_norm`, `output`).
+//
+// Heap layout: `gp = hp + 512 .. hp + 1023` (512 bytes).
+
+\include_once("../math.var")
+
+// New host traps & extended `V` opcodes for quantized inference
+\macro mmap_file_ro ( # 9 ~ )
+\macro munmap_file  ( # 10 ~ )
+\macro ssilu        ( # 22 V )
+\macro sf32_to_f16  ( # 23 V )
+\macro sf16_to_f32  ( # 24 V )
+\macro ssigmoid     ( # 25 V )
+\macro ge           ( lt not )
+\macro le           ( gt not )
+\macro or           ( not swap not and not )
+\macro TRUE         ( # 0 # 1 sub )
+\macro FALSE        ( # 0 )
+
+\proc gp ( hp L {{512}} add )
+
+\macro TSLOT_ATTN_NORM  ( # 0 )
+\macro TSLOT_POST_NORM  ( # 1 )
+\macro TSLOT_FFN_GATE   ( # 2 )
+\macro TSLOT_FFN_UP     ( # 3 )
+\macro TSLOT_FFN_DOWN   ( # 4 )
+\macro TSLOT_ATTN_Q     ( # 5 )
+\macro TSLOT_ATTN_K     ( # 6 )
+\macro TSLOT_ATTN_V     ( # 7 )
+\macro TSLOT_ATTN_OUT   ( # 8 )
+\macro TSLOT_ATTN_QNORM ( # 9 )
+\macro TSLOT_ATTN_KNORM ( # 10 )
+\macro TSLOT_SSM_QKV    ( # 11 )
+\macro TSLOT_SSM_GATE   ( # 12 )
+\macro TSLOT_SSM_CONV1D ( # 13 )
+\macro TSLOT_SSM_DT     ( # 14 )
+\macro TSLOT_SSM_A      ( # 15 )
+\macro TSLOT_SSM_ALPHA  ( # 16 )
+\macro TSLOT_SSM_BETA   ( # 17 )
+\macro TSLOT_SSM_NORM   ( # 18 )
+\macro TSLOT_SSM_OUT    ( # 19 )
+
+// --- Bounds-Checked GGUF Cursor Readers (preserve r0..r15) ---
+
+\word gguf_fail_oob (
+  S {gfe - gfs} :gfs "error: truncated or invalid GGUF file\n" :gfe print_str
+  # 1 # 0 ~
+)
+
+// `( need_bytes -- cur_off )` : verifies `0 <= cur && cur + need <= gguf_size`, advances cursor
+\word gguf_take (
+  s0_set
+  s0_get # 0 lt if gguf_fail_oob then
+  gp L {{248}} add ld64 s1_set
+  s1_get # 0 lt if gguf_fail_oob then
+  s0_get gp # 8 add ld64 gt if gguf_fail_oob then
+  s1_get gp # 8 add ld64 s0_get sub gt if gguf_fail_oob then
+  s1_get s0_get add gp L {{248}} add st64
+  s1_get
+)
+
+\word gguf_u8 (
+  # 1 gguf_take
+  dup # 0 lt if drop gguf_fail_oob then
+  dup gp # 8 add ld64 # 1 sub gt if drop gguf_fail_oob then
+  gp ld64 add ld8
+)
+
+\word gguf_u16 (
+  # 2 gguf_take
+  dup # 0 lt if drop gguf_fail_oob then
+  dup gp # 8 add ld64 # 2 sub gt if drop gguf_fail_oob then
+  gp ld64 add ld16
+)
+
+\word gguf_u32 (
+  # 4 gguf_take
+  dup # 0 lt if drop gguf_fail_oob then
+  dup gp # 8 add ld64 # 4 sub gt if drop gguf_fail_oob then
+  gp ld64 add ld32
+)
+
+\word gguf_u64 (
+  # 8 gguf_take
+  dup # 0 lt if drop gguf_fail_oob then
+  dup gp # 8 add ld64 # 8 sub gt if drop gguf_fail_oob then
+  gp ld64 add ld64
+)
+
+// `( -- str_off str_len )` : reads GGUF length-prefixed string (without copying)
+\word gguf_str (
+  gguf_u64
+  dup # 0 lt if drop gguf_fail_oob then
+  dup L {{16777216}} gt if drop gguf_fail_oob then
+  dup gguf_take swap
+)
+
+// `( off len -- fnv1a_64 )` : 64-bit FNV-1a hash of a bounds-checked GGUF byte slice
+\word gguf_hash_str (
+  s1_set s0_set
+  s0_get # 0 lt if # 0 ; then
+  s1_get # 0 lt if # 0 ; then
+  s1_get gp # 8 add ld64 gt if # 0 ; then
+  s0_get gp # 8 add ld64 s1_get sub gt if # 0 ; then
+  L {{0xcbf29ce484222325}} s2_set
+  # 0 s3_set
+  begin
+    s3_get s1_get lt
+  while
+    s2_get  gp ld64 s0_get s3_get add add ld8  xor
+    L {{0x100000001b3}} imul64 s2_set
+    s3_get # 1 add s3_set
+  repeat
+  s2_get
+)
+
+// `( vtype -- byte_width_or_0 )`
+\word gguf_scalar_width (
+  s0_set
+  # 0
+  s0_get # 0 byte_eq if drop # 1 then
+  s0_get # 1 byte_eq if drop # 1 then
+  s0_get # 7 byte_eq if drop # 1 then
+  s0_get # 2 byte_eq if drop # 2 then
+  s0_get # 3 byte_eq if drop # 2 then
+  s0_get # 4 byte_eq if drop # 4 then
+  s0_get # 5 byte_eq if drop # 4 then
+  s0_get # 6 byte_eq if drop # 4 then
+  s0_get # 10 byte_eq if drop # 8 then
+  s0_get # 11 byte_eq if drop # 8 then
+  s0_get # 12 byte_eq if drop # 8 then
+)
+
+// `( vtype -- )` : skips any GGUF KV value
+\word gguf_skip_val (
+  dup # 8 byte_eq if drop gguf_str drop drop ; then
+  dup # 9 byte_eq if
+    drop
+    gguf_u32 s2_set
+    gguf_u64
+    dup # 0 lt if drop gguf_fail_oob then
+    dup L {{1048576}} gt if drop gguf_fail_oob then
+    s3_set
+    s2_get # 8 byte_eq if
+      # 0 s4_set
+      begin s4_get s3_get lt while
+        gguf_str drop drop
+        s4_get # 1 add s4_set
+      repeat
+    else
+      s2_get gguf_scalar_width
+      dup # 1 lt if drop gguf_fail_oob then
+      s3_get mul gguf_take drop
+    then
+    ;
+  then
+  gguf_scalar_width
+  dup # 1 lt if drop gguf_fail_oob then
+  gguf_take drop
+)
+
+// `( vtype -- u64_val )`
+\word gguf_read_int_val (
+  dup # 4 byte_eq if drop gguf_u32 ; then
+  dup # 5 byte_eq if drop gguf_u32 ; then
+  dup # 10 byte_eq if drop gguf_u64 ; then
+  dup # 11 byte_eq if drop gguf_u64 ; then
+  dup # 2 byte_eq if drop gguf_u16 ; then
+  dup # 0 byte_eq if drop gguf_u8 ; then
+  gguf_skip_val # 0
+)
+
+// `( vtype -- f64_bits )`
+\word gguf_read_f64_val (
+  dup # 6 byte_eq if drop gguf_u32 f32_to_f64 ; then
+  dup # 12 byte_eq if drop gguf_u64 ; then
+  gguf_skip_val \f64(0.0)
+)
+
+// `( key_hash -- gp_int_slot_off_or_0 )`
+\word gguf_kv_int_slot (
+  s0_set
+  # 0
+  s0_get L {{0x83199fa2aeb7b871}} eq64 if drop L {{240}} then // qwen35.block_count
+  s0_get L {{0xe19c84f509d02522}} eq64 if drop L {{232}} then // qwen35.nextn_predict_layers
+  s0_get L {{0xd1a3f144fb39dc72}} eq64 if drop # 48 then      // qwen35.embedding_length
+  s0_get L {{0x790b06d717ee1263}} eq64 if drop # 56 then      // qwen35.feed_forward_length
+  s0_get L {{0xee3beaaf192b68e6}} eq64 if drop # 64 then      // qwen35.attention.head_count
+  s0_get L {{0xda23f8bd4459ebd2}} eq64 if drop # 72 then      // qwen35.attention.head_count_kv
+  s0_get L {{0x001e66eb5e522fe4}} eq64 if drop # 80 then      // qwen35.attention.key_length
+  s0_get L {{0x72301014e9bd0e8a}} eq64 if drop # 88 then      // qwen35.rope.dimension_count
+  s0_get L {{0x6de068dfe39949e4}} eq64 if drop # 112 then     // qwen35.full_attention_interval
+  s0_get L {{0xbf3d7995f410ee9d}} eq64 if drop # 120 then     // qwen35.ssm.conv_kernel
+  s0_get L {{0x11ebdd48d5a422ca}} eq64 if drop L {{128}} then // qwen35.ssm.state_size
+  s0_get L {{0x6e92dcd8ee1c8830}} eq64 if drop L {{136}} then // qwen35.ssm.group_count
+  s0_get L {{0x6f788534ff65ab32}} eq64 if drop L {{144}} then // qwen35.ssm.time_step_rank
+  s0_get L {{0xf26103e92d217939}} eq64 if drop L {{152}} then // qwen35.ssm.inner_size
+  s0_get L {{0x49f6abaffcc029ca}} eq64 if drop L {{176}} then // tokenizer.ggml.eos_token_id
+  s0_get L {{0x2083528e2e936175}} eq64 if drop L {{184}} then // tokenizer.ggml.bos_token_id
+  s0_get L {{0x5da019878333c408}} eq64 if drop L {{224}} then // general.alignment
+)
+
+// `( key_off key_len vtype -- )`
+\word gguf_handle_kv (
+  gp L {{272}} add st64
+  gguf_hash_str gp L {{256}} add st64
+
+  // Check integer hyperparameter slots (all `gp + 48..240`, 8-byte aligned)
+  gp L {{256}} add ld64 gguf_kv_int_slot
+  dup # 0 gt if
+    dup L {{240}} gt if drop L {{240}} then
+    gp L {{272}} add ld64 gguf_read_int_val
+    swap gp add st64
+    ;
+  then
+  drop
+
+  // Float hyperparameters
+  gp L {{256}} add ld64 L {{0xfc5ef9e0394a9048}} eq64 if // rope.freq_base
+    gp L {{272}} add ld64 gguf_read_f64_val gp # 96 add st64 ;
+  then
+  gp L {{256}} add ld64 L {{0x7f146bdbbb69f0c4}} eq64 if // rms_eps
+    gp L {{272}} add ld64 gguf_read_f64_val gp # 104 add st64 ;
+  then
+
+  // Tokenizer arrays: record start offsets without copying strings
+  gp L {{256}} add ld64 L {{0x7b6aaa746f57e67d}} eq64 if // tokenizer.ggml.tokens
+    gguf_u32 drop
+    gguf_u64 dup L {{262144}} gt if drop gguf_fail_oob then
+    dup gp L {{160}} add st64 s3_set
+    gp L {{248}} add ld64 gp L {{192}} add st64
+    # 0 s4_set
+    begin s4_get s3_get lt while
+      gguf_str drop drop
+      s4_get # 1 add s4_set
+    repeat
+    ;
+  then
+  gp L {{256}} add ld64 L {{0xd59bd67e7fd64b6a}} eq64 if // tokenizer.ggml.merges
+    gguf_u32 drop
+    gguf_u64 dup L {{262144}} gt if drop gguf_fail_oob then
+    dup gp L {{168}} add st64 s3_set
+    gp L {{248}} add ld64 gp L {{200}} add st64
+    # 0 s4_set
+    begin s4_get s3_get lt while
+      gguf_str drop drop
+      s4_get # 1 add s4_set
+    repeat
+    ;
+  then
+  gp L {{256}} add ld64 L {{0x573a080f6967dbf1}} eq64 if // tokenizer.ggml.token_type
+    gguf_u32 drop
+    gguf_u64 dup L {{262144}} gt if drop gguf_fail_oob then
+    s3_set
+    gp L {{248}} add ld64 gp L {{208}} add st64
+    s3_get # 2 shl gguf_take drop
+    ;
+  then
+  gp L {{272}} add ld64 gguf_skip_val
+)
+
+// `( ggml_type ne0 -- row_bytes )`
+\word ggml_calc_row_bytes (
+  s1_set s0_set
+  # 0
+  s0_get # 0 byte_eq if drop s1_get # 2 shl then
+  s0_get # 1 byte_eq if drop s1_get # 1 shl then
+  s0_get # 30 byte_eq if drop s1_get # 1 shl then
+  s0_get # 2 byte_eq if drop s1_get # 5 shr # 18 mul then
+  s0_get # 8 byte_eq if drop s1_get # 5 shr # 34 mul then
+  s0_get # 20 byte_eq if drop s1_get # 5 shr # 18 mul then
+  s0_get # 11 byte_eq if drop s1_get # 8 shr # 110 mul then
+  s0_get # 12 byte_eq if drop s1_get # 8 shr L {{144}} mul then
+  s0_get # 13 byte_eq if drop s1_get # 8 shr L {{176}} mul then
+  s0_get # 14 byte_eq if drop s1_get # 8 shr L {{210}} mul then
+  s0_get # 21 byte_eq if drop s1_get # 8 shr # 110 mul then
+  s0_get # 23 byte_eq if drop s1_get # 8 shr L {{136}} mul then
+)
+
+// `( suffix_hash -- slot_0_to_19_or_neg1 )`
+\word gguf_match_blk_suffix (
+  s0_set
+  # 0 # 1 sub
+  s0_get L {{0x1a22425091f80869}} eq64 if drop TSLOT_ATTN_NORM then
+  s0_get L {{0xf72f279593d8bff9}} eq64 if drop TSLOT_POST_NORM then
+  s0_get L {{0xc892ea3cc41e838d}} eq64 if drop TSLOT_FFN_GATE then
+  s0_get L {{0x58465d6dc463c84f}} eq64 if drop TSLOT_FFN_UP then
+  s0_get L {{0x517f50ee072729fc}} eq64 if drop TSLOT_FFN_DOWN then
+  s0_get L {{0x4d9e8a1ceda24f28}} eq64 if drop TSLOT_ATTN_Q then
+  s0_get L {{0xa1cbb3eeb398702a}} eq64 if drop TSLOT_ATTN_K then
+  s0_get L {{0xf1dbb24d0201deef}} eq64 if drop TSLOT_ATTN_V then
+  s0_get L {{0x1187e30847fe08d0}} eq64 if drop TSLOT_ATTN_OUT then
+  s0_get L {{0x1be69e790296e621}} eq64 if drop TSLOT_ATTN_QNORM then
+  s0_get L {{0x98e635ded851580f}} eq64 if drop TSLOT_ATTN_KNORM then
+  s0_get L {{0xc15dffa745faf253}} eq64 if drop TSLOT_SSM_QKV then
+  s0_get L {{0xc6be968e1f97cc96}} eq64 if drop TSLOT_SSM_GATE then
+  s0_get L {{0x95988f543ee440de}} eq64 if drop TSLOT_SSM_CONV1D then
+  s0_get L {{0x6b5a9c7d7c1a9dca}} eq64 if drop TSLOT_SSM_DT then
+  s0_get L {{0x26b18a83c90c93ca}} eq64 if drop TSLOT_SSM_A then
+  s0_get L {{0x74415c3c937355c1}} eq64 if drop TSLOT_SSM_ALPHA then
+  s0_get L {{0xf21af86b6c908545}} eq64 if drop TSLOT_SSM_BETA then
+  s0_get L {{0x531176def6f62d2d}} eq64 if drop TSLOT_SSM_NORM then
+  s0_get L {{0x16ed7a33cca1a531}} eq64 if drop TSLOT_SSM_OUT then
+)
+
+\word gguf_is_digit_at (
+  dup # 0 lt if drop FALSE ; then
+  dup gp # 8 add ld64 # 1 sub gt if drop FALSE ; then
+  gp ld64 add ld8 dup # '0' lt not swap # '9' gt not and
+)
+
+\word gguf_digit_step (
+  s0_get # 0 lt if # 0 # 1 sub ; then
+  s0_get gp # 8 add ld64 # 1 sub gt if # 0 # 1 sub ; then
+  s2_get # 10 mul  gp ld64 s0_get add ld8 # '0' sub  add s2_set
+  s0_get # 1 add s0_set
+  s3_get # 1 add s3_set
+  # 0
+)
+
+// `( name_off name_len -- slot_idx_or_neg1 )`
+\word gguf_match_tensor_slot (
+  gp L {{288}} add st64
+  gp L {{280}} add st64
+
+  gp L {{280}} add ld64 gp L {{288}} add ld64 gguf_hash_str s4_set
+  s4_get L {{0x2d85b88e70e67727}} eq64 if # 0 ; then // token_embd.weight
+  s4_get L {{0x6671513829038503}} eq64 if # 1 ; then // output_norm.weight
+  s4_get L {{0x6d1cf81ef83b28c6}} eq64 if # 2 ; then // output.weight
+
+  // Check `"blk."` prefix (`len >= 6`, `u32 == 0x2e6b6c62`)
+  gp L {{288}} add ld64 # 6 lt if # 0 # 1 sub ; then
+  gp L {{280}} add ld64 dup # 0 lt if drop # 0 # 1 sub ; then
+  dup gp # 8 add ld64 # 4 sub gt if drop # 0 # 1 sub ; then
+  gp ld64 add ld32 L {{0x2e6b6c62}} eq64 not if # 0 # 1 sub ; then
+
+  // Parse decimal layer index after `"blk."` until `'.'` (max 3 digits)
+  gp L {{280}} add ld64 # 4 add s0_set
+  gp L {{280}} add ld64 gp L {{288}} add ld64 add s1_set
+  # 0 s2_set
+  # 0 s3_set
+  begin
+    s0_get s1_get lt s3_get # 4 lt and s0_get gguf_is_digit_at and
+  while
+    gguf_digit_step drop
+  repeat
+  s3_get # 1 lt if # 0 # 1 sub ; then
+  s2_get L {{127}} gt if # 0 # 1 sub ; then
+  s0_get s1_get lt not if # 0 # 1 sub ; then
+  s0_get # 0 lt if # 0 # 1 sub ; then
+  s0_get gp # 8 add ld64 # 1 sub gt if # 0 # 1 sub ; then
+  gp ld64 s0_get add ld8 # '.' byte_eq not if # 0 # 1 sub ; then
+
+  s2_get # 24 mul # 8 add gp L {{312}} add st64
+  s0_get # 1 add  s1_get s0_get # 1 add sub  gguf_hash_str
+  gguf_match_blk_suffix
+  dup # 0 lt if ; then
+  gp L {{312}} add ld64 add
+)
+
+\word gguf_read_one_tensor (
+  gguf_str gguf_match_tensor_slot w 1
+  gguf_u32 dup # 8 gt if drop gguf_fail_oob then w 2
+  # 1 w 3
+  # 1 w 4
+  # 0 w 5
+  begin r 5 r 2 lt while
+    gguf_u64
+    dup # 0 lt if drop gguf_fail_oob then
+    dup L {{1048576}} gt if drop gguf_fail_oob then
+    r 5 # 1 lt if w 3 else r 4 mul w 4 then
+    r 5 # 1 add w 5
+  repeat
+  gguf_u32 w 6
+  gguf_u64 w 7
+  r 1 # 0 lt not if
+    r 1 L {{3079}} gt not if
+      gp L {{216}} add ld64 r 1 # 5 shl add w 8
+      r 7 r 8 st64
+      r 6 r 8 # 8 add st64
+      r 3 r 8 # 16 add st64
+      r 6 r 3 ggml_calc_row_bytes r 4 mul r 8 # 24 add st64
+    then
+  then
+)
+
+// `( path_cstr -- )` : opens, read-only mmaps, and parses a GGUF v3 file
+\word gguf_finalize_tensor (
+  gp L {{216}} add ld64 swap # 5 shl add w 8
+  r 8 # 24 add ld64 # 0 gt if
+    r 8 ld64 gp # 32 add ld64 add dup r 8 st64 w 7
+    r 8 # 24 add ld64 w 6
+    r 6 gp # 8 add ld64 gt if gguf_fail_oob then
+    r 7 gp # 8 add ld64 r 6 sub gt if gguf_fail_oob then
+  then
+)
+
+\word gguf_load (
+  open_ro dup # 0 lt if
+    S {goe - gos} :gos "error: cannot open GGUF file\n" :goe print_str
+    # 1 # 0 ~
+  then
+  w 3
+  r 3 file_size_fd w 4
+  r 4 # 64 lt if
+    S {gse - gss} :gss "error: GGUF file too small\n" :gse print_str
+    # 1 # 0 ~
+  then
+  r 4 L {{68719476736}} gt if
+    S {gle - gls} :gls "error: GGUF file > 64 GiB\n" :gle print_str
+    # 1 # 0 ~
+  then
+  r 3 r 4 mmap_file_ro gp st64
+  r 4 gp # 8 add st64
+  r 3 close_fd
+
+  # 0 gp L {{248}} add st64
+  # 32 gp L {{224}} add st64
+  # 0 gp L {{232}} add st64
+  # 4 gp # 112 add st64
+  \f64(10000000.0) gp # 96 add st64
+  \f64(1e-6) gp # 104 add st64
+  # 0 gp L {{192}} add st64
+  # 0 gp L {{200}} add st64
+  # 0 gp L {{208}} add st64
+  L {{248046}} gp L {{176}} add st64
+  L {{248044}} gp L {{184}} add st64
+
+  gguf_u32 L {{0x46554747}} eq64 not if
+    S {gme - gms} :gms "error: bad GGUF magic\n" :gme print_str
+    # 1 # 0 ~
+  then
+  gguf_u32 # 3 eq64 not if
+    S {gve - gvs} :gvs "error: only GGUF v3 is supported\n" :gve print_str
+    # 1 # 0 ~
+  then
+
+  gguf_u64 dup # 0 lt if drop gguf_fail_oob then dup L {{4096}} gt if drop gguf_fail_oob then gp # 16 add st64
+  gguf_u64 dup # 0 lt if drop gguf_fail_oob then dup L {{4096}} gt if drop gguf_fail_oob then gp # 24 add st64
+
+  # 0 w 0
+  begin
+    r 0 gp # 24 add ld64 lt
+  while
+    gguf_str gguf_u32 gguf_handle_kv
+    r 0 # 1 add w 0
+  repeat
+
+  gp L {{240}} add ld64 gp L {{232}} add ld64 sub
+  dup # 1 lt if drop # 1 then
+  dup L {{128}} gt if drop L {{128}} then
+  gp # 40 add st64
+
+  L {{131072}} # 3 ~ dup gp L {{216}} add st64
+  L {{16384}} vzero
+
+  # 0 w 0
+  begin
+    r 0 gp # 16 add ld64 lt
+  while
+    gguf_read_one_tensor
+    r 0 # 1 add w 0
+  repeat
+
+  gp L {{224}} add ld64 dup # 1 lt if drop # 32 then w 2
+  gp L {{248}} add ld64 r 2 # 1 sub add r 2 udiv r 2 mul
+  dup gp # 8 add ld64 gt if drop gguf_fail_oob then
+  gp # 32 add st64
+
+  # 0 w 0
+  begin
+    r 0 L {{3080}} lt
+  while
+    r 0 gguf_finalize_tensor
+    r 0 # 1 add w 0
+  repeat
+
+  // Tied embeddings fallback if `output.weight` (slot 2) is absent
+  gp L {{216}} add ld64 # 64 add # 24 add ld64 # 1 lt if
+    gp L {{216}} add ld64  gp L {{216}} add ld64 # 64 add  # 32 # 0 v
+  then
+)

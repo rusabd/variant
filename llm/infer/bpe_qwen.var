@@ -1,0 +1,982 @@
+// llm/infer/bpe_qwen.var — Pure-Variant 248K-Vocab GPT-2/Qwen3.5 BPE Tokenizer & ChatML
+//
+// Reads `tokenizer.ggml.tokens`, `tokenizer.ggml.merges`, and `tokenizer.ggml.token_type`
+// directly from the read-only mmap'd GGUF file loaded by `gguf.var` (zero string copies),
+// builds open-addressing FNV-1a hash tables (`512K` slots each), and implements:
+//   - `bpe_qwen_init`          : `( -- )` builds vocab, merges, byte<->unicode & special tables
+//   - `bpe_in_reset`           : `( -- )` resets `in_buf` write length to 0
+//   - `bpe_in_append`          : `( src_ptr src_len -- )` appends bytes into `in_buf`
+//   - `bpe_qwen_encode`        : `( text_len -- n_tok )` encodes `in_buf[0..text_len]` -> `out_ids[0..n_tok]`
+//   - `bpe_qwen_decode_print`  : `( tok_id -- )` decodes GPT-2 unicode -> raw UTF-8 bytes to stdout
+//   - `bpe_qwen_is_special`    : `( tok_id -- flag )` (token_type == 3 or 4)
+//   - `bpe_chatml_append_turn` : `( role_is_user content_ptr content_len -- )` appends ChatML turn to `in_buf`
+//
+// Heap layout: `bp = hp + 1024 .. hp + 1535` (512 bytes):
+//   bp + 0   : tok_offs      (262144 * 8 B) file offset of each token's bytes in `gguf_base`
+//   bp + 8   : tok_lens      (262144 * 4 B) byte length of each token
+//   bp + 16  : str_ht        (524288 * 16 B) [hash_nz (u64), tok_id (u64)]
+//   bp + 24  : merge_ht      (524288 * 16 B) [key_nz (((idA<<24)|idB)+1), val ((rank<<24)|idM)]
+//   bp + 32  : byte_to_tok   (256 * 8 B) raw byte -> base token ID
+//   bp + 40  : cp_to_byte    (512 B) GPT-2 codepoint 0..323 -> raw byte
+//   bp + 48  : special_ids   (256 * 8 B) special/control token IDs sorted longest-first
+//   bp + 56  : n_special     count of special tokens
+//   bp + 64  : work_ids      (16384 * 8 B) scratch BPE piece token buffer
+//   bp + 72  : dec_buf       (4096 B) scratch stdout decode buffer
+//   bp + 80  : enc_tmp       (64 B) scratch 2-byte UTF-8 buffer
+//   bp + 88  : in_buf        (65536 B) UTF-8 input text buffer
+//   bp + 96  : out_ids       (16384 * 8 B) encoded token IDs output buffer
+//   bp + 104 : in_len        current byte length in `in_buf`
+//   bp + 112..287 : internal scratch slots `b0..b21`
+
+\include_once("gguf.var")
+
+\proc bp ( hp L {{1024}} add )
+
+\macro BPE_HT_SLOTS ( L {{524288}} )
+\macro BPE_HT_MASK  ( L {{524287}} )
+\macro BPE_IN_CAP   ( L {{65536}} )
+\macro BPE_OUT_CAP  ( L {{16384}} )
+
+\macro bpe_in_buf  ( bp # 88 add ld64 )
+\macro bpe_out_ids ( bp # 96 add ld64 )
+\macro bpe_in_len  ( bp # 104 add ld64 )
+
+// Internal scratch slots in `bp + 112 .. bp + 287`
+\macro b0_get  ( bp # 112 add ld64 )
+\macro b0_set  ( bp # 112 add st64 )
+\macro b1_get  ( bp # 120 add ld64 )
+\macro b1_set  ( bp # 120 add st64 )
+\macro b2_get  ( bp L {{128}} add ld64 )
+\macro b2_set  ( bp L {{128}} add st64 )
+\macro b3_get  ( bp L {{136}} add ld64 )
+\macro b3_set  ( bp L {{136}} add st64 )
+\macro b4_get  ( bp L {{144}} add ld64 )
+\macro b4_set  ( bp L {{144}} add st64 )
+\macro b5_get  ( bp L {{152}} add ld64 )
+\macro b5_set  ( bp L {{152}} add st64 )
+\macro b6_get  ( bp L {{160}} add ld64 )
+\macro b6_set  ( bp L {{160}} add st64 )
+\macro b7_get  ( bp L {{168}} add ld64 )
+\macro b7_set  ( bp L {{168}} add st64 )
+\macro b8_get  ( bp L {{176}} add ld64 )
+\macro b8_set  ( bp L {{176}} add st64 )
+\macro b9_get  ( bp L {{184}} add ld64 )
+\macro b9_set  ( bp L {{184}} add st64 )
+\macro b10_get ( bp L {{192}} add ld64 )
+\macro b10_set ( bp L {{192}} add st64 )
+\macro b11_get ( bp L {{200}} add ld64 )
+\macro b11_set ( bp L {{200}} add st64 )
+\macro b12_get ( bp L {{208}} add ld64 )
+\macro b12_set ( bp L {{208}} add st64 )
+\macro b13_get ( bp L {{216}} add ld64 )
+\macro b13_set ( bp L {{216}} add st64 )
+\macro b14_get ( bp L {{224}} add ld64 )
+\macro b14_set ( bp L {{224}} add st64 )
+\macro b15_get ( bp L {{232}} add ld64 )
+\macro b15_set ( bp L {{232}} add st64 )
+
+// --- Bounds-Checked GGUF Slice Hashing & Comparison ---
+
+// `( off -- byte_or_0 )` : locally bounds-checked read of `gguf_base[off]` (single exit for fast PCC)
+\proc bpe_gguf_u8 (
+  dup # 0 lt not over gp # 8 add ld64 lt and if
+    gp ld64 add ld8
+  else
+    drop # 0
+  then
+)
+
+// `( off len -- hash_nz )` : 64-bit FNV-1a of `gguf_base[off .. off+len]`, nonzero (single exit)
+\proc bpe_hash_gguf (
+  s1_set s0_set
+  # 1 s2_set
+  s0_get # 0 ge s1_get # 0 ge and s1_get L {{16777216}} le and if
+    L {{0xcbf29ce484222325}} s2_set
+    # 0 s3_set
+    begin s3_get s1_get lt while
+      s2_get s0_get s3_get add bpe_gguf_u8 xor L {{0x100000001b3}} mul s2_set
+      s3_get # 1 add s3_set
+    repeat
+    s2_get # 0 eq64 if # 1 s2_set then
+  then
+  s2_get
+)
+
+// `( offA lenA offB lenB -- hash_nz )` : FNV-1a of `gguf[A] || gguf[B]` (single exit)
+\proc bpe_hash_gguf_concat (
+  b3_set b2_set b1_set b0_set
+  # 1 s2_set
+  b0_get # 0 ge b1_get # 0 ge and b1_get L {{16777216}} le and
+  b2_get # 0 ge and b3_get # 0 ge and b3_get L {{16777216}} le and if
+    L {{0xcbf29ce484222325}} s2_set
+    # 0 s3_set
+    begin s3_get b1_get lt while
+      s2_get b0_get s3_get add bpe_gguf_u8 xor L {{0x100000001b3}} mul s2_set
+      s3_get # 1 add s3_set
+    repeat
+    # 0 s3_set
+    begin s3_get b3_get lt while
+      s2_get b2_get s3_get add bpe_gguf_u8 xor L {{0x100000001b3}} mul s2_set
+      s3_get # 1 add s3_set
+    repeat
+    s2_get # 0 eq64 if # 1 s2_set then
+  then
+  s2_get
+)
+
+// `( off1 off2 len -- eq_flag )` : compares two bounds-checked GGUF slices (single exit)
+\proc bpe_gguf_eq_gguf (
+  s2_set s1_set s0_set
+  FALSE s4_set
+  s0_get # 0 ge s1_get # 0 ge and s2_get # 0 ge and s2_get L {{16777216}} le and if
+    TRUE s4_set
+    # 0 s3_set
+    begin s3_get s2_get lt while
+      s0_get s3_get add bpe_gguf_u8
+      s1_get s3_get add bpe_gguf_u8
+      eq64 not if FALSE s4_set then
+      s3_get # 1 add s3_set
+    repeat
+  then
+  s4_get
+)
+
+// `( tok_id off len -- eq_flag )` : compares token `tok_id` in GGUF against `gguf[off..off+len]` (single exit)
+\proc bpe_tok_eq_gguf (
+  b1_set b0_set
+  L {{262143}} and b2_set
+  bp # 8 add ld64 b2_get # 2 shl add ld32 b1_get eq64 if
+    bp ld64 b2_get # 3 shl add ld64 b0_get b1_get bpe_gguf_eq_gguf
+  else
+    FALSE
+  then
+)
+
+// `( tok_id offA lenA offB lenB -- eq_flag )` : compares token `tok_id` against `gguf[A] || gguf[B]` (single exit)
+\proc bpe_tok_eq_gguf_concat (
+  b4_set b3_set b2_set b1_set
+  L {{262143}} and b0_set
+  FALSE b5_set
+  bp # 8 add ld64 b0_get # 2 shl add ld32 b2_get b4_get add eq64 if
+    bp ld64 b0_get # 3 shl add ld64
+    dup b1_get b2_get bpe_gguf_eq_gguf if
+      b2_get add b3_get b4_get bpe_gguf_eq_gguf b5_set
+    else
+      drop
+    then
+  then
+  b5_get
+)
+
+// `( tok_id len -- eq_flag )` : compares token `tok_id` against `enc_tmp[0..len]` (`len <= 3`, single exit)
+\proc bpe_tok_eq_enctmp (
+  # 3 and b1_set
+  L {{262143}} and b0_set
+  FALSE s4_set
+  bp # 8 add ld64 b0_get # 2 shl add ld32 b1_get eq64 if
+    bp ld64 b0_get # 3 shl add ld64 b2_set
+    b2_get # 0 ge if
+      TRUE s4_set
+      # 0 s3_set
+      begin s3_get b1_get lt while
+        b2_get s3_get add bpe_gguf_u8
+        bp # 80 add ld64 s3_get add ld8
+        eq64 not if FALSE s4_set then
+        s3_get # 1 add s3_set
+      repeat
+    then
+  then
+  s4_get
+)
+
+// --- `str_ht` Insert & Lookup ---
+
+// `( -- done_flag )` : one probe step of `bpe_str_ht_insert` (single exit)
+\proc bpe_str_ht_insert_step (
+  s6_get BPE_HT_MASK and # 4 shl bp # 16 add ld64 add
+  dup ld64 # 0 eq64 if
+    dup s4_get swap st64
+    s5_get swap # 8 add st64
+    TRUE
+  else
+    drop
+    s6_get # 1 add s6_set
+    FALSE
+  then
+)
+
+// `( hash_nz tok_id -- )`
+\proc bpe_str_ht_insert (
+  s5_set s4_set
+  s4_get s6_set
+  # 0 s3_set
+  begin s3_get BPE_HT_SLOTS lt while
+    bpe_str_ht_insert_step if BPE_HT_SLOTS s3_set else s3_get # 1 add s3_set then
+  repeat
+)
+
+// `( -- state )` : `-2`=continue, `-1`=miss, `>=0`=found tok_id (single exit)
+\proc bpe_str_ht_find_gguf_step (
+  # 0 # 2 sub s5_set
+  bp # 16 add ld64 b9_get BPE_HT_MASK and # 4 shl add ld64
+  dup # 0 eq64 if
+    drop # 0 # 1 sub s5_set
+  lelse
+    b8_get eq64 if
+      bp # 16 add ld64 b9_get BPE_HT_MASK and # 4 shl add # 8 add ld64
+      dup b6_get b7_get bpe_tok_eq_gguf if s5_set else drop then
+    then
+  then
+  s5_get # 0 # 2 sub eq64 if b9_get # 1 add b9_set then
+  s5_get
+)
+
+// `( off len -- tok_id_or_neg1 )` : looks up `gguf[off..off+len]` in `str_ht`
+\proc bpe_str_ht_find_gguf (
+  b7_set b6_set
+  b6_get b7_get bpe_hash_gguf b8_set
+  b8_get b9_set
+  # 0 # 2 sub b11_set
+  # 0 b10_set
+  begin b10_get BPE_HT_SLOTS lt while
+    bpe_str_ht_find_gguf_step dup # 0 # 2 sub eq64 not if
+      b11_set BPE_HT_SLOTS b10_set
+    else
+      drop b10_get # 1 add b10_set
+    then
+  repeat
+  b11_get dup # 0 lt if drop # 0 # 1 sub then
+)
+
+// `( -- state )` : `-2`=continue, `-1`=miss, `>=0`=found tok_id (single exit)
+\proc bpe_str_ht_find_concat_step (
+  # 0 # 2 sub s5_set
+  bp # 16 add ld64 b11_get BPE_HT_MASK and # 4 shl add ld64
+  dup # 0 eq64 if
+    drop # 0 # 1 sub s5_set
+  lelse
+    b10_get eq64 if
+      bp # 16 add ld64 b11_get BPE_HT_MASK and # 4 shl add # 8 add ld64
+      dup b6_get b7_get b8_get b9_get bpe_tok_eq_gguf_concat if s5_set else drop then
+    then
+  then
+  s5_get # 0 # 2 sub eq64 if b11_get # 1 add b11_set then
+  s5_get
+)
+
+// `( offA lenA offB lenB -- tok_id_or_neg1 )` : looks up `gguf[A] || gguf[B]` in `str_ht`
+\proc bpe_str_ht_find_gguf_concat (
+  b9_set b8_set b7_set b6_set
+  b6_get b7_get b8_get b9_get bpe_hash_gguf_concat b10_set
+  b10_get b11_set
+  # 0 # 2 sub b13_set
+  # 0 b12_set
+  begin b12_get BPE_HT_SLOTS lt while
+    bpe_str_ht_find_concat_step dup # 0 # 2 sub eq64 not if
+      b13_set BPE_HT_SLOTS b12_set
+    else
+      drop b12_get # 1 add b12_set
+    then
+  repeat
+  b13_get dup # 0 lt if drop # 0 # 1 sub then
+)
+
+// `( -- state )` : `-2`=continue, `-1`=miss, `>=0`=found tok_id (single exit)
+\proc bpe_str_ht_find_enctmp_step (
+  # 0 # 2 sub s5_set
+  bp # 16 add ld64 b9_get BPE_HT_MASK and # 4 shl add ld64
+  dup # 0 eq64 if
+    drop # 0 # 1 sub s5_set
+  lelse
+    b8_get eq64 if
+      bp # 16 add ld64 b9_get BPE_HT_MASK and # 4 shl add # 8 add ld64
+      dup b7_get bpe_tok_eq_enctmp if s5_set else drop then
+    then
+  then
+  s5_get # 0 # 2 sub eq64 if b9_get # 1 add b9_set then
+  s5_get
+)
+
+// `( len -- tok_id_or_neg1 )` : looks up `enc_tmp[0..len]` (`len <= 3`) in `str_ht`
+\proc bpe_str_ht_find_enctmp (
+  # 3 and b7_set
+  L {{0xcbf29ce484222325}} s2_set
+  # 0 s3_set
+  begin s3_get b7_get lt while
+    s2_get bp # 80 add ld64 s3_get add ld8 xor L {{0x100000001b3}} mul s2_set
+    s3_get # 1 add s3_set
+  repeat
+  s2_get dup # 0 eq64 if drop # 1 then b8_set
+  b8_get b9_set
+  # 0 # 2 sub b11_set
+  # 0 b10_set
+  begin b10_get BPE_HT_SLOTS lt while
+    bpe_str_ht_find_enctmp_step dup # 0 # 2 sub eq64 not if
+      b11_set BPE_HT_SLOTS b10_set
+    else
+      drop b10_get # 1 add b10_set
+    then
+  repeat
+  b11_get dup # 0 lt if drop # 0 # 1 sub then
+)
+
+// --- `merge_ht` Insert & Lookup ---
+
+\proc bpe_merge_ht_insert_step (
+  bp # 24 add ld64 s6_get BPE_HT_MASK and # 4 shl add ld64
+  dup # 0 eq64 if
+    drop
+    s4_get bp # 24 add ld64 s6_get BPE_HT_MASK and # 4 shl add st64
+    s5_get bp # 24 add ld64 s6_get BPE_HT_MASK and # 4 shl add # 8 add st64
+    TRUE
+  lelse
+    s4_get eq64 if
+      TRUE
+    else
+      s6_get # 1 add s6_set
+      FALSE
+    then
+  then
+)
+
+// `( key_nz val -- )`
+\proc bpe_merge_ht_insert (
+  s5_set s4_set
+  s4_get L {{0x9e3779b97f4a7c15}} mul # 45 shr s6_set
+  # 0 s3_set
+  begin s3_get BPE_HT_SLOTS lt while
+    bpe_merge_ht_insert_step if BPE_HT_SLOTS s3_set else s3_get # 1 add s3_set then
+  repeat
+)
+
+\proc bpe_merge_ht_find_step (
+  # 0 # 2 sub b0_set
+  bp # 24 add ld64 s6_get BPE_HT_MASK and # 4 shl add ld64
+  dup # 0 eq64 if
+    drop # 0 # 1 sub b0_set
+  else
+    s4_get eq64 if
+      bp # 24 add ld64 s6_get BPE_HT_MASK and # 4 shl add # 8 add ld64 b0_set
+    then
+  then
+  b0_get # 0 # 2 sub eq64 if s6_get # 1 add s6_set then
+  b0_get
+)
+
+// `( idA idB -- val_or_neg1 )` where `val = (rank << 24) | idM`
+\proc bpe_merge_ht_find (
+  swap # 24 shl or # 1 add s4_set
+  s4_get L {{0x9e3779b97f4a7c15}} mul # 45 shr s6_set
+  # 0 # 2 sub s5_set
+  # 0 s3_set
+  begin s3_get BPE_HT_SLOTS lt while
+    bpe_merge_ht_find_step dup # 0 # 2 sub eq64 not if
+      s5_set BPE_HT_SLOTS s3_set
+    else
+      drop s3_get # 1 add s3_set
+    then
+  repeat
+  s5_get dup # 0 lt if drop # 0 # 1 sub then
+)
+
+// --- Token Type & Initialization Helpers ---
+
+// `( tok_id -- type_i32 )` : reads `tokenizer.ggml.token_type[tok_id]` (or 1 if absent, single exit; preserves b0..b15!)
+\proc bpe_token_type (
+  s0_set
+  # 1 s1_set
+  gp L {{208}} add ld64 # 0 gt s0_get # 0 ge and s0_get gp L {{160}} add ld64 lt and if
+    gp L {{208}} add ld64 s0_get # 2 shl add
+    dup # 0 ge over gp # 8 add ld64 # 4 sub le and if
+      gp ld64 add ld32 s1_set
+    else
+      drop
+    then
+  then
+  s1_get
+)
+
+// `( tok_id -- flag )` : true iff token_type == 3 (control) or 4 (user-defined special)
+\proc bpe_qwen_is_special (
+  bpe_token_type dup # 3 eq64 swap # 4 eq64 or
+)
+
+// `( tok_id -- )` : indexes one token from GGUF cursor into `tok_offs`, `tok_lens`, `str_ht`, `special_ids`
+\proc bpe_init_one_tok (
+  L {{262143}} and w 1
+  gguf_str w 3 w 2
+  r 2 bp ld64 r 1 # 3 shl add st64
+  r 3 bp # 8 add ld64 r 1 # 2 shl add st32
+  r 2 r 3 bpe_hash_gguf r 1 bpe_str_ht_insert
+  r 1 bpe_qwen_is_special if
+    bp # 56 add ld64 dup L {{255}} lt if
+      r 1 over # 3 shl bp # 48 add ld64 add st64
+      # 1 add bp # 56 add st64
+    else
+      drop
+    then
+  then
+)
+
+// `( rank -- )` : parses one `"tokA tokB"` merge string from GGUF cursor & inserts into `merge_ht` (single exit)
+\proc bpe_init_one_merge (
+  w 1
+  gguf_str w 3 w 2
+  r 2 # 0 ge r 3 # 3 ge and r 3 gp # 8 add ld64 le and
+  r 2 gp # 8 add ld64 r 3 sub le and if
+    r 3 # 1 sub w 9
+    # 0 # 2 sub w 4
+    # 1 w 5
+    begin r 5 r 9 lt while
+      r 4 # 0 lt if
+        r 2 r 5 add bpe_gguf_u8 # 32 eq64 if r 5 w 4 then
+      then
+      r 5 # 1 add w 5
+    repeat
+    r 4 # 1 ge r 4 r 9 lt and if
+      r 2 r 4 bpe_str_ht_find_gguf w 6
+      r 2 r 4 add # 1 add  r 3 r 4 sub # 1 sub  bpe_str_ht_find_gguf w 7
+      r 2 r 4  r 2 r 4 add # 1 add  r 3 r 4 sub # 1 sub  bpe_str_ht_find_gguf_concat w 8
+      r 6 # 0 ge r 7 # 0 ge and r 8 # 0 ge and if
+        r 6 # 24 shl r 7 or # 1 add
+        r 1 # 24 shl r 8 or
+        bpe_merge_ht_insert
+      then
+    then
+  then
+)
+
+// `( b -- is_direct_gpt2_flag )` : true for 33..=126, 161..=172, 174..=255 (single exit)
+\proc bpe_is_direct_byte (
+  s0_set
+  s0_get # 33 ge s0_get # 126 le and
+  s0_get L {{161}} ge s0_get L {{172}} le and or
+  s0_get L {{174}} ge s0_get L {{255}} le and or
+)
+
+// `( b cp -- )` : records `cp_to_byte[cp] = b` and `byte_to_tok[b] = str_ht_find(utf8(cp))`
+\proc bpe_register_byte_cp (
+  w 3 w 2
+  r 3 L {{511}} and w 3
+  r 2 bp # 40 add ld64 r 3 add st8
+  r 3 # 128 lt if
+    r 3 bp # 80 add ld64 st8
+    # 1 bpe_str_ht_find_enctmp
+  else
+    # 192 r 3 # 6 shr or bp # 80 add ld64 st8
+    # 128 r 3 # 63 and or bp # 80 add ld64 # 1 add st8
+    # 2 bpe_str_ht_find_enctmp
+  then
+  bp # 32 add ld64 r 2 # 255 and # 3 shl add st64
+)
+
+// `( -- )` : builds `byte_to_tok[0..255]` and `cp_to_byte[0..323]`
+\proc bpe_build_byte_tables (
+  L {{256}} w 4
+  # 0 w 0
+  begin r 0 L {{256}} lt while
+    r 0 bpe_is_direct_byte if
+      r 0 r 0 bpe_register_byte_cp
+    else
+      r 0 r 4 bpe_register_byte_cp
+      r 4 # 1 add w 4
+    then
+    r 0 # 1 add w 0
+  repeat
+)
+
+\proc bpe_sort_specials_cmp (
+  bp # 48 add ld64 r 1 # 255 and # 3 shl add ld64 w 2
+  bp # 48 add ld64 r 1 # 1 add # 255 and # 3 shl add ld64 w 3
+  bp # 8 add ld64 r 2 L {{262143}} and # 2 shl add ld32
+  bp # 8 add ld64 r 3 L {{262143}} and # 2 shl add ld32 lt if
+    r 3 bp # 48 add ld64 r 1 # 255 and # 3 shl add st64
+    r 2 bp # 48 add ld64 r 1 # 1 add # 255 and # 3 shl add st64
+  then
+)
+
+// Clean descending bubble-sort pass on `special_ids[0..n_special]` (n_special <= 64)
+\proc bpe_sort_specials_pass (
+  bp # 56 add ld64 # 1 sub w 9
+  # 0 w 1
+  begin r 1 r 9 lt while
+    bpe_sort_specials_cmp
+    r 1 # 1 add w 1
+  repeat
+)
+
+// `( -- )` : initializes all BPE tables from the already-loaded GGUF in `gp`
+\proc bpe_qwen_init (
+  L {{2097152}} # 3 ~ dup bp st64 L {{262144}} vzero
+  L {{1048576}} # 3 ~ dup bp # 8 add st64 L {{131072}} vzero
+  L {{8388608}} # 3 ~ dup bp # 16 add st64 L {{1048576}} vzero
+  L {{8388608}} # 3 ~ dup bp # 24 add st64 L {{1048576}} vzero
+  L {{2048}}    # 3 ~ dup bp # 32 add st64 L {{256}} vzero
+  L {{512}}     # 3 ~ dup bp # 40 add st64 # 64 vzero
+  L {{2048}}    # 3 ~ dup bp # 48 add st64 L {{256}} vzero
+  # 0 bp # 56 add st64
+  L {{131072}}  # 3 ~ bp # 64 add st64
+  L {{4096}}    # 3 ~ bp # 72 add st64
+  # 64          # 3 ~ bp # 80 add st64
+  BPE_IN_CAP    # 3 ~ bp # 88 add st64
+  L {{131072}}  # 3 ~ bp # 96 add st64
+  # 0 bp # 104 add st64
+
+  // Pass 1: index all `n_vocab` tokens
+  gp L {{192}} add ld64 gp L {{248}} add st64
+  # 0 w 0
+  begin r 0 gp L {{160}} add ld64 lt while
+    r 0 bpe_init_one_tok
+    r 0 # 1 add w 0
+  repeat
+
+  // Sort `special_ids` descending by byte length
+  # 0 w 0
+  begin r 0 bp # 56 add ld64 lt while
+    bpe_sort_specials_pass
+    r 0 # 1 add w 0
+  repeat
+
+  // Pass 2: build GPT-2 byte<->unicode lookup tables
+  bpe_build_byte_tables
+
+  // Pass 3: index all `n_merges` BPE merge rules
+  gp L {{200}} add ld64 gp L {{248}} add st64
+  # 0 w 0
+  begin r 0 gp L {{168}} add ld64 lt while
+    r 0 bpe_init_one_merge
+    r 0 # 1 add w 0
+  repeat
+)
+
+// --- Input Buffer Helpers ---
+
+\proc bpe_in_reset ( # 0 bp # 104 add st64 )
+
+// `( src_ptr src_len -- )` : appends bytes into `in_buf` (clamped to `BPE_IN_CAP`)
+\proc bpe_in_append (
+  b1_set b0_set
+  # 0 b2_set
+  begin b2_get b1_get lt while
+    bp # 104 add ld64 dup BPE_IN_CAP lt if
+      b0_get b2_get add ld8 over bpe_in_buf add st8
+      # 1 add bp # 104 add st64
+    else
+      drop
+    then
+    b2_get # 1 add b2_set
+  repeat
+)
+
+// --- Qwen3.5 Character Classes & 5-Branch Pre-Tokenizer (operates on `in_buf`) ---
+
+\proc bpe_in_at ( L {{65535}} and bpe_in_buf add ld8 )
+
+\proc bpe_is_digit  ( dup # 48 ge swap # 57 le and )
+\proc bpe_is_nl     ( dup # 10 eq64 swap # 13 eq64 or )
+\proc bpe_is_ws (
+  dup # 32 eq64
+  over # 9 eq64 or
+  over # 10 eq64 or
+  over # 13 eq64 or
+  over # 11 eq64 or
+  swap # 12 eq64 or
+)
+\proc bpe_is_letter (
+  s0_set
+  s0_get # 65 ge s0_get # 90 le and
+  s0_get # 97 ge s0_get # 122 le and or
+  s0_get # 128 ge or
+)
+\proc bpe_is_punct (
+  s0_set
+  s0_get bpe_is_ws s0_get bpe_is_letter or s0_get bpe_is_digit or not
+)
+
+// `( pos end -- match_end_or_0 )` : Branch 1: `(?i:'s|'t|'re|'ve|'m|'ll|'d)` (single exit)
+\proc bpe_try_contraction (
+  b1_set b0_set
+  # 0 b4_set
+  b0_get bpe_in_at # 39 eq64  b0_get # 1 add b1_get lt  and if
+    b0_get # 1 add bpe_in_at # 32 or b2_set
+    b2_get # 115 eq64 b2_get # 116 eq64 or b2_get # 109 eq64 or b2_get # 100 eq64 or if
+      b0_get # 2 add b4_set
+    lelse
+      b0_get # 2 add b1_get lt if
+        b0_get # 2 add bpe_in_at # 32 or b3_set
+        b2_get # 114 eq64 b3_get # 101 eq64 and
+        b2_get # 118 eq64 b3_get # 101 eq64 and or
+        b2_get # 108 eq64 b3_get # 108 eq64 and or if
+          b0_get # 3 add b4_set
+        then
+      then
+    then
+  then
+  b4_get
+)
+
+// `( pos end -- match_end_or_0 )` : Branch 2: `[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+` (single exit)
+\proc bpe_try_word (
+  b1_set b0_set
+  # 0 b4_set
+  b0_get bpe_in_at b2_set
+  b2_get bpe_is_letter if
+    b0_get # 1 add b4_set
+  lelse
+    b2_get bpe_is_nl b2_get bpe_is_digit or not
+    b0_get # 1 add b1_get lt and if
+      b0_get # 1 add bpe_in_at bpe_is_letter if
+        b0_get # 2 add b4_set
+      then
+    then
+  then
+  b4_get # 0 gt if
+    b4_get b3_set
+    begin b3_get b1_get lt while
+      b3_get bpe_in_at bpe_is_letter if
+        b3_get # 1 add dup b3_set b4_set
+      else
+        BPE_IN_CAP b3_set
+      then
+    repeat
+  then
+  b4_get
+)
+
+// `( pos end -- match_end_or_0 )` : Branch 4: ` ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*` (single exit)
+\proc bpe_try_punct_clean (
+  b1_set b0_set
+  # 0 b4_set
+  b0_get bpe_in_at b2_set
+  b2_get bpe_is_punct if
+    b0_get # 1 add b4_set
+  lelse
+    b2_get # 32 eq64 b0_get # 1 add b1_get lt and if
+      b0_get # 1 add bpe_in_at bpe_is_punct if
+        b0_get # 2 add b4_set
+      then
+    then
+  then
+  b4_get # 0 gt if
+    b4_get b3_set
+    begin b3_get b1_get lt while
+      b3_get bpe_in_at bpe_is_punct if b3_get # 1 add dup b3_set b4_set else BPE_IN_CAP b3_set then
+    repeat
+    b4_get b3_set
+    begin b3_get b1_get lt while
+      b3_get bpe_in_at bpe_is_nl if b3_get # 1 add dup b3_set b4_set else BPE_IN_CAP b3_set then
+    repeat
+  then
+  b4_get
+)
+
+// `( -- is_ws_flag )` : checks `in_buf[b3]`, updates `b4` (`last_nl`) if newline
+\proc bpe_try_ws_step (
+  b3_get bpe_in_at dup bpe_is_ws if
+    bpe_is_nl if b3_get b4_set then
+    TRUE
+  else
+    drop FALSE
+  then
+)
+
+// `( pos end -- match_end_or_0 )` : Branch 5: `\s*[\r\n]+ | \s+(?!\S) | \s+` (single exit)
+\proc bpe_try_ws (
+  b1_set b0_set
+  # 0 b2_set
+  b0_get bpe_in_at bpe_is_ws if
+    # 0 # 2 sub b4_set
+    b0_get bpe_in_at bpe_is_nl if b0_get b4_set then
+    b0_get # 1 add dup b3_set b5_set
+    begin b3_get b1_get lt while
+      bpe_try_ws_step if
+        b3_get # 1 add dup b3_set b5_set
+      else
+        BPE_IN_CAP b3_set
+      then
+    repeat
+    b4_get # 0 ge if
+      b4_get # 1 add b2_set
+    lelse
+      b5_get b1_get lt  b5_get b0_get sub # 1 gt  and if
+        b5_get # 1 sub b2_set
+      else
+        b5_get b2_set
+      then
+    then
+  then
+  b2_get
+)
+
+// `( pos end -- piece_end )` : returns end of next Qwen3.5 regex piece at `pos < end` (single exit)
+\proc bpe_next_piece (
+  b7_set b6_set
+  b6_get b7_get bpe_try_contraction b8_set
+  b8_get # 0 eq64 if b6_get b7_get bpe_try_word b8_set then
+  b8_get # 0 eq64 if b6_get bpe_in_at bpe_is_digit if b6_get # 1 add b8_set then then
+  b8_get # 0 eq64 if b6_get b7_get bpe_try_punct_clean b8_set then
+  b8_get # 0 eq64 if b6_get b7_get bpe_try_ws b8_set then
+  b8_get # 0 eq64 if b6_get # 1 add b8_set then
+  b8_get
+)
+
+// --- Special Token Matching on `in_buf` ---
+
+// `( tok_id pos end -- match_len_or_0 )` (single exit)
+\proc bpe_match_one_special (
+  b2_set b1_set L {{262143}} and b0_set
+  # 0 s5_set
+  bp # 8 add ld64 b0_get # 2 shl add ld32 b3_set
+  bp ld64 b0_get # 3 shl add ld64 b4_set
+  b3_get # 0 gt  b1_get b3_get add b2_get le and  b4_get # 0 ge and if
+    TRUE s4_set
+    # 0 s3_set
+    begin s3_get b3_get lt while
+      b4_get s3_get add bpe_gguf_u8
+      b1_get s3_get add bpe_in_at
+      eq64 not if FALSE s4_set then
+      s3_get # 1 add s3_set
+    repeat
+    s4_get if b3_get s5_set then
+  then
+  s5_get
+)
+
+// `( pos end -- special_id_or_neg1 match_len )` (single exit)
+\proc bpe_match_special (
+  b6_set b5_set
+  # 0 # 2 sub b9_set
+  # 0 # 2 sub b10_set
+  b5_get bpe_in_at # 60 eq64 if
+    # 0 b7_set
+    begin b7_get bp # 56 add ld64 lt while
+      b9_get # 0 lt if
+        bp # 48 add ld64 b7_get # 255 and # 3 shl add ld64 b8_set
+        b8_get b5_get b6_get bpe_match_one_special dup # 0 gt if
+          b10_set b8_get b9_set
+        else
+          drop
+        then
+      then
+      b7_get # 1 add b7_set
+    repeat
+  then
+  b9_get dup # 0 lt if drop # 0 # 1 sub then
+  b10_get dup # 0 lt if drop # 0 then
+)
+
+// --- BPE Merge Loop on One Piece `in_buf[p0 .. p1]` ---
+
+\proc bpe_find_best_merge_step (
+  bp # 64 add ld64 b12_get L {{16383}} and # 3 shl add ld64
+  bp # 64 add ld64 b12_get # 1 add L {{16383}} and # 3 shl add ld64
+  bpe_merge_ht_find dup # 0 ge if
+    dup # 24 shr b9_get lt if
+      dup # 24 shr b9_set
+      L {{0xffffff}} and b11_set
+      b12_get b10_set
+    else
+      drop
+    then
+  else
+    drop
+  then
+)
+
+// `( n -- best_pos best_id )` : finds lowest-rank adjacent merge in `work_ids[0..n]`; `best_pos=-1` if none
+\proc bpe_find_best_merge (
+  # 1 sub b8_set
+  L {{0x7fffffff}} b9_set   // best_rank
+  # 0 # 2 sub b10_set       // best_pos
+  # 2 b11_set               // best_id
+  # 0 b12_set               // i
+  begin b12_get b8_get lt while
+    bpe_find_best_merge_step
+    b12_get # 1 add b12_set
+  repeat
+  b10_get dup # 0 lt if drop # 0 # 1 sub then b11_get
+)
+
+// `( best_pos best_id n -- new_n )` : applies merge at `best_pos` and shifts left
+\proc bpe_apply_merge (
+  # 1 sub b8_set b11_set b10_set
+  b11_get bp # 64 add ld64 b10_get L {{16383}} and # 3 shl add st64
+  b10_get # 1 add b12_set
+  begin b12_get b8_get lt while
+    bp # 64 add ld64 b12_get # 1 add L {{16383}} and # 3 shl add ld64
+    bp # 64 add ld64 b12_get L {{16383}} and # 3 shl add st64
+    b12_get # 1 add b12_set
+  repeat
+  b8_get
+)
+
+// `( p0 p1 out_cnt -- new_out_cnt )` : BPE-encodes `in_buf[p0..p1]` and appends to `out_ids`
+\proc bpe_encode_piece (
+  b15_set b14_set b13_set
+  // Load initial byte tokens into `work_ids`
+  b14_get b13_get sub dup L {{16384}} gt if drop L {{16384}} then w 10
+  # 0 w 11
+  begin r 11 r 10 lt while
+    b13_get r 11 add bpe_in_at
+    bp # 32 add ld64 swap # 3 shl add ld64
+    bp # 64 add ld64 r 11 L {{16383}} and # 3 shl add st64
+    r 11 # 1 add w 11
+  repeat
+  // Iteratively apply lowest-rank merge (strictly decreasing `r10`, saved in `r14`)
+  r 10 w 14
+  begin r 10 # 1 gt while
+    r 10 bpe_find_best_merge w 13 w 12
+    r 12 # 0 ge if
+      r 12 r 13 r 10 bpe_apply_merge drop
+      r 10 # 1 sub dup w 10 w 14
+    else
+      # 1 w 10
+    then
+  repeat
+  r 14 w 10
+  // Copy `work_ids[0..r10]` to `out_ids`
+  # 0 w 11
+  begin r 11 r 10 lt while
+    b15_get BPE_OUT_CAP lt if
+      bp # 64 add ld64 r 11 L {{16383}} and # 3 shl add ld64
+      bpe_out_ids b15_get L {{16383}} and # 3 shl add st64
+      b15_get # 1 add b15_set
+    then
+    r 11 # 1 add w 11
+  repeat
+  b15_get
+)
+
+// `( pos end -- seg_end )` : finds next position >= pos where a special token matches (or `end`)
+\proc bpe_find_next_special (
+  w 9 w 8
+  r 9 w 10
+  r 8 w 7
+  begin r 7 r 9 lt while
+    r 10 r 9 eq64 if
+      r 7 bpe_in_at # 60 eq64 if
+        r 7 r 9 bpe_match_special drop # 0 ge if r 7 w 10 then
+      then
+    then
+    r 7 # 1 add w 7
+  repeat
+  r 10
+)
+
+\proc bpe_normal_seg_step (
+  r 1 r 5 bpe_next_piece w 6
+  r 1 r 6 r 2 bpe_encode_piece w 2
+  r 6 r 1 gt r 6 r 5 le and if r 6 w 1 else r 1 # 1 add w 1 then
+)
+
+// `( pos end out_cnt -- new_pos new_out_cnt )` : encodes normal segment up to next special token
+\proc bpe_encode_normal_seg (
+  w 2 w 0 w 1
+  r 1 r 0 bpe_find_next_special w 5
+  # 0 w 3 // monotonic step counter up to BPE_IN_CAP (65536)
+  begin r 3 BPE_IN_CAP lt while
+    r 1 r 5 lt if
+      bpe_normal_seg_step
+      r 3 # 1 add w 3
+    else
+      BPE_IN_CAP w 3
+    then
+  repeat
+  r 1 r 2
+)
+
+// `( -- new_pos )` : encodes one special token or normal segment starting at `r 1`
+\proc bpe_encode_step (
+  r 1 r 0 bpe_match_special w 4 w 3
+  r 3 # 0 ge if
+    r 2 BPE_OUT_CAP lt if
+      r 3 bpe_out_ids r 2 L {{16383}} and # 3 shl add st64
+      r 2 # 1 add w 2
+    then
+    r 1 r 4 add
+  else
+    r 1 r 0 r 2 bpe_encode_normal_seg w 2
+  then
+)
+
+\proc bpe_encode_outer_step (
+  r 15 w 1
+  bpe_encode_step
+  dup r 15 gt over r 0 le and if
+    w 15
+  else
+    drop r 15 # 1 add w 15
+  then
+)
+
+// `( text_len -- n_tok )` : encodes `in_buf[0..text_len]` -> `out_ids[0..n_tok]`
+\proc bpe_qwen_encode (
+  dup # 0 lt if drop # 0 then
+  dup BPE_IN_CAP gt if drop BPE_IN_CAP then w 0 // end
+  # 0 w 15 // pos (preserved across `bpe_encode_step`)
+  # 0 w 2  // out_cnt
+  # 0 bp L {{240}} add st64 // monotonic step counter up to BPE_IN_CAP (65536)
+  begin bp L {{240}} add ld64 BPE_IN_CAP lt while
+    r 15 r 0 lt if
+      bpe_encode_outer_step
+      bp L {{240}} add ld64 # 1 add bp L {{240}} add st64
+    else
+      BPE_IN_CAP bp L {{240}} add st64
+    then
+  repeat
+  r 2
+)
+
+// --- Streaming UTF-8 Detokenizer (`tok_id --`) ---
+
+// `( -- adv )` : decodes one GPT-2 codepoint at `b2 + b3` into `dec_buf[b4++]`, returns byte advance (`1` or `2`)
+\proc bpe_decode_step (
+  b2_get b3_get add bpe_gguf_u8 b5_set
+  b5_get # 128 lt if
+    bp # 40 add ld64 b5_get L {{511}} and add ld8
+    bp # 72 add ld64 b4_get L {{4095}} and add st8
+    b4_get # 1 add b4_set
+    # 1 ;
+  then
+  b3_get # 1 add b1_get lt if
+    b5_get # 31 and # 6 shl
+    b2_get b3_get # 1 add add bpe_gguf_u8 # 63 and or
+    bp # 40 add ld64 swap L {{511}} and add ld8
+    bp # 72 add ld64 b4_get L {{4095}} and add st8
+    b4_get # 1 add b4_set
+    # 2
+  lelse
+    # 1
+  then
+)
+
+\proc bpe_qwen_decode_print (
+  L {{262143}} and b0_set
+  bp # 8 add ld64 b0_get # 2 shl add ld32 b1_set
+  bp ld64 b0_get # 3 shl add ld64 b2_set
+  b1_get # 1 ge b2_get # 0 ge and if
+    b1_get L {{4096}} gt if L {{4096}} b1_set then
+    b0_get bpe_qwen_is_special if
+      # 0 b3_set
+      begin b3_get b1_get lt while
+        b2_get b3_get add bpe_gguf_u8
+        bp # 72 add ld64 b3_get L {{4095}} and add st8
+        b3_get # 1 add b3_set
+      repeat
+      bp # 72 add ld64 b1_get print_str
+    lelse
+      # 0 b3_set
+      # 0 b4_set
+      begin b3_get b1_get lt while
+        bpe_decode_step dup # 1 lt if drop # 1 then dup # 2 gt if drop # 2 then
+        b3_get add dup b1_get gt if drop b1_get then b3_set
+      repeat
+      b4_get dup # 0 gt if
+        dup L {{4096}} gt if drop L {{4096}} then
+        bp # 72 add ld64 swap print_str
+      else
+        drop
+      then
+    then
+  then
+)

@@ -2,6 +2,8 @@ target/
 __pycache__/
 *.pyc
 *.vbin
+*.vpcc
 llm/data/
 llm/checkpoints/
 llm/nlp/.venv/
+llm/infer/models/

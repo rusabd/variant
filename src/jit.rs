@@ -1048,6 +1048,37 @@ impl JitEngine {
         }
     }
 
+    /// Match `S` (`std_str`): `f d # 1 <add> x @ o o <add> t ;` (12 bytes).
+    /// Pushes `(ptr, len)` where `len = *(ip+1)` and `ptr = ip+2`, skipping `1 + len` inline bytes.
+    fn match_std_str_routine(&self, vm: &Vm, target: u64) -> Option<u64> {
+        unsafe {
+            let p = target as *const u8;
+            if vm.ctx.ivt[*p as usize] != PRIM_FROM_R
+                || vm.ctx.ivt[*p.add(1) as usize] != PRIM_DUP
+                || vm.ctx.ivt[*p.add(2) as usize] != PRIM_LIT8
+                || *p.add(3) != 1
+                || self.live_operands.contains(&(target + 3))
+            {
+                return None;
+            }
+            let add_t = vm.ctx.ivt[*p.add(4) as usize];
+            if add_t >= PRIM_LIMIT
+                && self.is_std_add_routine(vm, add_t)
+                && vm.ctx.ivt[*p.add(5) as usize] == PRIM_SWAP
+                && vm.ctx.ivt[*p.add(6) as usize] == PRIM_LOAD8
+                && vm.ctx.ivt[*p.add(7) as usize] == PRIM_OVER
+                && vm.ctx.ivt[*p.add(8) as usize] == PRIM_OVER
+                && vm.ctx.ivt[*p.add(9) as usize] == add_t
+                && vm.ctx.ivt[*p.add(10) as usize] == PRIM_TO_R
+                && vm.ctx.ivt[*p.add(11) as usize] == PRIM_RET
+            {
+                Some(add_t)
+            } else {
+                None
+            }
+        }
+    }
+
     /// Match read-only ctx-header field routine: `% # <off> <add> [ ;` (6 bytes, off >= 16).
     /// E.g., `\word hp ( % # 40 + [ )` -> loads `ctx.heap_base` in 1 instruction!
     fn match_std_ctx_field_routine(&self, vm: &Vm, target: u64) -> Option<(u8, u64)> {
@@ -1385,11 +1416,6 @@ impl JitEngine {
                             d += 1;
                             ip += 1;
                         }
-                        PRIM_VEC => {
-                            min_d = min_d.min(d - 5);
-                            d -= 5;
-                            ip += 1;
-                        }
                         PRIM_JUMP => {
                             if self.live_operands.contains(&(ip + 1)) {
                                 return None;
@@ -1424,6 +1450,13 @@ impl JitEngine {
                     }
                     d += 1;
                     ip += 9;
+                } else if self.match_std_str_routine(vm, target).is_some() {
+                    if self.live_operands.contains(&(ip + 1)) {
+                        return None;
+                    }
+                    let len = unsafe { *((ip + 1) as *const u8) } as u64;
+                    d += 2;
+                    ip += 2 + len;
                 } else if self.match_std_if_routine(vm, target).is_some()
                     && !self.live_operands.contains(&(ip + 1))
                     && unsafe { *((ip + 1) as *const u8) } == 9
@@ -1520,8 +1553,13 @@ impl JitEngine {
         if depth > 2 {
             return;
         }
+        let code_base = self.rt.code_arena_base;
+        let code_end = code_base + self.rt.code_arena_size as u64;
         let mut ip = start_ip;
         for _ in 0..1024 {
+            if ip < code_base || ip >= code_end {
+                break;
+            }
             let b = unsafe { *(ip as *const u8) };
             let entry = vm.ctx.ivt[b as usize];
             if entry == PRIM_RET {
@@ -1533,6 +1571,14 @@ impl JitEngine {
                     _ => 1,
                 };
             } else {
+                if self.match_std_str_routine(vm, entry).is_some() {
+                    if ip + 1 >= code_end {
+                        break;
+                    }
+                    let len = unsafe { *((ip + 1) as *const u8) } as u64;
+                    ip += 2 + len;
+                    continue;
+                }
                 if self.match_std_lit64_routine(vm, entry).is_some()
                     || self.match_std_far_jmp_routine(vm, entry).is_some()
                 {
@@ -1551,7 +1597,9 @@ impl JitEngine {
                 } else {
                     (entry, 1u64)
                 };
-                if callee != start_ip
+                if callee >= code_base
+                    && callee < code_end
+                    && callee != start_ip
                     && !self.fast_blocks.contains_key(&callee)
                     && !self.is_std_add_routine(vm, callee)
                     && self.match_std_over_routine(vm, callee).is_none()
@@ -5687,7 +5735,11 @@ impl JitEngine {
                             let rel64 = unsafe { (imm_start as *const i64).read_unaligned() };
                             let after_g = cur_ip + 9;
                             let target_ip = (after_g as i64).wrapping_add(rel64) as u64;
-                            if vm.ctx.ivt[unsafe { *(target_ip as *const u8) } as usize] == PRIM_RET
+                            let target_in_code = target_ip >= self.rt.code_arena_base
+                                && target_ip < self.rt.code_arena_base + self.rt.code_arena_size as u64;
+                            if target_in_code
+                                && vm.ctx.ivt[unsafe { *(target_ip as *const u8) } as usize]
+                                    == PRIM_RET
                             {
                                 self.mark_opcode_byte(target_ip);
                                 if st.fast_tos_in_rbp {
@@ -5807,6 +5859,30 @@ impl JitEngine {
                         st.known_depth += 1;
                         cur_ip += 9;
                         continue;
+                    }
+                }
+
+                // Fast specialization 1c: `S <len> "..."` (`f d # 1 + x @ o o + t ;`) -> direct push `(cur_ip + 2, len)` and skip `1 + len` inline bytes!
+                if next_ip == cur_ip + 1 {
+                    if let Some(add_target) = self.match_std_str_routine(vm, entry) {
+                        let len_addr = cur_ip + 1;
+                        if !self.live_operands.contains(&len_addr) {
+                            let len = unsafe { *(len_addr as *const u8) } as u64;
+                            self.mark_all_bytes(entry, 12);
+                            self.operand_addrs.insert(entry + 3);
+                            self.mark_all_bytes(add_target, 6);
+                            self.mark_all_bytes(len_addr, 1);
+                            self.operand_addrs.insert(len_addr);
+                            st.flush_tos(&mut e);
+                            e.mov_r64_imm64(RAX, cur_ip + 2);
+                            e.mov_mem_r64(R13, 8, RAX);
+                            e.mov_r64_imm64(RBP, len);
+                            e.add_r64_imm8(R13, 16);
+                            st.tos_in_rbp = true;
+                            st.known_depth += 2;
+                            cur_ip = cur_ip + 2 + len;
+                            continue;
+                        }
                     }
                 }
 

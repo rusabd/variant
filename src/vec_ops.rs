@@ -16,6 +16,11 @@ use variant_core::{
 
 #[inline]
 pub unsafe fn exec_vec_op(a: u64, b: u64, dst: u64, len: u64, op: u64) {
+    if op >= 22 && (op & 0x1F) >= 22 || op >= 0x100 {
+        if crate::qops::exec_ext_vec_op(a, b, dst, len, op) {
+            return;
+        }
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
@@ -2414,6 +2419,27 @@ impl ParallelPool {
             }
         }
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn active_thread_count() -> usize {
+    let (n, _) = variant_threads_config();
+    n.max(1)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) fn active_thread_count() -> usize {
+    1
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn run_parallel_pool<F: Fn(usize, usize) + Sync>(requested_threads: usize, f: F) {
+    ParallelPool::global().run(requested_threads, f);
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) fn run_parallel_pool<F: Fn(usize, usize) + Sync>(_requested_threads: usize, f: F) {
+    f(0, 1);
 }
 
 /// Lazy `mmap`-backed 64B/2MiB-aligned scratch buffer (opts into `MADV_HUGEPAGE` >= 2 MiB

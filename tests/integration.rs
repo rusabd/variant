@@ -3066,3 +3066,126 @@ fn pcc_rejects_domain8_nontermination_and_heap_bounds() {
         "[heap-bound]",
     );
 }
+
+
+#[test]
+fn pcc_and_jit_parity_for_qops_and_ro_file_mmap() {
+    // 1. PCC must statically reject any write to a read-only file-mapped region (`# 9 ~`)
+    expect_pcc_err(
+        r#"
+        \include("forth.var")
+        # 3 L {{4096}} # 9 ~ dup # 42 swap st8 L {{4096}} # 10 ~ drop ;
+        "#,
+        "[lifetime/readonly]",
+    );
+
+    // 2. PCC must reject QMATMUL when weight buffer is smaller than required `N * row_bytes(Q8_0, K)`
+    // Q8_0: K=32 -> 34 B/row, N=4 -> 136 B required, but buffer is only 64 B!
+    expect_pcc_err(
+        r#"
+        \include("forth.var")
+        L {{128}} # 3 ~ w 0
+        L {{64}}  # 3 ~ w 1
+        L {{128}} # 3 ~ w 2
+        r 0 r 1 r 2 L {{0x0000800000400001}} L {{0x108}} V
+        r 0 L {{128}} # 4 ~ drop
+        r 1 L {{64}}  # 4 ~ drop
+        r 2 L {{128}} # 4 ~ drop ;
+        "#,
+        "[bounds]",
+    );
+
+    // 3. Positive PCC + interpreter vs JIT bit-exact parity for SiLU, Sigmoid, F32<->F16, QDEQUANT_ROW, QMATMUL
+    let src = r#"
+        \include("linalg.var")
+        L {{128}} # 3 ~ w 0
+        L {{128}} # 3 ~ w 1
+        L {{128}} # 3 ~ w 2
+        L {{128}} # 3 ~ w 3
+        // Fill a[0..32] = 1.0f32
+        # 0 w 4
+        begin r 4 # 32 lt while
+          \f32(1.0) r 0 r 4 # 2 shl add st32
+          r 4 # 1 add w 4
+        repeat
+        // VEC_F32_SILU (22) -> w1
+        r 0 # 0 r 1 # 32 # 22 V
+        // VEC_F32_TO_F16 (23) -> w2, then VEC_F16_TO_F32 (24) -> w3
+        r 1 # 0 r 2 # 32 # 23 V
+        r 2 # 0 r 3 # 32 # 24 V
+        // QMATMUL F32 (op=0x100): M=1, N=2, K=32 => packed = 1 | (2<<20) | (32<<40) = 0x0000200000200001
+        // Use w0 (1.0f32 * 32) as both A and 2 rows of W? Need 2*32*4 = 256B for W!
+        L {{256}} # 3 ~ w 5
+        # 0 w 4
+        begin r 4 # 64 lt while
+          \f32(2.0) r 5 r 4 # 2 shl add st32
+          r 4 # 1 add w 4
+        repeat
+        r 0 r 5 r 1 L {{0x0000200000200001}} L {{0x100}} V
+        r 3 ld32
+        r 1 ld32
+        r 0 L {{128}} # 4 ~ drop
+        r 1 L {{128}} # 4 ~ drop
+        r 2 L {{128}} # 4 ~ drop
+        r 3 L {{128}} # 4 ~ drop
+        r 5 L {{256}} # 4 ~ drop ;
+    "#;
+    let (code, _, _, _) = variant::pcc::assemble_and_prove_str(src, Some(Path::new("examples")))
+        .expect("qops positive program must verify under PCC");
+    let mut vm_i = Vm::new();
+    let res_i = vm_i.load_and_run(&code).expect("interp load_and_run");
+    assert!(matches!(res_i, HaltReason::Returned(_)));
+    let stack_i = vm_i.stack_slice().to_vec();
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut vm_j = Vm::new();
+        let entry = vm_j.load_chunk(&code).expect("jit load_chunk");
+        let mut jit = JitEngine::new(&mut vm_j);
+        let res_j = jit.run(&mut vm_j, entry);
+        assert_eq!(res_i, res_j, "interp vs JIT halt reason mismatch on qops");
+        assert_eq!(stack_i, vm_j.stack_slice(), "interp vs JIT stack mismatch on qops");
+    }
+    let silu_f16_rt = f32::from_bits(stack_i[0] as u32);
+    let qmm_out0 = f32::from_bits(stack_i[1] as u32);
+    let expected_silu = 1.0f32 / (1.0 + (-1.0f32).exp());
+    assert!((silu_f16_rt - expected_silu).abs() < 1e-3, "silu_f16_rt={}", silu_f16_rt);
+    assert!((qmm_out0 - 64.0).abs() < 1e-4, "qmm_out0={}", qmm_out0);
+}
+
+#[test]
+fn jit_std_str_with_hook_chars_no_crash() {
+    // Regression test: `S <len> "..."` containing hooked opcode bytes ('G', 'Z', 'L', '?')
+    // inside both taken and untaken branches must NOT be scanned as instructions by the JIT.
+    let src = r#"
+        \include("forth.var")
+        \word test_str_fn (
+          dup # 0 lt if
+            drop
+            S {e1 - s1} :s1 "error: bad GGUF ZZZ LLL ??? magic\n" :e1 drop drop
+            # 99 ;
+          then
+          drop
+          S {e2 - s2} :s2 "GGUF_ZL?" :e2
+          swap ld8 add
+        )
+        # 5 test_str_fn
+        # 0 # 1 sub test_str_fn
+        ;
+    "#;
+    let (code, _, _, _) = variant::pcc::assemble_and_prove_str(src, Some(Path::new("examples")))
+        .expect("std_str hook-chars test must verify under PCC");
+    let mut vm_i = Vm::new();
+    let res_i = vm_i.load_and_run(&code).expect("interp");
+    assert!(matches!(res_i, HaltReason::Returned(_)));
+    let stack_i = vm_i.stack_slice().to_vec();
+    assert_eq!(stack_i, vec![(b'G' as u64) + 8, 99]);
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut vm_j = Vm::new();
+        let entry = vm_j.load_chunk(&code).expect("jit load");
+        let mut jit = JitEngine::new(&mut vm_j);
+        let res_j = jit.run(&mut vm_j, entry);
+        assert_eq!(res_i, res_j);
+        assert_eq!(stack_i, vm_j.stack_slice());
+    }
+}
