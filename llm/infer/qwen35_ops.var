@@ -458,69 +458,7 @@
   q5_get q2_get q3_get scopy
 )
 
-// `( s_head_ptr q_ptr k_ptr v_ptr out_ptr beta_f64 expg_f64 -- )` : pure-AVX2 128x128 DeltaNet update (zero loops!)
-\proc qw_deltanet_head (
-  q6_set q5_set q4_set q3_set q2_set q1_set q0_set
-  mp L {{176}} add ld64 q7_set             // sk_ptr = dn_tmp[0..128]
-  mp L {{176}} add ld64 L {{512}} add q8_set // delta_ptr = dn_tmp[128..256]
-  // 1. Decay `S *= exp(g)` across all 128*128 = 16384 floats
-  q6_get f64_to_f32 mp L {{216}} add ld64 st32
-  mp L {{216}} add ld64 q0_get q0_get L {{16384}} sscale
-  // 2. `sk[0..128] = S[128x128] * k[128]`
-  q0_get q2_get q7_get # 128 # 128 sgemv_set
-  // 3. `delta = (v - sk) * beta`
-  mp L {{216}} add ld64 # 4 add  q7_get q8_get # 128 sscale
-  q3_get q8_get q8_get # 128 sadd
-  q5_get f64_to_f32 mp L {{216}} add ld64 st32
-  mp L {{216}} add ld64 q8_get q8_get # 128 sscale
-  // 4. Rank-1 update `S += delta[128x1] * k[1x128]`
-  q8_get q2_get q0_get # 128 # 128 # 1 sgemm_mnk
-  // 5. `out = (S * q) * (1 / sqrt(128))`
-  q0_get q1_get q4_get # 128 # 128 sgemv_set
-  mp L {{216}} add ld64 # 8 add  q4_get q4_get # 128 sscale
-)
-
-// One V-head step of `qw_deltanet_tok_step` (reads `r 5=iv`, `r 8=layer`, `r 11=conv_dim`, `r 12=d_inner`, `r 13=num_v_heads`, `r 14=num_k_heads`, `mp[416]=cur_t`, `q10=qk_dim`, `q11=ssm_s_base`)
-\proc qw_deltanet_vhead_step (
-  // `alpha[cur_t * num_v_heads + iv]`, `beta[cur_t * num_v_heads + iv]`
-  mp L {{416}} add ld64 # 31 and r 13 mul r 5 add L {{2047}} and # 2 shl q16_set
-  mp L {{160}} add ld64 q16_get add ld32 f32_to_f64
-  r 8 TSLOT_SSM_DT qw_lslot r 5 qw_f32_at f32_to_f64 fadd
-  qw_softplus_f64
-  r 8 TSLOT_SSM_A qw_lslot r 5 qw_f32_at f32_to_f64 fmul
-  fexp q12_set // exp(g)
-
-  mp L {{168}} add ld64 q16_get add ld32 f32_to_f64 q13_set
-
-  // Row byte offsets for token `cur_t` inside `qkv_buf` and `xb2_buf`/`z_buf`
-  mp L {{416}} add ld64 # 31 and r 11 mul # 2 shl q9_set  // qkv_row_off
-  mp L {{416}} add ld64 # 31 and r 12 mul # 2 shl q16_set // out_row_off
-
-  // Bounds-check `ssm_s` head slice `[q11 + iv*65536 .. +65536]` (linear cut before Z3 bounds check)
-  q11_get r 5 L {{65536}} mul add dup # 0 lt if drop # 0 then q14_set
-  q14_get # 0 ge  L {{65536}} mp # 64 add ld64 le and
-  q14_get mp # 64 add ld64 L {{65536}} sub le and if
-    r 5 r 14 umod q15_set
-    mp # 56 add ld64 q14_get add                                              // s_head_ptr
-    mp # 112 add ld64 q9_get add q15_get # 9 shl add                          // q_ptr
-    mp # 112 add ld64 q9_get add q10_get # 2 shl add q15_get # 9 shl add      // k_ptr
-    mp # 112 add ld64 q9_get add q10_get # 3 shl add r 5 # 9 shl add          // v_ptr
-    mp # 104 add ld64 q16_get add r 5 # 9 shl add                             // out_ptr
-    q13_get q12_get qw_deltanet_head
-  then
-
-  // Per-head gated RMSNorm: `xb2[t, iv] = RMSNorm(xb2[t, iv], ssm_norm) * silu(z[t, iv])`
-  mp # 104 add ld64 q16_get add r 5 # 9 shl add
-  r 8 TSLOT_SSM_NORM qw_lslot
-  mp # 104 add ld64 q16_get add r 5 # 9 shl add
-  # 128 qw_rmsnorm
-  mp # 104 add ld64 q16_get add r 5 # 9 shl add
-  mp # 120 add ld64 q16_get add r 5 # 9 shl add
-  mp # 104 add ld64 q16_get add r 5 # 9 shl add
-  # 128 smul
-)
-
-// Sequential state step for one token `cur_t = mp[416]` inside `qw_deltanet_layer`
+// Sequential conv1d + silu + L2-norm for one token `cur_t = mp[416]` inside `qw_deltanet_layer`
 \proc qw_deltanet_tok_step (
   // 2. Vectorized causal `conv1d` on `qkv_buf[cur_t]` + `silu(qkv_buf[cur_t])`
   r 9 # 3 mul r 11 mul # 2 shl dup # 0 lt if drop # 0 then q11_set // conv_state byte offset
@@ -547,14 +485,41 @@
     mp # 112 add ld64 q15_get add q10_get # 2 shl add r 5 # 9 shl add # 128 qw_l2norm_inplace
     r 5 # 1 add w 5
   repeat
+)
 
-  // 4. DeltaNet state recurrence per V-head `iv = 0..num_v_heads` -> `xb2_buf[cur_t]`
-  r 9 r 13 mul L {{65536}} mul q11_set
-  # 0 w 5
-  begin r 5 r 13 lt while
-    qw_deltanet_vhead_step
-    r 5 # 1 add w 5
-  repeat
+// Parallel multi-head AVX2+FMA DeltaNet recurrence + gated RMSNorm (`VEC_DELTANET_BATCH`, op 26)
+\proc qw_deltanet_recur_batch (
+  // Bounds-check `ssm_s` layer slice `[r9*r13*65536 .. +r13*65536]`
+  r 9 r 13 mul L {{65536}} mul dup # 0 lt if drop # 0 then q11_set
+  r 13 L {{65536}} mul q12_set
+  // Bounds-check 1D F32 weights `dt_bias`, `ssm_a`, `ssm_norm` inside GGUF mmap
+  r 8 TSLOT_SSM_DT qw_lslot qw_tdesc q1_set drop drop q0_set
+  r 8 TSLOT_SSM_A  qw_lslot qw_tdesc q3_set drop drop q2_set
+  r 8 TSLOT_SSM_NORM qw_lslot qw_tdesc q5_set drop drop q4_set
+  q11_get # 0 ge  q12_get # 0 gt and  q12_get mp # 64 add ld64 le and
+  q11_get mp # 64 add ld64 q12_get sub le and
+  q0_get # 0 ge and  q1_get r 13 # 2 shl ge and  q1_get gp # 8 add ld64 le and  q0_get gp # 8 add ld64 q1_get sub le and
+  q2_get # 0 ge and  q3_get r 13 # 2 shl ge and  q3_get gp # 8 add ld64 le and  q2_get gp # 8 add ld64 q3_get sub le and
+  q4_get # 0 ge and  q5_get L {{512}} ge and     q5_get gp # 8 add ld64 le and  q4_get gp # 8 add ld64 q5_get sub le and if
+    mp L {{176}} add ld64 q14_set // 128-byte descriptor in `dn_tmp`
+    mp # 112 add ld64      q14_get st64
+    mp # 120 add ld64      q14_get # 8 add st64
+    mp L {{160}} add ld64  q14_get # 16 add st64
+    mp L {{168}} add ld64  q14_get # 24 add st64
+    gp ld64 q0_get add     q14_get # 32 add st64
+    gp ld64 q2_get add     q14_get # 40 add st64
+    gp ld64 q4_get add     q14_get # 48 add st64
+    gp # 104 add ld64      q14_get # 56 add st64
+    mp L {{408}} add ld64  q14_get # 64 add st64
+    r 11                   q14_get # 72 add st64
+    r 14                   q14_get # 80 add st64
+    r 13                   q14_get # 88 add st64
+    mp # 56 add ld64 q11_get add
+    q14_get
+    mp # 104 add ld64
+    q12_get
+    # 26 V
+  then
 )
 
 // `( layer ssm_idx -- )` : runs batched (`M = mp[408]`) Gated DeltaNet block on `xb_buf` -> residual into `x_buf`
@@ -574,12 +539,15 @@
   mp L {{168}} add ld64 # 0 mp L {{168}} add ld64 mp L {{408}} add ld64 r 13 mul ssigmoid
   mp # 120 add ld64 # 0 mp # 120 add ld64 mp L {{408}} add ld64 r 12 mul ssilu
 
-  // 2..4. Sequential token loop `cur_t = 0..bs-1` for causal conv1d & recurrent DeltaNet state
+  // 2..3. Sequential causal conv1d + silu + L2-norm across `cur_t = 0..bs-1`
   # 0 mp L {{416}} add st64
   begin mp L {{416}} add ld64 mp L {{408}} add ld64 lt while
     qw_deltanet_tok_step
     mp L {{416}} add ld64 # 1 add mp L {{416}} add st64
   repeat
+
+  // 4. Parallel 16-core L2-resident DeltaNet recurrence + gated RMSNorm -> `xb2_buf`
+  qw_deltanet_recur_batch
 
   // 5. Batched output projection `xb = ssm_out(xb2)` + batched residual `x += xb`
   r 8 TSLOT_SSM_OUT qw_lslot mp # 104 add ld64 mp # 96 add ld64 r 10 r 12 qw_qmatmul_bs
@@ -605,82 +573,6 @@
   then
 )
 
-// `( full_idx t head_kv dst_f32_ptr is_v -- )` : loads `f16` K (is_v=0) or V (is_v=1) into `dst_f32_ptr[0..head_dim]`
-\proc qw_kv_load (
-  q4_set q3_set q2_set q1_set q0_set
-  gp # 80 add ld64 q5_set
-  gp # 72 add ld64 q6_set
-  mp ld64 q7_set
-  q0_get q7_get mul q1_get add q6_get mul q2_get add q5_get mul # 1 shl
-  dup # 0 lt if drop # 0 then q8_set
-  q5_get # 1 shl q9_set
-  q8_get # 0 ge  q9_get mp # 48 add ld64 le and
-  q8_get mp # 48 add ld64 q9_get sub le and if
-    q4_get # 0 eq64 if
-      mp # 32 add ld64 q8_get add # 0 q3_get q5_get sf16_to_f32
-    else
-      mp # 40 add ld64 q8_get add # 0 q3_get q5_get sf16_to_f32
-    then
-  then
-)
-
-// `( full_idx pos h -- )` : causal GQA + sigmoid output gate for query head `h` of token `cur_t = mp[416]` -> `xb2_buf[cur_t, h]`
-\proc qw_attn_head (
-  w 2 w 1 w 0 // r0=full_idx, r1=pos, r2=h (preserves r5..r14!)
-  gp # 80 add ld64 w 15 // head_dim (256)
-  gp # 64 add ld64 gp # 72 add ld64 udiv dup # 1 lt if drop # 1 then q11_set // kv_mul
-  r 2 q11_get udiv q12_set // head_kv = h / kv_mul
-  // Row offsets for token `cur_t = mp[416] & 31` (`r 11 = n_head <= 32`)
-  mp L {{416}} add ld64 # 31 and r 11 mul r 15 mul # 2 shl q15_set // out_row_off (`cur_t * n_head * head_dim * 4`)
-  mp # 112 add ld64 q15_get # 1 shl add r 2 r 15 # 1 shl mul # 2 shl add q13_set // q_h_ptr
-  q13_get r 15 # 2 shl add q14_set                                               // gate_h_ptr
-  mp # 104 add ld64 q15_get add r 2 r 15 mul # 2 shl add q15_set                 // out_h_ptr
-  mp L {{176}} add ld64 L {{1024}} add q16_set                                   // kv_tmp_f32
-
-  // Scale = `1 / sqrt(head_dim)` (`0.0625` for head_dim=256)
-  r 15 i64_to_f64 frsqrt q11_set
-
-  // 1. Compute attention scores `att[0..pos]` and track `max_score`
-  \f64(-1e30) q10_set // max_s
-  r 1 # 1 add w 4     // seq_len = pos + 1
-  # 0 w 3
-  begin r 3 r 4 lt while
-    r 0 r 3 q12_get q16_get # 0 qw_kv_load
-    q13_get q16_get mp L {{216}} add ld64 r 15 sdot
-    mp L {{216}} add ld64 ld32 f32_to_f64 q11_get fmul
-    dup q10_get f64_gt if dup q10_set then
-    f64_to_f32 mp L {{184}} add ld64 r 3 L {{8191}} and # 2 shl add st32
-    r 3 # 1 add w 3
-  repeat
-
-  // 2. Softmax: `att[t] = exp(att[t] - max_s)` and `sum_exp`
-  \f64(0.0) q11_set // sum_exp
-  # 0 w 3
-  begin r 3 r 4 lt while
-    mp L {{184}} add ld64 r 3 L {{8191}} and # 2 shl add ld32 f32_to_f64
-    q10_get fsub fexp
-    dup q11_get fadd q11_set
-    f64_to_f32 mp L {{184}} add ld64 r 3 L {{8191}} and # 2 shl add st32
-    r 3 # 1 add w 3
-  repeat
-  q11_get frcp f64_to_f32 mp L {{216}} add ld64 st32
-  mp L {{216}} add ld64 mp L {{184}} add ld64 mp L {{184}} add ld64 r 4 sscale
-
-  // 3. Weighted sum of V: `out_h = sum_t att[t] * V[t]`
-  q15_get r 15 # 1 shr vzero
-  # 0 w 3
-  begin r 3 r 4 lt while
-    r 0 r 3 q12_get q16_get # 1 qw_kv_load
-    mp L {{184}} add ld64 r 3 L {{8191}} and # 2 shl add
-    q16_get q15_get r 15 saxpy
-    r 3 # 1 add w 3
-  repeat
-
-  // 4. Sigmoid output gate: `out_h *= sigmoid(gate_h)`
-  q14_get # 0 q16_get r 15 ssigmoid
-  q15_get q16_get q15_get r 15 smul
-)
-
 // One KV-head step of `qw_full_attn_tok_step` (`r 5=hkv`, `r 8=layer`, `r 9=full_idx`, `r 12=n_head_kv`, `r 13=head_dim`, `r 14=pos_t`)
 \proc qw_kv_head_step (
   mp L {{416}} add ld64 # 31 and r 12 mul r 13 mul # 2 shl q11_set // kv_row_off
@@ -690,7 +582,7 @@
   r 9 r 14 r 5 q10_get mp L {{136}} add ld64 q11_get add r 5 r 13 mul # 2 shl add qw_kv_store
 )
 
-// Sequential Q/K-norm + RoPE + KV-store + causal GQA for token `cur_t = mp[416]` at `pos_t = (start_pos + cur_t) & 8191`
+// Sequential Q/K-norm + RoPE + KV-store for token `cur_t = mp[416]` at `pos_t = (start_pos + cur_t) & 8191`
 \proc qw_full_attn_tok_step (
   mp L {{384}} add ld64 mp L {{416}} add ld64 add L {{8191}} and w 14 // pos_t
   mp L {{416}} add ld64 # 31 and r 11 mul r 13 mul # 1 shl # 2 shl q15_set // q_row_off
@@ -708,12 +600,29 @@
     qw_kv_head_step
     r 5 # 1 add w 5
   repeat
-  // 4. Causal GQA attention + sigmoid output gate per query head `h = 0..n_head`
-  # 0 w 5
-  begin r 5 r 11 lt while
-    r 9 r 14 r 5 qw_attn_head
-    r 5 # 1 add w 5
-  repeat
+)
+
+// Parallel multi-head AVX2+FMA+F16C causal GQA + sigmoid gate (`VEC_GQA_BATCH`, op 27)
+\proc qw_full_attn_gqa_batch (
+  mp ld64 r 12 mul r 13 mul # 1 shl dup # 0 lt if drop # 0 then q12_set // kv_layer_bytes
+  r 9 q12_get mul dup # 0 lt if drop # 0 then q11_set                   // kv_layer_off
+  q11_get # 0 ge  q12_get # 0 gt and  q12_get mp # 48 add ld64 le and
+  q11_get mp # 48 add ld64 q12_get sub le and if
+    mp L {{176}} add ld64 q14_set // 128-byte descriptor in `dn_tmp`
+    mp # 40 add ld64 q11_get add q14_get st64
+    mp # 112 add ld64            q14_get # 8 add st64
+    mp L {{408}} add ld64        q14_get # 16 add st64
+    mp L {{384}} add ld64        q14_get # 24 add st64
+    r 11                         q14_get # 32 add st64
+    r 12                         q14_get # 40 add st64
+    r 13                         q14_get # 48 add st64
+    mp ld64                      q14_get # 56 add st64
+    mp # 32 add ld64 q11_get add
+    q14_get
+    mp # 104 add ld64
+    q12_get
+    # 27 V
+  then
 )
 
 // `( layer full_idx start_pos -- )` : runs batched (`M = mp[408]`) Gated Full-Attention block on `xb_buf` -> residual into `x_buf`
@@ -729,12 +638,15 @@
   r 8 TSLOT_ATTN_K qw_lslot mp # 96 add ld64 mp L {{128}} add ld64 r 12 r 13 mul r 10 qw_qmatmul_bs
   r 8 TSLOT_ATTN_V qw_lslot mp # 96 add ld64 mp L {{136}} add ld64 r 12 r 13 mul r 10 qw_qmatmul_bs
 
-  // 2..4. Sequential token loop `cur_t = 0..bs-1` for causal RoPE, KV-store & GQA
+  // 2..3. Sequential Q/K-norm + RoPE + KV-store across `cur_t = 0..bs-1`
   # 0 mp L {{416}} add st64
   begin mp L {{416}} add ld64 mp L {{408}} add ld64 lt while
     qw_full_attn_tok_step
     mp L {{416}} add ld64 # 1 add mp L {{416}} add st64
   repeat
+
+  // 4. Parallel 16-core AVX2+F16C causal GQA + sigmoid gate -> `xb2_buf`
+  qw_full_attn_gqa_batch
 
   // 5. Batched output projection `xb = attn_output(xb2)` + batched residual `x += xb`
   r 8 TSLOT_ATTN_OUT qw_lslot mp # 104 add ld64 mp # 96 add ld64 r 10 r 11 r 13 mul qw_qmatmul_bs

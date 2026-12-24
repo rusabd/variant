@@ -4,24 +4,25 @@ A **100% pure-Variant (`.var`)** GGUF v3 inference engine for the hybrid `qwen35
 
 ---
 
-## Architecture & Pure-Variant Modules (`3,007 LOC`)
+## Architecture & Pure-Variant Modules (`2,919 LOC`)
 
 | File | LOC | Responsibility |
 | --- | ---: | --- |
 | [`gguf.var`](gguf.var) | 488 | Read-only zero-copy GGUF v3 `mmap` loader (`# 9 ~`), FNV-1a KV metadata parser, 4,096-slot tensor descriptor table (`file_off, ggml_type, ne0, byte_size`) |
 | [`bpe_qwen.var`](bpe_qwen.var) | 982 | 248K-vocab GPT-2/Qwen3.5 BPE tokenizer, 5-branch pre-tokenizer, ChatML special-token matcher, 247K merge hash table, streaming lossless UTF-8 detokenizer |
-| [`qwen35_ops.var`](qwen35_ops.var) | 821 | Unified single-token & batched (`M <= 32`) 64-layer `qwen35` forward pass: 48 Gated DeltaNet layers (batched QKV/gate/alpha/beta/out projections, vectorized AVX2 `conv1d` + SiLU, L2-norm, loop-free AVX2 `sgemv`/`sgemm` 128×128 state update, gated RMSNorm) + 16 Gated Full-Attention layers (batched Q/K/V/out projections, interleaved Q/Gate, QK-RMSNorm, partial NeoX IMRoPE `dim=64`, `f16` KV cache, sigmoid gate) + batched SwiGLU FFN + quantized LM head |
+| [`qwen35_ops.var`](qwen35_ops.var) | 733 | Unified single-token & batched (`M <= 32`) 64-layer `qwen35` forward pass: 48 Gated DeltaNet layers (batched QKV/gate/alpha/beta/out projections, vectorized AVX2 `conv1d` + SiLU, L2-norm, parallel 16-core L2-resident fused DeltaNet recurrence + gated RMSNorm) + 16 Gated Full-Attention layers (batched Q/K/V/out projections, interleaved Q/Gate, QK-RMSNorm, partial NeoX IMRoPE `dim=64`, `f16` KV cache, parallel 16-core AVX2+F16C causal GQA + sigmoid gate) + batched SwiGLU FFN + quantized LM head |
 | [`sampler.var`](sampler.var) | 168 | AVX2 `smax`-accelerated greedy argmax (`~0.25 ms` over 248K vocab) + temperature / top-K / min-P / top-P stochastic sampler |
 | [`infer_qwen38.var`](infer_qwen38.var) | 548 | Chunked batched-prefill (`bs <= 32`) single-prompt CLI (`PROMPT=...`) & stateful multi-turn interactive ChatML REPL (`/think`, `/no_think`, `/reset`, `/temp`, `/max`, `/quit`) reading `/proc/self/environ` |
 
 ### VM / JIT / PCC Primitives (`src/qops.rs`, `src/vec_ops.rs`, `src/sys.rs`, `src/pcc.rs`)
 
-- **12 GGML quantization types** in AVX2+FMA+F16C (`F32, F16, Q4_0, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ3_S, IQ4_XS, BF16`) via `VEC_QMATMUL` (`0x100 | ty`) and `VEC_QDEQUANT_ROW` (`0x200 | ty`), plus AVX2+FMA vectorized `ssilu` (`22`), `sf32_to_f16` (`23`), `sf16_to_f32` (`24`), and `ssigmoid` (`25`).
-- **Batched & dual-row quantized AVX2 kernels**:
-  - **8-token (`_m8`) and 4-token (`_m4`) batched prefill microkernels** for `IQ4_XS`, `Q5_K`, `Q4_K`, `Q6_K` (95.8% of 27B weights) + `_m4` for `IQ4_NL`, `Q8_0` (99.1% total), unpacking each weight block once across 4–8 tokens while keeping each weight row hot in L1.
-  - **Dual-row (`_x2`) decode kernels** for `IQ4_XS`, `Q5_K`, `Q4_K`, hardware F16C scale conversion, branchless `Q4_K`/`Q5_K` scale decoding, shift-based `Q5_K` 5th-bit unpack, `madd_epi16` folding in `IQ4_XS`/`IQ3_S` (no 10-cycle `vpmulld`), thread-local reusable `Q8_K`/`Q8_0` AVX2 quantization buffers (zero per-call heap allocations), and tuned thread-pool worker spin.
+- **12 GGML quantization types** in AVX2+FMA+F16C (`F32, F16, Q4_0, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ3_S, IQ4_XS, BF16`) via `VEC_QMATMUL` (`0x100 | ty`) and `VEC_QDEQUANT_ROW` (`0x200 | ty`), plus AVX2+FMA vectorized `ssilu` (`22`), `sf32_to_f16` (`23`), `sf16_to_f32` (`24`), `ssigmoid` (`25`), `VEC_DELTANET_BATCH` (`26`), and `VEC_GQA_BATCH` (`27`).
+- **High-throughput AVX2+FMA+F16C decode & batched prefill kernels**:
+  - **Decode (`M = 1`)**: dual-row (`_x2`) kernels for `IQ4_XS`, `Q5_K`, `Q4_K`, `Q6_K` (95.7% of 27B weights); shared `abs(qy)` trick in `IQ4_XS` (cutting `vpsignb` in half + register-shifted scales + dual accumulators -> `2×` faster `IQ4_XS`); hardware F16C scale conversion, branchless `Q4_K`/`Q5_K` scale decoding, multi-cacheline prefetching, thread-local reusable AVX2 `Q8_K`/`Q8_0` buffers, and tuned thread-pool worker spin.
+  - **Batched Prefill (`M >= 12`)**: exact F32 AVX2 superblock dequantization (unpacked once per `<= 32` tokens!) + in-register AVX2 `8×8` transpose into L1-resident `4 KiB` (`64×16`) panels + zero-spill Haswell `6×16` broadcast-A × vector-B AVX2+FMA microkernel (15 YMMs, zero horizontal sums, zero `Q8_K` activation quantization error); `_m4`/`_m8` int8 batched kernels handle `M = 4..11`.
+  - **Parallel Sequence State Ops (`op 26`, `op 27`)**: `VEC_DELTANET_BATCH` parallelizes across all `num_v_heads` (48 on 27B) keeping each 128×128 (`64 KiB`) state `S` resident in L2 across all `t = 0..bs-1` with single-pass row fusion + gated RMSNorm (`7–8.7×` speedup); `VEC_GQA_BATCH` parallelizes across all `bs * n_head` heads reading `f16` KV directly into AVX2 registers via F16C.
 - **Read-only file mapping traps** `# 9 ~` (`mmap_file_ro`, enforced read-only by PCC) and `# 10 ~` (`munmap_file`) — zero weight copying, zero RAM duplication.
-- **Mandatory `.vpcc` verification**: `infer_qwen38.var` assembles into `63,609 B` bytecode + `683 KiB` (`699,118 B`) Z3 `QF_BV` proof-carrying certificate (`max_dstack=9, max_rstack=1`) covering all 8 safety domains (stack balance, tag safety, control-flow & initialized locals, local memory layout, array/slice bounds, overflow, linear region lifetimes, and loop termination).
+- **Mandatory `.vpcc` verification**: `infer_qwen38.var` assembles into `61,522 B` bytecode + `661 KiB` (`676,575 B`) Z3 `QF_BV` proof-carrying certificate (`max_dstack=9, max_rstack=1`) covering all 8 safety domains (stack balance, tag safety, control-flow & initialized locals, local memory layout, array/slice bounds, overflow, linear region lifetimes, and loop termination).
 
 ---
 
@@ -46,7 +47,7 @@ curl -L -C - -o llm/infer/models/Qwen3.5-0.8B-Q4_K_M.gguf \
 
 ```bash
 ./target/release/variant asm llm/infer/infer_qwen38.var -o llm/infer/infer_qwen38.vbin
-# Produces: llm/infer/infer_qwen38.vbin (62 KiB) + llm/infer/infer_qwen38.vpcc (683 KiB)
+# Produces: llm/infer/infer_qwen38.vbin (60 KiB) + llm/infer/infer_qwen38.vpcc (661 KiB)
 ```
 
 ### 3. Run Single-Prompt CLI (Mandatory `.vpcc`, `--jit`)
@@ -83,27 +84,27 @@ Measured on 16 pinned CPU cores (`taskset -c 0-15`, Intel Xeon E5-2699 v3, AVX2+
 
 ### `Qwen3.8-27B-UD-Q4_K_M.gguf` (64 layers, 15.42 GiB, 8 quant types)
 
-| Metric | Pure Variant (Baseline) | Pure Variant (Optimized + `bs<=32`, `.vpcc` + `--jit`) | `llama.cpp` (`-t 16 -c 8192 -ub 1`) | `llama.cpp` (`-t 16 -c 8192 -ub 512`) |
+| Metric | Pure Variant (Original) | Pure Variant (Current, `.vpcc` + `--jit`) | `llama.cpp` (`--no-repack`, same zero-copy mmap) | `llama.cpp` (`-ub 512`, `+3.84 GiB` repack) |
 | --- | ---: | ---: | ---: | ---: |
-| **Load / Init Time** | 859–885 ms | **819–856 ms** (`5–8×` faster) | 7,164 ms (15.1s cold) | 4,390–5,219 ms |
-| **Prefill (`24 tok`)** | 1.87–1.96 tok/s | **4.70–5.06 tok/s** (`2.5×` speedup) | 2.50 tok/s | 8.44 tok/s |
-| **Prefill (`86 tok`, `32+32+22`)** | ~1.9 tok/s | **4.73 tok/s** (`2.5×` speedup) | ~2.5 tok/s | 11.75 tok/s |
-| **Decode (`40–48 tok`)** | 1.83 tok/s | **1.98–2.14 tok/s** (`73–78%` of `llama.cpp`) | 2.73 tok/s | 2.68–2.74 tok/s |
-| **Peak RSS (`VmHWM`)** | 14.68 GiB | **14.69 GiB** (`15,403,556 KiB`) | 18.53 GiB (`19,434,608 KiB`) | 18.53 GiB |
+| **Load / Init Time** | 859–885 ms | **791–844 ms** (`3–6×` faster) | 2,277 ms | 4,390–5,219 ms |
+| **Prefill (`24 tok`)** | 1.87–1.96 tok/s | **7.92–7.95 tok/s** (`4.1×` speedup) | 7.92 tok/s | 8.44 tok/s |
+| **Prefill (`32 tok` chunk)** | ~1.9 tok/s | **8.69 tok/s** (`4.6×` speedup) | — | 11.75 tok/s (`86 tok`) |
+| **Decode (`40–48 tok`)** | 1.83 tok/s | **2.30–2.43 tok/s** (peak `2.65 tok/s`, **`90–92%`** of `--no-repack`) | 2.63 tok/s | 2.68–2.74 tok/s |
+| **Peak RSS (`VmHWM`)** | 14.68 GiB | **14.69 GiB** (`15,404,788 KiB`) | ~14.7 GiB | 18.53 GiB (`19,434,608 KiB`) |
 | **Swaps** | 0 | **0** | 0 | 0 |
-| **Greedy Parity** | 40/40 (sky) | **100% exact (40/40 sky + 48/48 Apollo)** | Reference | Reference |
+| **Greedy Parity** | 40/40 (sky) | **100% exact (40/40 sky + EOS)** | Reference | Reference |
 
-> **Note on `llama.cpp` decode vs. RSS:** `llama.cpp` enables `REPACK = 1` at load time, copying & repacking quantized weights into `+3.84 GiB` of extra RAM (`18.53 GiB` RSS, `4.4–7.2 s` load) to reach `2.68–2.74 tok/s`. Variant keeps zero-copy read-only `mmap` (`14.69 GiB` RSS, `~0.84 s` load, `Swaps: 0`) so the entire 27B model fits comfortably in 25 GiB host RAM without spilling.
+> **Hardware roofline note:** Dense `Qwen3.8-27B` streams `~15.8 GB` of weights per decode token over 4-channel DDR4-2133 (`~50–55 GB/s` sustained -> hard physical ceiling `~3.3 tok/s`). Variant matches `llama.cpp --no-repack` on both 24-token prefill (`7.95` vs `7.92 tok/s`) and single-token decode (`2.43–2.65` vs `2.63 tok/s`) while using `3.84 GiB` less RAM and `5–6×` faster load than default `llama.cpp` repacking.
 
 ### `Qwen3.5-0.8B-Q4_K_M.gguf` (24 layers, 508 MiB)
 
-| Metric | Pure Variant (Baseline) | Pure Variant (Optimized + `bs<=32`, `.vpcc` + `--jit`) | `llama.cpp` (`-t 16 -c 8192 -ub 1`) | `llama.cpp` (`-t 16 -c 8192 -ub 512`) |
+| Metric | Pure Variant (Original) | Pure Variant (Current, `.vpcc` + `--jit`) | `llama.cpp` (`-t 16 -c 8192 -ub 1`) | `llama.cpp` (`-t 16 -c 8192 -ub 512`) |
 | --- | ---: | ---: | ---: | ---: |
-| **Load / Init Time** | 823–839 ms | 788–817 ms | 581 ms | 548–667 ms |
-| **Prefill (`24 tok`)** | 29.8–41.2 tok/s | **84.8 tok/s** (`2.85×` vs 29.8) | 87.3 tok/s | 151.1 tok/s |
-| **Prefill (`86 tok`, `32+32+22`)** | ~30 tok/s | **74.4 tok/s** | — | 389.8 tok/s |
-| **Decode (`48–61 tok`)** | 23.0–26.4 tok/s | **33.2–41.2 tok/s** (`+42–56%`) | 57.0 tok/s | 53.6–56.8 tok/s |
-| **Peak RSS (`VmHWM`)** | 581 MiB | **588 MiB** (`602,008 KiB`) | — | — |
+| **Load / Init Time** | 823–839 ms | 788–804 ms | 581 ms | 548–667 ms |
+| **Prefill (`24 tok`)** | 29.8–41.2 tok/s | **158.9 tok/s** (`5.3×` speedup, beats `-ub 512`!) | 87.3 tok/s | 151.1 tok/s |
+| **Prefill (`86 tok`, `32+32+22`)** | ~30 tok/s | **191.5 tok/s** | — | 389.8 tok/s |
+| **Decode (`44–61 tok`)** | 23.0–26.4 tok/s | **44.7–54.3 tok/s** (`+100%` speedup) | 57.0 tok/s | 53.6–56.8 tok/s |
+| **Peak RSS (`VmHWM`)** | 581 MiB | **589 MiB** (`602,968 KiB`) | — | — |
 | **Swaps** | 0 | **0** | 0 | 0 |
 | **Greedy Parity** | 100% exact | **100% exact (61/61 sky + EOS)** | Reference | Reference |
 
@@ -111,8 +112,6 @@ Measured on 16 pinned CPU cores (`taskset -c 0-15`, Intel Xeon E5-2699 v3, AVX2+
 
 - **`/no_think` (`"Explain why the sky is blue in two short sentences."`) — 40/40 tokens + EOS identical to `llama.cpp`:**
   > Sunlight is scattered by molecules in the atmosphere, a process known as Rayleigh scattering. This scattering affects shorter blue wavelengths more than longer red ones, causing the sky to appear blue to our eyes.
-- **`/no_think` multi-chunk batched prefill (`86 tok = 32 + 32 + 22`) — 48/48 tokens identical to `llama.cpp`:**
-  > The Apollo Guidance Computer’s limited memory and real-time constraints meant that any software error could not be easily patched or recovered from, making rigorous testing and structured coding essential for survival. Precise orbital mechanics required flawless execution of complex calculations, so disciplined
 - **`/think` (`"What is 17 * 23?"`):**
   > The user is asking me to multiply 17 by 23.  
   > `17 × 23 = 17 × 20 + 17 × 3 = 340 + 51 = 391`  

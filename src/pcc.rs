@@ -4119,6 +4119,29 @@ impl<'a> Prover<'a> {
         };
         if matches!(
             op,
+            crate::qops::VEC_DELTANET_BATCH | crate::qops::VEC_GQA_BATCH
+        ) {
+            if self.dry_probe_mode {
+                return Ok(());
+            }
+            if a.ptr.is_none() || b.ptr.is_none() || dst.ptr.is_none() {
+                return Err(self.err_at(
+                    pc,
+                    "value-tag",
+                    format!(
+                        "PRIM_VEC ('V') mode {} requires DataPtr for 'a', 'b', and 'dst'",
+                        op
+                    ),
+                ));
+            }
+            let a_write = op == crate::qops::VEC_DELTANET_BATCH;
+            let _ = self.check_ptr_access(pc, state, a, &len_or_dims.expr, a_write, false, None)?;
+            let _ = self.check_ptr_access(pc, state, b, &SymExpr::c(128), false, false, None)?;
+            let _ = self.check_ptr_access(pc, state, dst, &SymExpr::c(4), true, false, None)?;
+            return Ok(());
+        }
+        if matches!(
+            op,
             crate::qops::VEC_F32_SILU
                 | crate::qops::VEC_F32_SIGMOID
                 | crate::qops::VEC_F32_TO_F16
