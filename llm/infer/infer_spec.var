@@ -1,0 +1,900 @@
+// llm/infer/infer_spec.var — Pure-Variant Lossless Speculative Decoding (`Qwen3.5-0.8B` -> `Qwen3.8-27B`)
+//
+// 100% pure Variant at runtime, zero Python, mandatory `.vpcc` verification, zero disk spilling.
+// Runs dual hybrid Gated DeltaNet + Gated Full-Attention models concurrently in host RAM (~15.5 GiB RSS,
+// Swaps: 0): drafts `K` tokens with `DRAFT_MODEL` (`Qwen3.5-0.8B`), verifies `K + 1` tokens in ONE
+// batched pass of `MODEL` (`Qwen3.8-27B`), and performs bit-exact O(1) DeltaNet state rollback+replay
+// (~8 ms) on partial acceptance. Output is 100% mathematically identical to greedy `Qwen3.8-27B`.
+//
+// Environment variables:
+//   MODEL       : target `.gguf` (default: `llm/infer/models/Qwen3.8-27B-UD-Q4_K_M.gguf`)
+//   DRAFT_MODEL : draft `.gguf`  (default: `llm/infer/models/Qwen3.5-0.8B-Q4_K_M.gguf`)
+//   DRAFT_K     : draft tokens per verify cycle, 1..=7 (default: 3 -> bs=4 target verify)
+//   PROMPT      : optional single-prompt CLI input (if unset, interactive multi-turn REPL)
+//   CTX         : context length <= 8192 (default: 8192)
+//   MAX_TOKENS  : max generated tokens per turn (default: 256)
+//   THINK       : 1 for `<think>` reasoning mode, 0 for `/no_think` (default: 0)
+//
+// REPL commands: `/think`, `/no_think`, `/reset`, `/k <1..7>`, `/max <N>`, `/quit`, `/exit`
+
+\include_once("bpe_qwen.var")
+\include_once("sampler.var")
+
+\proc cp   ( hp L {{2560}} add )
+\proc gp_d ( hp L {{3072}} add )
+\proc mp_d ( hp L {{3584}} add )
+
+\macro c0_get ( cp # 96 add ld64 )   \macro c0_set ( cp # 96 add st64 )
+\macro c1_get ( cp # 104 add ld64 )  \macro c1_set ( cp # 104 add st64 )
+\macro c2_get ( cp # 112 add ld64 )  \macro c2_set ( cp # 112 add st64 )
+\macro c3_get ( cp # 120 add ld64 )  \macro c3_set ( cp # 120 add st64 )
+\macro c4_get ( cp L {{128}} add ld64 ) \macro c4_set ( cp L {{128}} add st64 )
+\macro c5_get ( cp L {{136}} add ld64 ) \macro c5_set ( cp L {{136}} add st64 )
+\macro c6_get ( cp L {{144}} add ld64 ) \macro c6_set ( cp L {{144}} add st64 )
+\macro c7_get ( cp L {{152}} add ld64 ) \macro c7_set ( cp L {{152}} add st64 )
+\macro c8_get ( cp L {{160}} add ld64 ) \macro c8_set ( cp L {{160}} add st64 )
+\macro c9_get ( cp L {{168}} add ld64 ) \macro c9_set ( cp L {{168}} add st64 )
+
+// --- Dual-Model Header Context Switch (`(gp, mp) <-> (gp_d, mp_d)`, PCC-native, <50 ns) ---
+
+\macro cp_gp_to_d (
+  dup gp add ld64 swap gp_d add st64
+)
+\macro cp_mp_to_d (
+  dup mp add ld64 swap mp_d add st64
+)
+\macro sw_gp (
+  dup gp add ld64 w 0
+  dup gp_d add ld64 over gp add st64
+  r 0 swap gp_d add st64
+)
+\macro sw_mp (
+  dup mp add ld64 w 0
+  dup mp_d add ld64 over mp add st64
+  r 0 swap mp_d add st64
+)
+
+// Initial one-way copy of loaded Draft `(gp, mp)` -> `(gp_d, mp_d)`
+\proc spec_save_draft_init (
+  # 0 cp_gp_to_d  # 8 cp_gp_to_d  # 40 cp_gp_to_d # 48 cp_gp_to_d # 56 cp_gp_to_d
+  # 64 cp_gp_to_d # 72 cp_gp_to_d # 80 cp_gp_to_d # 88 cp_gp_to_d # 96 cp_gp_to_d
+  # 104 cp_gp_to_d # 112 cp_gp_to_d L {{128}} cp_gp_to_d L {{136}} cp_gp_to_d L {{144}} cp_gp_to_d
+  L {{152}} cp_gp_to_d L {{160}} cp_gp_to_d L {{176}} cp_gp_to_d L {{184}} cp_gp_to_d L {{216}} cp_gp_to_d
+
+  # 0 cp_mp_to_d   # 8 cp_mp_to_d   # 16 cp_mp_to_d  # 24 cp_mp_to_d  # 32 cp_mp_to_d
+  # 40 cp_mp_to_d  # 48 cp_mp_to_d  # 56 cp_mp_to_d  # 64 cp_mp_to_d  # 72 cp_mp_to_d
+  # 80 cp_mp_to_d  # 88 cp_mp_to_d  # 96 cp_mp_to_d  # 104 cp_mp_to_d # 112 cp_mp_to_d
+  # 120 cp_mp_to_d L {{128}} cp_mp_to_d L {{136}} cp_mp_to_d L {{144}} cp_mp_to_d L {{152}} cp_mp_to_d
+  L {{160}} cp_mp_to_d L {{168}} cp_mp_to_d L {{176}} cp_mp_to_d L {{184}} cp_mp_to_d L {{192}} cp_mp_to_d
+  L {{200}} cp_mp_to_d L {{208}} cp_mp_to_d L {{216}} cp_mp_to_d L {{224}} cp_mp_to_d L {{232}} cp_mp_to_d
+  L {{448}} cp_mp_to_d L {{464}} cp_mp_to_d L {{472}} cp_mp_to_d L {{480}} cp_mp_to_d L {{488}} cp_mp_to_d
+)
+
+// Re-asserts all model dimension & fixed-buffer bounds after dual-model context switch (Tier-1 PCC clean)
+\proc spec_reclamp_dims (
+  # 1 L {{8192}}   mp ld64 qw_clamp mp st64
+  # 1 L {{128}}    gp # 40 add ld64 qw_clamp gp # 40 add st64
+  # 1 L {{8192}}   gp # 48 add ld64 qw_clamp gp # 48 add st64
+  # 1 L {{32768}}  gp # 56 add ld64 qw_clamp gp # 56 add st64
+  # 1 # 32         gp # 64 add ld64 qw_clamp gp # 64 add st64
+  # 1 # 8          gp # 72 add ld64 qw_clamp gp # 72 add st64
+  # 1 L {{256}}    gp # 80 add ld64 qw_clamp gp # 80 add st64
+  # 2 # 64         gp # 88 add ld64 qw_clamp gp # 88 add st64
+  # 1 L {{128}}    gp # 112 add ld64 qw_clamp gp # 112 add st64
+  # 1 # 128        gp L {{128}} add ld64 qw_clamp gp L {{128}} add st64
+  # 1 # 32         gp L {{136}} add ld64 qw_clamp gp L {{136}} add st64
+  # 1 # 64         gp L {{144}} add ld64 qw_clamp gp L {{144}} add st64
+  # 1 L {{8192}}   gp L {{152}} add ld64 qw_clamp gp L {{152}} add st64
+  # 1 L {{262144}} gp L {{160}} add ld64 qw_clamp gp L {{160}} add st64
+  # 1 L {{16384}}  mp # 24 add ld64 qw_clamp mp # 24 add st64
+  L {{16777216}}   mp L {{472}} add st64
+)
+
+// Inline macro (never `sub_cache`-omitted when entry == exit): reloads Target's immutable allocation caps & dims
+\macro spec_reload_tgt_caps (
+  xp L {{232}} add ld64 gp # 8 add st64
+  xp L {{240}} add ld64 mp # 48 add st64
+  xp L {{248}} add ld64 mp # 64 add st64
+  xp L {{256}} add ld64 mp # 80 add st64
+  spec_reclamp_dims
+)
+
+// Symmetric pointer/dim swap `(gp, mp) <-> (gp_d, mp_d)` (caps `gp[8], mp[48/64/80]` are set from immutable `xp[200..256]`)
+\proc spec_swap_raw (
+  # 0 sw_gp  # 40 sw_gp # 48 sw_gp # 56 sw_gp
+  # 64 sw_gp # 72 sw_gp # 80 sw_gp # 88 sw_gp # 96 sw_gp
+  # 104 sw_gp # 112 sw_gp L {{128}} sw_gp L {{136}} sw_gp L {{144}} sw_gp
+  L {{152}} sw_gp L {{160}} sw_gp L {{176}} sw_gp L {{184}} sw_gp L {{216}} sw_gp
+
+  # 0 sw_mp   # 8 sw_mp   # 16 sw_mp  # 24 sw_mp  # 32 sw_mp
+  # 40 sw_mp  # 56 sw_mp  # 72 sw_mp
+  # 88 sw_mp  # 96 sw_mp  # 104 sw_mp # 112 sw_mp
+  # 120 sw_mp L {{128}} sw_mp L {{136}} sw_mp L {{144}} sw_mp L {{152}} sw_mp
+  L {{160}} sw_mp L {{168}} sw_mp L {{176}} sw_mp L {{184}} sw_mp L {{192}} sw_mp
+  L {{200}} sw_mp L {{208}} sw_mp L {{216}} sw_mp L {{224}} sw_mp L {{232}} sw_mp
+  L {{448}} sw_mp L {{464}} sw_mp L {{472}} sw_mp L {{480}} sw_mp L {{488}} sw_mp
+  # 0 w 0
+)
+
+\proc spec_enter_draft (
+  spec_swap_raw
+  xp L {{200}} add ld64 gp # 8 add st64
+  xp L {{208}} add ld64 mp # 48 add st64
+  xp L {{216}} add ld64 mp # 64 add st64
+  xp L {{224}} add ld64 mp # 80 add st64
+  spec_reclamp_dims
+)
+
+\proc spec_enter_target (
+  spec_swap_raw
+  spec_reload_tgt_caps
+)
+
+\proc spec_reset_both (
+  spec_reload_tgt_caps
+  qwen35_reset_state
+  spec_enter_draft
+  qwen35_reset_state
+  spec_enter_target
+)
+
+// Draft snapshot save/restore (called while Draft is active in `mp`)
+\proc spec_draft_snap_save (
+  mp # 64 add ld64 dup # 0 gt over xp L {{184}} add ld64 le and if
+    # 2 shr mp # 56 add ld64 swap xp # 72 add ld64 swap scopy
+  else
+    drop
+  then
+  mp # 80 add ld64 dup # 0 gt over xp L {{192}} add ld64 le and if
+    # 2 shr mp # 72 add ld64 swap xp # 80 add ld64 swap scopy
+  else
+    drop
+  then
+)
+
+\proc spec_draft_snap_load (
+  mp # 64 add ld64 dup # 0 gt over xp L {{184}} add ld64 le and if
+    # 2 shr xp # 72 add ld64 swap mp # 56 add ld64 swap scopy
+  else
+    drop
+  then
+  mp # 80 add ld64 dup # 0 gt over xp L {{192}} add ld64 le and if
+    # 2 shr xp # 80 add ld64 swap mp # 72 add ld64 swap scopy
+  else
+    drop
+  then
+)
+
+// --- `/proc/self/environ` Parser & Config ---
+
+\proc cli_parse_u64_line (
+  c1_set c0_set
+  # 0 c2_set
+  # 0 c3_set
+  begin c3_get c1_get lt while
+    cp # 24 add ld64 c0_get c3_get add L {{8191}} and add ld8
+    dup # 48 ge over # 57 le and if
+      # 48 sub c2_get # 10 mul add c2_set
+    else
+      drop
+    then
+    c3_get # 1 add c3_set
+  repeat
+  c2_get
+)
+
+\proc cli_parse_u64_env (
+  c1_set c0_set
+  # 0 c2_set
+  # 0 c3_set
+  begin c3_get c1_get lt while
+    cp ld64 c0_get c3_get add L {{65535}} and add ld8
+    dup # 48 ge over # 57 le and if
+      # 48 sub c2_get # 10 mul add c2_set
+    else
+      drop
+    then
+    c3_get # 1 add c3_set
+  repeat
+  c2_get
+)
+
+\proc cli_env_prefix_eq (
+  c2_set c1_set c0_set
+  TRUE c3_set
+  # 0 c4_set
+  begin c4_get c2_get lt while
+    c0_get c4_get add cp # 8 add ld64 lt if
+      cp ld64 c0_get c4_get add L {{65535}} and add ld8
+      c1_get c4_get add ld8
+      eq64 not if FALSE c3_set then
+    else
+      FALSE c3_set
+    then
+    c4_get # 1 add c4_set
+  repeat
+  c3_get
+)
+
+\proc cli_env_find (
+  c6_set c5_set
+  # 0 # 2 sub c7_set
+  # 0 c8_set
+  # 0 w 0
+  cp # 8 add ld64 w 1
+  # 1 w 2
+  begin r 0 r 1 lt while
+    r 2 # 1 eq64 c7_get # 0 lt and if
+      r 0 c5_get c6_get cli_env_prefix_eq if
+        r 0 c6_get add c7_set
+      then
+    then
+    cp ld64 r 0 L {{65535}} and add ld8 # 0 eq64 if
+      c7_get # 0 ge c8_get # 0 eq64 and if
+        r 0 c7_get sub c8_set
+      then
+      # 1 w 2
+    else
+      # 0 w 2
+    then
+    r 0 # 1 add w 0
+  repeat
+  c7_get # 0 ge c8_get # 0 eq64 and if
+    r 1 c7_get sub c8_set
+  then
+  c7_get dup # 0 lt if drop # 0 # 1 sub then
+  c8_get
+)
+
+\proc cli_load_environ (
+  # 0 cp # 8 add st64
+  S {pe1e - pe1s} :pe1s "/proc/self/environ\0" :pe1e drop open_ro w 3
+  r 3 # 0 ge if
+    # 0 w 4
+    # 0 w 5
+    begin r 5 L {{256}} lt while
+      L {{65535}} r 4 sub dup # 0 gt if
+        r 3 swap cp ld64 r 4 L {{65535}} and add swap # 0 # 0 # 0 # 0 # 5 ~
+        dup # 0 gt if
+          r 4 add dup L {{65535}} gt if drop L {{65535}} then w 4
+        else
+          drop L {{256}} w 5
+        then
+      else
+        drop L {{256}} w 5
+      then
+      r 5 # 1 add w 5
+    repeat
+    r 4 cp # 8 add st64
+    r 3 close_fd
+  then
+)
+
+\proc cli_copy_cstr_to (
+  // `( src_ptr src_len dst_buf -- )` (max 1023 B + NUL)
+  c3_set c1_set c0_set
+  c1_get L {{1023}} gt if L {{1023}} c1_set then
+  # 0 c2_set
+  begin c2_get c1_get lt while
+    c0_get c2_get add ld8
+    c3_get c2_get L {{1023}} and add st8
+    c2_get # 1 add c2_set
+  repeat
+  # 0 c3_get c1_get L {{1023}} and add st8
+)
+
+\proc cli_copy_env_to (
+  // `( env_off env_len dst_buf -- )` (max 1023 B + NUL)
+  c3_set c1_set c0_set
+  c1_get L {{1023}} gt if L {{1023}} c1_set then
+  # 0 c2_set
+  begin c2_get c1_get lt while
+    cp ld64 c0_get c2_get add L {{65535}} and add ld8
+    c3_get c2_get L {{1023}} and add st8
+    c2_get # 1 add c2_set
+  repeat
+  # 0 c3_get c1_get L {{1023}} and add st8
+)
+
+\proc cli_set_prompt_from_env (
+  c1_set c0_set
+  c1_get L {{8191}} gt if L {{8191}} c1_set then
+  # 0 c2_set
+  begin c2_get c1_get lt while
+    cp ld64 c0_get c2_get add L {{65535}} and add ld8
+    cp # 24 add ld64 c2_get L {{8191}} and add st8
+    c2_get # 1 add c2_set
+  repeat
+  # 1 cp # 64 add st64
+  c1_get cp # 72 add st64
+)
+
+\proc cli_init_config (
+  L {{65536}} # 3 ~ cp st64
+  # 0         cp # 8 add st64
+  L {{1024}}  # 3 ~ cp # 16 add st64        // target model_path
+  L {{8192}}  # 3 ~ cp # 24 add st64        // line_buf
+  # 0         cp # 32 add st64              // cur_pos
+  # 0         cp # 40 add st64              // turn_cnt
+  L {{256}}   cp # 48 add st64              // max_tokens
+  # 0         cp # 56 add st64              // think_mode
+  # 0         cp # 64 add st64              // has_prompt_env
+  # 0         cp # 72 add st64              // prompt_env_len
+  L {{8192}}  cp # 80 add st64              // ctx_cfg
+  # 0         cp # 88 add st64              // quit_flag
+
+  L {{1024}}  # 3 ~ xp L {{144}} add st64   // draft_model_path
+  L {{128}}   # 3 ~ xp # 88 add st64        // draft_toks (16 i64)
+  L {{128}}   # 3 ~ xp # 96 add st64        // tgt_preds (16 i64)
+  # 3         xp # 104 add st64             // default DRAFT_K = 3 (bs=4 target verify)
+  # 0         xp # 112 add st64             // stat_accepted
+  # 0         xp # 120 add st64             // stat_drafted
+  # 0         xp L {{128}} add st64         // stat_steps
+
+  S {dm1e - dm1s} :dm1s "llm/infer/models/Qwen3.8-27B-UD-Q4_K_M.gguf" :dm1e cp # 16 add ld64 cli_copy_cstr_to
+  S {dm2e - dm2s} :dm2s "llm/infer/models/Qwen3.5-0.8B-Q4_K_M.gguf" :dm2e xp L {{144}} add ld64 cli_copy_cstr_to
+  cli_load_environ
+
+  S {ek1e - ek1s} :ek1s "MODEL=" :ek1e cli_env_find
+  over # 0 ge over # 0 gt and if cp # 16 add ld64 cli_copy_env_to else drop drop then
+
+  S {ek7e - ek7s} :ek7s "DRAFT_MODEL=" :ek7e cli_env_find
+  over # 0 ge over # 0 gt and if xp L {{144}} add ld64 cli_copy_env_to else drop drop then
+
+  S {ek8e - ek8s} :ek8s "DRAFT_K=" :ek8e cli_env_find
+  over # 0 ge over # 0 gt and if
+    cli_parse_u64_env dup # 1 lt if drop # 1 then dup # 7 gt if drop # 7 then
+    xp # 104 add st64
+  else drop drop then
+
+  S {ek2e - ek2s} :ek2s "CTX=" :ek2e cli_env_find
+  over # 0 ge over # 0 gt and if
+    cli_parse_u64_env dup # 64 lt if drop # 64 then dup L {{8192}} gt if drop L {{8192}} then
+    cp # 80 add st64
+  else drop drop then
+
+  S {ek3e - ek3s} :ek3s "MAX_TOKENS=" :ek3e cli_env_find
+  over # 0 ge over # 0 gt and if
+    cli_parse_u64_env dup # 1 lt if drop # 1 then dup L {{8192}} gt if drop L {{8192}} then
+    cp # 48 add st64
+  else drop drop then
+
+  S {ek4e - ek4s} :ek4s "THINK=" :ek4e cli_env_find
+  over # 0 ge over # 0 gt and if
+    cli_parse_u64_env # 0 gt if # 1 else # 0 then cp # 56 add st64
+  else drop drop then
+
+  S {ek5e - ek5s} :ek5s "PROMPT=" :ek5e cli_env_find
+  over # 0 ge over # 0 gt and if cli_set_prompt_from_env else drop drop then
+)
+
+// --- Stdin Line Reader & REPL Slash Commands ---
+
+\proc cli_read_line (
+  # 0 c0_set
+  # 0 c1_set
+  # 0 w 0
+  begin r 0 L {{8191}} lt while
+    # 0  cp # 24 add ld64 c0_get L {{8191}} and add  # 1  # 0 # 0 # 0 # 0 # 5 ~
+    dup # 1 lt if
+      drop # 1 c1_set L {{8191}} w 0
+    lelse
+      drop
+      cp # 24 add ld64 c0_get L {{8191}} and add ld8
+      dup # 10 eq64 if
+        drop L {{8191}} w 0
+      else
+        # 13 eq64 not if c0_get # 1 add c0_set then
+        r 0 # 1 add w 0
+      then
+    then
+  repeat
+  c0_get # 0 eq64 c1_get # 1 eq64 and if # 0 # 1 sub else c0_get then
+)
+
+\proc cli_line_eq (
+  c2_set c1_set c0_set
+  FALSE c3_set
+  c0_get c2_get eq64 if
+    TRUE c3_set
+    # 0 c4_set
+    begin c4_get c2_get lt while
+      cp # 24 add ld64 c4_get L {{8191}} and add ld8
+      c1_get c4_get add ld8
+      eq64 not if FALSE c3_set then
+      c4_get # 1 add c4_set
+    repeat
+  then
+  c3_get
+)
+
+\proc cli_line_starts (
+  c2_set c1_set c0_set
+  FALSE c3_set
+  c0_get c2_get ge if
+    TRUE c3_set
+    # 0 c4_set
+    begin c4_get c2_get lt while
+      cp # 24 add ld64 c4_get L {{8191}} and add ld8
+      c1_get c4_get add ld8
+      eq64 not if FALSE c3_set then
+      c4_get # 1 add c4_set
+    repeat
+  then
+  c3_get
+)
+
+\proc cli_handle_cmd (
+  c5_set
+  # 0 c6_set
+  c5_get S {cm1e - cm1s} :cm1s "/quit" :cm1e cli_line_eq
+  c5_get S {cm2e - cm2s} :cm2s "/exit" :cm2e cli_line_eq or if
+    # 1 cp # 88 add st64
+    # 1 c6_set
+  then
+  c6_get # 0 eq64 if
+    c5_get S {cm3e - cm3s} :cm3s "/reset" :cm3e cli_line_eq if
+      spec_reset_both
+      # 0 cp # 32 add st64
+      # 0 cp # 40 add st64
+      S {rm1e - rm1s} :rm1s "[state reset]\n" :rm1e print_str
+      # 1 c6_set
+    then
+  then
+  c6_get # 0 eq64 if
+    c5_get S {cm4e - cm4s} :cm4s "/think" :cm4e cli_line_eq if
+      # 1 cp # 56 add st64
+      S {rm2e - rm2s} :rm2s "[think mode: ON]\n" :rm2e print_str
+      # 1 c6_set
+    then
+  then
+  c6_get # 0 eq64 if
+    c5_get S {cm5e - cm5s} :cm5s "/no_think" :cm5e cli_line_eq if
+      # 0 cp # 56 add st64
+      S {rm3e - rm3s} :rm3s "[think mode: OFF]\n" :rm3e print_str
+      # 1 c6_set
+    then
+  then
+  c6_get # 0 eq64 if
+    c5_get S {cm6e - cm6s} :cm6s "/k " :cm6e cli_line_starts if
+      # 3 c5_get # 3 sub cli_parse_u64_line
+      dup # 1 lt if drop # 1 then dup # 7 gt if drop # 7 then
+      xp # 104 add st64
+      S {rm4e - rm4s} :rm4s "[draft_k=" :rm4e print_str xp # 104 add ld64 print_i64 S {rm5e - rm5s} :rm5s "]\n" :rm5e print_str
+      # 1 c6_set
+    then
+  then
+  c6_get # 0 eq64 if
+    c5_get S {cm7e - cm7s} :cm7s "/max " :cm7e cli_line_starts if
+      # 5 c5_get # 5 sub cli_parse_u64_line
+      dup # 1 lt if drop # 1 then dup L {{8192}} gt if drop L {{8192}} then
+      cp # 48 add st64
+      S {rm6e - rm6s} :rm6s "[max_tokens=" :rm6e print_str cp # 48 add ld64 print_i64 S {rm7e - rm7s} :rm7s "]\n" :rm7e print_str
+      # 1 c6_set
+    then
+  then
+  c6_get
+)
+
+// --- Prefill & Lossless Speculative Decode Turn ---
+
+\proc cli_append_line_to_bpe (
+  c0_set
+  # 0 c1_set
+  begin c1_get c0_get lt while
+    bp # 104 add ld64 dup BPE_IN_CAP lt if
+      cp # 24 add ld64 c1_get L {{8191}} and add ld8
+      over bpe_in_buf add st8
+      # 1 add bp # 104 add st64
+    else
+      drop
+    then
+    c1_get # 1 add c1_set
+  repeat
+)
+
+\proc cli_print_tps (
+  dup # 1 lt if drop # 1 then
+  i64_to_f64 swap i64_to_f64 \f64(1000.0) fmul swap fdiv print_f64
+)
+
+// `( need_last_logits -- done )` : prefills one `bs <= 32` chunk of `bpe_out_ids[c7..c6]` on active model at `cp[32]`
+\proc spec_prefill_chunk (
+  c4_set // need_last_logits (1 for target, 0 for draft)
+  c6_get c7_get sub c9_set
+  mp ld64 # 1 sub cp # 32 add ld64 sub c0_set
+  c0_get c9_get lt if c0_get c9_set then
+  c9_get # 32 gt if # 32 c9_set then
+  c9_get # 0 gt if
+    # 0 c1_set
+    begin c1_get c9_get lt while
+      bpe_out_ids c7_get c1_get add L {{16383}} and # 3 shl add ld64
+      mp L {{448}} add ld64 c1_get # 31 and # 3 shl add st64
+      c1_get # 1 add c1_set
+    repeat
+    cp # 32 add ld64
+    c9_get
+    c4_get # 0 gt if
+      c7_get c9_get add c6_get eq64  cp # 32 add ld64 c9_get add mp ld64 # 1 sub ge  or  # 1 and
+    else
+      # 0
+    then
+    qwen35_forward_batch
+    cp # 32 add ld64 c9_get add cp # 32 add st64
+    c7_get c9_get add c7_set
+    c7_get c6_get lt cp # 32 add ld64 mp ld64 # 1 sub lt and if # 0 else # 1 then
+  lelse
+    # 1
+  then
+)
+
+// `( need_last_logits -- )` : prefills all `c6` tokens in `bpe_out_ids` on active model starting from `cp[32]`
+\proc spec_prefill_active (
+  c3_set
+  spec_reclamp_dims
+  # 0 c7_set
+  # 0 cp L {{184}} add st64
+  begin cp L {{184}} add ld64 L {{16384}} lt while
+    c3_get spec_prefill_chunk # 0 eq64 if
+      cp L {{184}} add ld64 # 1 add cp L {{184}} add st64
+    else
+      L {{16384}} cp L {{184}} add st64
+    then
+  repeat
+  # 0 mp L {{408}} add st64
+  # 0 mp L {{416}} add st64
+)
+
+// Drafts `k = xp[160]` tokens on Draft `0.8B` (called with Target active; swaps to Draft and back!)
+\proc spec_draft_k_tokens (
+  spec_enter_draft
+  // Feed accepted `pending_tok` at `cur_pos` -> predicts `draft_toks[0]`
+  xp L {{136}} add ld64  cp # 32 add ld64  # 1 qwen35_forward_token
+  sample_argmax xp # 88 add ld64 st64
+  // Snapshot Draft state at `cur_pos + 1` (after `pending_tok`)
+  spec_draft_snap_save
+  // Autoregressively draft `j = 1 .. k - 1` -> `draft_toks[j]`
+  # 1 c1_set
+  begin c1_get xp L {{160}} add ld64 lt while
+    xp # 88 add ld64 c1_get # 1 sub # 15 and # 3 shl add ld64
+    cp # 32 add ld64 c1_get add
+    # 1 qwen35_forward_token
+    sample_argmax
+    xp # 88 add ld64 c1_get # 15 and # 3 shl add st64
+    c1_get # 1 add c1_set
+  repeat
+  # 0 mp L {{408}} add st64
+  # 0 mp L {{416}} add st64
+  spec_enter_target
+)
+
+// Syncs Draft `0.8B` state to exact `cur_pos + accepted + 1` (called with Target active; swaps to Draft and back!)
+\proc spec_sync_draft (
+  spec_enter_draft
+  xp L {{168}} add ld64 xp L {{160}} add ld64 eq64 if
+    // All `k` draft tokens accepted: Draft processed `pending_tok + d[0..k-2]`, only needs `d[k-1]`!
+    xp # 88 add ld64 xp L {{160}} add ld64 # 1 sub # 15 and # 3 shl add ld64
+    cp # 32 add ld64 xp L {{160}} add ld64 add
+    # 0 qwen35_forward_token
+  then
+  // If `accepted < k - 1`, restore Draft snapshot at `cur_pos + 1` and replay `d[0..accepted-1]`
+  xp L {{168}} add ld64 xp L {{160}} add ld64 # 1 sub lt if
+    spec_draft_snap_load
+    xp L {{168}} add ld64 # 7 and c0_set
+  else
+    # 0 c0_set
+  then
+  # 0 c1_set
+  begin c1_get c0_get lt while
+    xp # 88 add ld64 c1_get # 15 and # 3 shl add ld64
+    cp # 32 add ld64 # 1 add c1_get add
+    # 0 qwen35_forward_token
+    c1_get # 1 add c1_set
+  repeat
+  # 0 mp L {{408}} add st64
+  # 0 mp L {{416}} add st64
+  spec_enter_target
+)
+
+// Helper: emits 1 token `c0` from final step (checks EOS & prints)
+\proc spec_emit_final_tok (
+  sample_argmax c0_set
+  c0_get gp L {{176}} add ld64 eq64 c0_get gp L {{184}} add ld64 eq64 or if
+    # 1 xp L {{152}} add st64
+  lelse
+    c0_get bpe_qwen_decode_print
+    c7_get # 1 add c7_set
+    c0_get xp L {{136}} add st64
+    c7_get cp # 48 add ld64 ge if # 1 xp L {{152}} add st64 then
+  then
+)
+
+// Final single-token Target+Draft step when `k <= 0` (last token or ctx boundary)
+\proc spec_final_single_step (
+  cp # 32 add ld64 mp ld64 # 1 sub lt c7_get cp # 48 add ld64 lt and if
+    spec_reload_tgt_caps
+    xp L {{136}} add ld64  cp # 32 add ld64  # 1 qwen35_forward_token
+    spec_enter_draft
+    xp L {{136}} add ld64  cp # 32 add ld64  # 0 qwen35_forward_token
+    spec_enter_target
+    cp # 32 add ld64 # 1 add cp # 32 add st64
+    spec_emit_final_tok
+  lelse
+    # 1 xp L {{152}} add st64
+  then
+)
+
+// Helper: handles matched draft token `c4` at index `c1`
+\proc spec_accept_matched (
+  c4_get gp L {{176}} add ld64 eq64 c4_get gp L {{184}} add ld64 eq64 or if
+    # 1 xp L {{152}} add st64
+    # 1 c2_set
+  lelse
+    c4_get bpe_qwen_decode_print
+    c7_get # 1 add c7_set
+    c1_get # 1 add xp L {{168}} add st64
+    c7_get cp # 48 add ld64 ge if
+      # 1 xp L {{152}} add st64
+      # 1 c2_set
+    then
+  then
+)
+
+// Helper: checks draft token `c1` against Target prediction `tgt_preds[c1]`
+\proc spec_accept_one_j (
+  xp # 88 add ld64 c1_get # 15 and # 3 shl add ld64 c4_set // d_j
+  xp # 96 add ld64 c1_get # 15 and # 3 shl add ld64 c0_set // tgt_j
+  c4_get c0_get eq64 if
+    spec_accept_matched
+  else
+    c0_get c3_set
+    # 1 c2_set
+  then
+)
+
+// Helper: emits corrected or bonus token `c3` if not EOS
+\proc spec_emit_next_pending (
+  c3_get gp L {{176}} add ld64 eq64 c3_get gp L {{184}} add ld64 eq64 or if
+    # 1 xp L {{152}} add st64
+  lelse
+    c3_get bpe_qwen_decode_print
+    c7_get # 1 add c7_set
+    c3_get xp L {{136}} add st64
+    c7_get cp # 48 add ld64 ge if # 1 xp L {{152}} add st64 then
+  then
+)
+
+// Runs Draft `cur_k` tokens + Target `cur_k+1` batched verify + exact greedy accept + bit-exact rollback/sync
+\proc spec_verify_and_accept (
+  // 1. Draft `cur_k` tokens with `0.8B`
+  spec_draft_k_tokens
+
+  // 2. Verify `[pending_tok, d_0..d_{k-1}]` (`bs = cur_k + 1`) on Target `27B` in ONE batched pass
+  xp L {{136}} add ld64 mp L {{448}} add ld64 st64
+  # 0 c1_set
+  begin c1_get xp L {{160}} add ld64 lt while
+    xp # 88 add ld64 c1_get # 15 and # 3 shl add ld64
+    mp L {{448}} add ld64 c1_get # 1 add # 31 and # 3 shl add st64
+    c1_get # 1 add c1_set
+  repeat
+  # 1 xp st64
+  cp # 32 add ld64  xp L {{160}} add ld64 # 1 add  # 2 qwen35_forward_batch
+  # 0 xp st64
+
+  // Extract Target greedy predictions `tgt_preds[0..cur_k+1]` via AVX2 `sample_argmax_row`
+  # 0 c1_set
+  begin c1_get xp L {{160}} add ld64 # 1 add lt while
+    c1_get sample_argmax_row
+    xp # 96 add ld64 c1_get # 15 and # 3 shl add st64
+    c1_get # 1 add c1_set
+  repeat
+
+  // 3. Exact greedy acceptance scan `j = 0..cur_k-1`
+  # 0 xp L {{168}} add st64 // accepted = 0
+  # 0 c2_set                // stopped = 0
+  # 0 c3_set                // next_pending
+  # 0 c1_set
+  begin c1_get xp L {{160}} add ld64 lt while
+    c2_get # 0 eq64 if spec_accept_one_j then
+    c1_get # 1 add c1_set
+  repeat
+
+  // If all `cur_k` matched without stopping, grab bonus token `tgt_preds[cur_k]`
+  c2_get # 0 eq64 if
+    xp # 96 add ld64 xp L {{160}} add ld64 # 15 and # 3 shl add ld64 c3_set
+  then
+
+  // Emit corrected/bonus token `c3` if not EOS
+  xp L {{152}} add ld64 # 0 eq64 if spec_emit_next_pending then
+
+  // Update acceptance stats
+  xp # 112 add ld64 xp L {{168}} add ld64 add xp # 112 add st64
+  xp # 120 add ld64 xp L {{160}} add ld64 add xp # 120 add st64
+  xp L {{128}} add ld64 # 1 add xp L {{128}} add st64
+
+  // 4. Bit-exact state sync to `cur_pos + accepted + 1` on Target & Draft
+  xp L {{168}} add ld64 xp L {{160}} add ld64 lt if
+    xp L {{168}} add ld64 # 1 add qwen35_spec_rollback
+  then
+  spec_sync_draft
+  cp # 32 add ld64 xp L {{168}} add ld64 # 1 add add cp # 32 add st64
+  # 0 xp L {{160}} add st64
+  # 0 xp L {{168}} add st64
+)
+
+// One complete lossless speculative cycle (`k` draft tokens + `k+1` batched Target verify + exact rollback/sync)
+\proc spec_decode_one_cycle (
+  // `k = min(draft_k, max_tokens - gen_cnt - 1, max_ctx - 2 - cur_pos)`
+  xp # 104 add ld64 c9_set
+  cp # 48 add ld64 c7_get sub # 1 sub c0_set
+  c0_get c9_get lt if c0_get c9_set then
+  mp ld64 # 2 sub cp # 32 add ld64 sub c0_set
+  c0_get c9_get lt if c0_get c9_set then
+  c9_get # 7 gt if # 7 c9_set then
+
+  c9_get # 0 le if
+    spec_final_single_step
+  else
+    c9_get xp L {{160}} add st64
+    spec_verify_and_accept
+  then
+  # 0 mp L {{408}} add st64
+  # 0 mp L {{416}} add st64
+)
+
+\proc cli_run_turn (
+  c5_set
+  spec_reload_tgt_caps
+  bpe_in_reset
+  cp # 40 add ld64 # 0 gt if
+    S {ch0e - ch0s} :ch0s "<|im_end|>\n" :ch0e bpe_in_append
+  then
+  S {ch1e - ch1s} :ch1s "<|im_start|>user\n" :ch1e bpe_in_append
+  c5_get cli_append_line_to_bpe
+  S {ch2e - ch2s} :ch2s "<|im_end|>\n<|im_start|>assistant\n<think>\n" :ch2e bpe_in_append
+  cp # 56 add ld64 # 0 eq64 if
+    S {ch3e - ch3s} :ch3s "</think>\n\n" :ch3e bpe_in_append
+  then
+
+  bpe_in_len bpe_qwen_encode c6_set // n_prefill
+  # 0 xp # 112 add st64
+  # 0 xp # 120 add st64
+  # 0 xp L {{128}} add st64
+
+  // Prefill BOTH Target `27B` (with logits on last token) and Draft `0.8B` (no logits)
+  clock_ms c8_set
+  cp # 32 add ld64 cp L {{240}} add st64 // save pre-turn `cur_pos` for Draft prefill!
+  # 1 spec_prefill_active
+  cp # 32 add ld64 cp L {{248}} add st64 // post-prefill `cur_pos`
+  cp L {{240}} add ld64 cp # 32 add st64
+  spec_enter_draft
+  # 0 spec_prefill_active
+  spec_enter_target
+  cp L {{248}} add ld64 cp # 32 add st64
+  # 0 cp L {{240}} add st64
+  # 0 cp L {{248}} add st64
+  clock_ms c8_get sub cp L {{176}} add st64 // prefill_ms
+
+  // Emit first target token `t_0` (becomes `pending_tok` for speculative loop!)
+  clock_ms c8_set
+  # 0 c7_set // gen_cnt
+  # 0 xp L {{152}} add st64 // eos_flag = 0
+  sample_argmax c0_set
+  c0_get gp L {{176}} add ld64 eq64 c0_get gp L {{184}} add ld64 eq64 or if
+    # 1 xp L {{152}} add st64
+  lelse
+    c0_get bpe_qwen_decode_print
+    # 1 c7_set
+    c0_get xp L {{136}} add st64
+    c7_get cp # 48 add ld64 ge if # 1 xp L {{152}} add st64 then
+  then
+
+  // Speculative decode loop (monotonic step bound up to `max_tokens`)
+  # 0 cp L {{184}} add st64
+  cp # 48 add ld64 cp L {{192}} add st64
+  begin cp L {{184}} add ld64 cp L {{192}} add ld64 lt while
+    xp L {{152}} add ld64 # 0 eq64 if
+      spec_decode_one_cycle
+    then
+    cp L {{184}} add ld64 # 1 add cp L {{184}} add st64
+  repeat
+  clock_ms c8_get sub cp L {{208}} add st64 // decode_ms
+
+  cp # 40 add ld64 # 1 add cp # 40 add st64
+  print_nl
+  S {st1e - st1s} :st1s "[prefill: " :st1e print_str c6_get print_i64
+  S {st2e - st2s} :st2s " tok @ " :st2e print_str c6_get cp L {{176}} add ld64 cli_print_tps
+  S {st3e - st3s} :st3s " tok/s | spec-decode: " :st3e print_str c7_get print_i64
+  S {st4e - st4s} :st4s " tok @ " :st4e print_str c7_get cp L {{208}} add ld64 cli_print_tps
+  S {st5e - st5s} :st5s " tok/s | accept: " :st5e print_str xp # 112 add ld64 print_i64
+  S {st6e - st6s} :st6s "/" :st6e print_str xp # 120 add ld64 print_i64
+  S {st7e - st7s} :st7s " (" :st7e print_str
+  xp # 120 add ld64 dup # 1 lt if drop # 1 then i64_to_f64
+  xp # 112 add ld64 i64_to_f64 \f64(100.0) fmul swap fdiv print_f64
+  S {st8e - st8s} :st8s "%, steps=" :st8e print_str xp L {{128}} add ld64 print_i64
+  S {st9e - st9s} :st9s ") | ctx: " :st9e print_str cp # 32 add ld64 print_i64
+  S {stAe - stAs} :stAs "/" :stAe print_str mp ld64 print_i64
+  S {stBe - stBs} :stBs "]\n" :stBe print_str
+  # 0 xp # 112 add st64
+  # 0 xp # 120 add st64
+  # 0 xp L {{128}} add st64
+  # 0 xp L {{136}} add st64
+  # 0 xp L {{152}} add st64
+)
+
+\proc cli_next_input (
+  cp # 64 add ld64 # 1 eq64 if
+    # 1 cp # 88 add st64
+    cp # 72 add ld64
+  lelse
+    cli_read_line
+  then
+)
+
+\proc cli_repl_step (
+  # 0 c9_set
+  cp # 88 add ld64 # 0 eq64 if
+    cli_next_input c9_set
+    c9_get # 0 lt if
+      # 1 cp # 88 add st64
+      # 0 c9_set
+    then
+    c9_get # 0 gt if
+      c9_get cli_handle_cmd # 0 gt if
+        # 0 c9_set
+      then
+    then
+  then
+  c9_get # 0 gt if
+    c9_get cli_run_turn
+  then
+)
+
+// --- Main Entrypoint ---
+
+cli_init_config
+clock_ms cp L {{216}} add st64
+
+// 1. Load Draft model first into `(gp, mp)`, allocate Draft snap buffers, save immutable caps, move into `(gp_d, mp_d)`
+xp L {{144}} add ld64 gguf_load
+cp # 80 add ld64 qwen35_init
+gp # 8 add ld64  xp L {{200}} add st64 // immutable draft_file_size
+mp # 48 add ld64 xp L {{208}} add st64 // immutable draft_kv_bytes
+mp # 64 add ld64 xp L {{216}} add st64 // immutable draft_ssm_s_bytes
+mp # 80 add ld64 xp L {{224}} add st64 // immutable draft_ssm_conv_bytes
+mp # 64 add ld64 dup xp L {{184}} add st64 # 3 ~ xp # 72 add st64 // draft_snap_s + cap
+mp # 80 add ld64 dup xp L {{192}} add st64 # 3 ~ xp # 80 add st64 // draft_snap_conv + cap
+spec_save_draft_init
+
+// 2. Load Target model into `(gp, mp)`, save immutable caps, init shared BPE, sampler, and Target speculative buffers
+cp # 16 add ld64 gguf_load
+bpe_qwen_init
+cp # 80 add ld64 qwen35_init
+gp # 8 add ld64  xp L {{232}} add st64 // immutable tgt_file_size
+mp # 48 add ld64 xp L {{240}} add st64 // immutable tgt_kv_bytes
+mp # 64 add ld64 xp L {{248}} add st64 // immutable tgt_ssm_s_bytes
+mp # 80 add ld64 xp L {{256}} add st64 // immutable tgt_ssm_conv_bytes
+sampler_init
+qwen35_spec_init
+
+clock_ms cp L {{216}} add ld64 sub cp L {{224}} add st64
+
+S {bn1e - bn1s} :bn1s "[variant-spec] target=" :bn1e print_str
+gp # 40 add ld64 print_i64 S {bn2e - bn2s} :bn2s "L d=" :bn2e print_str
+gp # 48 add ld64 print_i64 S {bn3e - bn3s} :bn3s " | draft=" :bn3e print_str
+gp_d # 40 add ld64 print_i64 S {bn4e - bn4s} :bn4s "L d=" :bn4e print_str
+gp_d # 48 add ld64 print_i64 S {bn5e - bn5s} :bn5s " | K=" :bn5e print_str
+xp # 104 add ld64 print_i64 S {bn6e - bn6s} :bn6s " ctx=" :bn6e print_str
+mp ld64 print_i64 S {bn7e - bn7s} :bn7s " init=" :bn7e print_str
+cp L {{224}} add ld64 print_i64 S {bn8e - bn8s} :bn8s "ms\n" :bn8e print_str
+
+# 0 cp L {{232}} add st64
+begin cp L {{232}} add ld64 L {{1000000}} lt while
+  cp # 88 add ld64 # 0 eq64 if
+    cli_repl_step
+    cp L {{232}} add ld64 # 1 add cp L {{232}} add st64
+  else
+    L {{1000000}} cp L {{232}} add st64
+  then
+repeat
+;

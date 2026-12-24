@@ -49,6 +49,7 @@
 \include_once("gguf.var")
 
 \proc mp ( hp L {{1536}} add )
+\proc xp ( hp L {{4096}} add )
 
 \macro q0_get  ( mp L {{240}} add ld64 )
 \macro q0_set  ( mp L {{240}} add st64 )
@@ -324,7 +325,7 @@
   L {{32768}}   # 3 ~ mp L {{184}} add st64  // att_scores (8192 f32)
   L {{1048576}} # 3 ~ mp L {{192}} add st64  // rope_cos (8192 * 32 f32)
   L {{1048576}} # 3 ~ mp L {{200}} add st64  // rope_sin (8192 * 32 f32)
-  L {{1048576}} # 3 ~ mp L {{208}} add st64  // logits (262144 f32)
+  L {{8388608}} # 3 ~ mp L {{208}} add st64  // logits (8 * 262144 f32, lazy-faulted)
   # 64          # 3 ~ mp L {{216}} add st64  // scalar_tmp (16 f32: [0]=var, [4]=-1.0, [8]=1/sqrt(128))
   \f32(-1.0)                 mp L {{216}} add ld64 # 4 add st32
   \f32(0.08838834764831845)  mp L {{216}} add ld64 # 8 add st32
@@ -333,6 +334,18 @@
   # 0           mp L {{416}} add st64        // default cur_t = 0
   L {{65536}}   # 3 ~ mp L {{480}} add st64  // conv_tmp (16384 f32)
   L {{65536}}   # 3 ~ mp L {{488}} add st64  // conv_tmp2 (16384 f32)
+
+  // Default speculative header `xp` to valid non-null DataPtrs with 0 cap & flag=0 (zero extra RAM in single-model mode!)
+  # 0                xp st64
+  mp # 56 add ld64   xp # 8 add st64
+  mp # 72 add ld64   xp # 16 add st64
+  mp # 112 add ld64  xp # 24 add st64
+  # 0                xp # 32 add st64
+  mp # 112 add ld64  xp # 40 add st64
+  mp L {{160}} add ld64 xp # 48 add st64
+  # 0                xp # 56 add st64
+  mp L {{168}} add ld64 xp # 64 add st64
+  # 0                xp L {{176}} add st64
 
   // Allocate fixed 16 MiB (`4194304` f32) transposed `ssm_conv1d.weight` buffer (only ~7.5 MiB faulted for 27B)
   L {{16777216}} dup mp L {{472}} add st64
@@ -487,6 +500,41 @@
   repeat
 )
 
+// Speculative record helper (BEFORE conv1d): snapshots `ssm_conv[ssm_idx]` and raw `qkv_buf[0..bs]`
+\proc qw_spec_rec_pre (
+  r 9 # 3 mul r 11 mul # 2 shl dup # 0 lt if drop # 0 then q11_set
+  r 11 # 3 mul # 2 shl q12_set
+  q11_get # 0 ge  q12_get # 0 gt and  q12_get mp # 80 add ld64 le and
+  q11_get mp # 80 add ld64 q12_get sub le and
+  q12_get xp L {{176}} add ld64 le and
+  q11_get xp L {{176}} add ld64 q12_get sub le and if
+    mp # 72 add ld64 q11_get add  xp # 16 add ld64 q11_get add  r 11 # 3 mul scopy
+  then
+  r 9 # 8 mul r 11 mul # 2 shl dup # 0 lt if drop # 0 then q11_set
+  mp L {{408}} add ld64 # 8 gt if # 8 else mp L {{408}} add ld64 then r 11 mul dup # 2 shl q12_set q13_set
+  q11_get # 0 ge  q12_get # 0 gt and  q12_get xp # 32 add ld64 le and
+  q11_get xp # 32 add ld64 q12_get sub le and if
+    mp # 112 add ld64  xp # 24 add ld64 q11_get add  q13_get scopy
+  then
+)
+
+// Speculative record helper (AFTER conv1d+L2norm): saves post-conv `qkv`, `alpha`, `beta` for DeltaNet replay
+\proc qw_spec_rec_post (
+  r 9 # 8 mul r 11 mul # 2 shl dup # 0 lt if drop # 0 then q11_set
+  mp L {{408}} add ld64 # 8 gt if # 8 else mp L {{408}} add ld64 then r 11 mul dup # 2 shl q12_set q13_set
+  q11_get # 0 ge  q12_get # 0 gt and  q12_get xp # 32 add ld64 le and
+  q11_get xp # 32 add ld64 q12_get sub le and if
+    mp # 112 add ld64  xp # 40 add ld64 q11_get add  q13_get scopy
+  then
+  r 9 # 8 mul r 13 mul # 2 shl dup # 0 lt if drop # 0 then q11_set
+  mp L {{408}} add ld64 # 8 gt if # 8 else mp L {{408}} add ld64 then r 13 mul dup # 2 shl q12_set q13_set
+  q11_get # 0 ge  q12_get # 0 gt and  q12_get xp # 56 add ld64 le and
+  q11_get xp # 56 add ld64 q12_get sub le and if
+    mp L {{160}} add ld64  xp # 48 add ld64 q11_get add  q13_get scopy
+    mp L {{168}} add ld64  xp # 64 add ld64 q11_get add  q13_get scopy
+  then
+)
+
 // Parallel multi-head AVX2+FMA DeltaNet recurrence + gated RMSNorm (`VEC_DELTANET_BATCH`, op 26)
 \proc qw_deltanet_recur_batch (
   // Bounds-check `ssm_s` layer slice `[r9*r13*65536 .. +r13*65536]`
@@ -514,6 +562,13 @@
     r 11                   q14_get # 72 add st64
     r 14                   q14_get # 80 add st64
     r 13                   q14_get # 88 add st64
+    xp ld64 # 1 eq64 if
+      xp # 8 add ld64 q11_get add  q14_get # 96 add st64
+      # 1                          q14_get # 104 add st64
+    else
+      # 0                          q14_get # 96 add st64
+      # 0                          q14_get # 104 add st64
+    then
     mp # 56 add ld64 q11_get add
     q14_get
     mp # 104 add ld64
@@ -539,12 +594,18 @@
   mp L {{168}} add ld64 # 0 mp L {{168}} add ld64 mp L {{408}} add ld64 r 13 mul ssigmoid
   mp # 120 add ld64 # 0 mp # 120 add ld64 mp L {{408}} add ld64 r 12 mul ssilu
 
+  // Optional speculative pre-conv snapshot
+  xp ld64 # 1 eq64 if qw_spec_rec_pre then
+
   // 2..3. Sequential causal conv1d + silu + L2-norm across `cur_t = 0..bs-1`
   # 0 mp L {{416}} add st64
   begin mp L {{416}} add ld64 mp L {{408}} add ld64 lt while
     qw_deltanet_tok_step
     mp L {{416}} add ld64 # 1 add mp L {{416}} add st64
   repeat
+
+  // Optional speculative post-conv record
+  xp ld64 # 1 eq64 if qw_spec_rec_post then
 
   // 4. Parallel 16-core L2-resident DeltaNet recurrence + gated RMSNorm -> `xb2_buf`
   qw_deltanet_recur_batch
@@ -713,12 +774,18 @@
     mp L {{400}} add ld64 # 1 add mp L {{400}} add st64
   repeat
 
-  // 3. Final RMSNorm + LM Head on final row `bs - 1` (`output.weight` slot 2)
-  mp L {{376}} add ld64 # 0 gt if
+  // 3. Final RMSNorm + LM Head: `need_logits == 1` (final row only) or `need_logits == 2` (all `bs <= 8` rows!)
+  mp L {{376}} add ld64 # 1 eq64 if
     gp # 48 add ld64 w 10
     mp L {{408}} add ld64 # 1 sub # 31 and r 10 mul # 2 shl q9_set
     mp # 88 add ld64 q9_get add # 1 mp # 96 add ld64 r 10 qw_rmsnorm
     # 2 mp # 96 add ld64 mp L {{208}} add ld64 gp L {{160}} add ld64 r 10 qw_qmatvec
+  then
+  mp L {{376}} add ld64 # 2 eq64 if
+    gp # 48 add ld64 w 10
+    # 1 # 8 mp L {{408}} add ld64 qw_clamp mp L {{408}} add st64
+    # 1 r 10 qw_rmsnorm_batch
+    # 2 mp # 96 add ld64 mp L {{208}} add ld64 gp L {{160}} add ld64 r 10 qw_qmatmul_bs
   then
   # 0 mp L {{408}} add st64
   # 0 mp L {{416}} add st64
@@ -730,4 +797,108 @@
   L {{8191}} and mp L {{384}} add st64
   mp L {{448}} add ld64 st64
   mp L {{384}} add ld64 # 1 mp L {{376}} add ld64 qwen35_forward_batch
+)
+
+// --- Lossless Speculative Decoding Snapshot & Replay Helpers (allocated only by `infer_spec.var`) ---
+
+// `( -- )` : allocates target DeltaNet snapshot & replay buffers in `xp` (~180 MiB for 27B)
+\proc qwen35_spec_init (
+  # 0 xp st64
+  mp # 64 add ld64 # 3 ~ xp # 8 add st64   // snap_s (exact same size as ssm_s)
+  mp # 80 add ld64 dup xp L {{176}} add st64 # 3 ~ xp # 16 add st64 // snap_conv + cap
+  L {{4096}} L {{67108864}} mp # 16 add ld64 # 8 mul mp # 24 add ld64 mul # 2 shl qw_clamp dup xp # 32 add st64
+  dup # 3 ~ xp # 24 add st64               // rec_qkv_raw (n_ssm * 8 * conv_dim f32)
+  # 3 ~ xp # 40 add st64                   // rec_qkv_norm (n_ssm * 8 * conv_dim f32)
+  L {{4096}} L {{1048576}} mp # 16 add ld64 # 8 mul gp L {{144}} add ld64 mul # 2 shl qw_clamp dup xp # 56 add st64
+  dup # 3 ~ xp # 48 add st64               // rec_alpha (n_ssm * 8 * num_v_heads f32)
+  # 3 ~ xp # 64 add st64                   // rec_beta (n_ssm * 8 * num_v_heads f32)
+)
+
+// Helper: restores 1 tap `r 5 in 0..3` of `ssm_conv[r 9]` for rollback to `r 15 = keep` tokens
+\proc qw_spec_restore_conv_tap (
+  r 9 # 3 mul r 5 add r 11 mul # 2 shl dup # 0 lt if drop # 0 then q11_set // dst_off in ssm_conv
+  r 11 # 2 shl q12_set                                                     // row_bytes
+  r 15 r 5 add q10_set                                                     // idx = keep + tap
+  q10_get # 3 lt if
+    r 9 # 3 mul q10_get add r 11 mul # 2 shl dup # 0 lt if drop # 0 then q13_set
+    q11_get # 0 ge  q12_get # 0 gt and  q12_get mp # 80 add ld64 le and
+    q11_get mp # 80 add ld64 q12_get sub le and
+    q13_get # 0 ge and  q12_get xp L {{176}} add ld64 le and
+    q13_get xp L {{176}} add ld64 q12_get sub le and if
+      xp # 16 add ld64 q13_get add  mp # 72 add ld64 q11_get add  r 11 scopy
+    then
+  lelse
+    r 9 # 8 mul q10_get # 3 sub add r 11 mul # 2 shl dup # 0 lt if drop # 0 then q13_set
+    q11_get # 0 ge  q12_get # 0 gt and  q12_get mp # 80 add ld64 le and
+    q11_get mp # 80 add ld64 q12_get sub le and
+    q13_get # 0 ge and  q12_get xp # 32 add ld64 le and
+    q13_get xp # 32 add ld64 q12_get sub le and if
+      xp # 24 add ld64 q13_get add  mp # 72 add ld64 q11_get add  r 11 scopy
+    then
+  then
+)
+
+// Helper: rolls back 1 DeltaNet layer (`r 8 = il`, `r 9 = ssm_idx`, `r 15 = keep in 0..8`)
+\proc qw_spec_rollback_one_ssm (
+  mp # 24 add ld64 w 11 // conv_dim
+  gp L {{144}} add ld64 w 13 // num_v_heads
+  gp L {{136}} add ld64 w 14 // num_k_heads
+
+  // 1. Restore exact `ssm_conv[r 9]` taps `0, 1, 2`
+  # 0 w 5
+  begin r 5 # 3 lt while
+    qw_spec_restore_conv_tap
+    r 5 # 1 add w 5
+  repeat
+
+  // 2. Restore `ssm_s[r 9]` from `snap_s` and replay `keep` tokens via `VEC_DELTANET_BATCH` (mode=2)
+  r 9 r 13 mul L {{65536}} mul dup # 0 lt if drop # 0 then q11_set
+  r 13 L {{65536}} mul q12_set
+  r 9 # 8 mul r 11 mul # 2 shl dup # 0 lt if drop # 0 then q6_set // rec_qkv_norm off
+  r 9 # 8 mul r 13 mul # 2 shl dup # 0 lt if drop # 0 then q7_set // rec_alpha/beta off
+  r 8 TSLOT_SSM_DT qw_lslot qw_tdesc q1_set drop drop q0_set
+  r 8 TSLOT_SSM_A  qw_lslot qw_tdesc q3_set drop drop q2_set
+  q11_get # 0 ge  q12_get # 0 gt and  q12_get mp # 64 add ld64 le and
+  q11_get mp # 64 add ld64 q12_get sub le and
+  q0_get # 0 ge and  q1_get r 13 # 2 shl ge and  q1_get gp # 8 add ld64 le and  q0_get gp # 8 add ld64 q1_get sub le and
+  q2_get # 0 ge and  q3_get r 13 # 2 shl ge and  q3_get gp # 8 add ld64 le and  q2_get gp # 8 add ld64 q3_get sub le and if
+    mp L {{176}} add ld64 q14_set
+    xp # 40 add ld64 q6_get add  q14_get st64
+    # 0                          q14_get # 8 add st64
+    xp # 48 add ld64 q7_get add  q14_get # 16 add st64
+    xp # 64 add ld64 q7_get add  q14_get # 24 add st64
+    gp ld64 q0_get add           q14_get # 32 add st64
+    gp ld64 q2_get add           q14_get # 40 add st64
+    # 0                          q14_get # 48 add st64
+    gp # 104 add ld64            q14_get # 56 add st64
+    r 15                         q14_get # 64 add st64
+    r 11                         q14_get # 72 add st64
+    r 14                         q14_get # 80 add st64
+    r 13                         q14_get # 88 add st64
+    xp # 8 add ld64 q11_get add  q14_get # 96 add st64
+    # 2                          q14_get # 104 add st64
+    mp # 56 add ld64 q11_get add
+    q14_get
+    mp # 104 add ld64
+    q12_get
+    # 26 V
+  then
+)
+
+// `( keep -- )` : rolls back all DeltaNet layers to exact state after `keep` (`0..=8`) tokens (~8 ms total!)
+\proc qwen35_spec_rollback (
+  # 0 # 8 rot qw_clamp w 15 // keep in 0..8
+  # 1 L {{128}} gp # 40 add ld64 qw_clamp mp L {{392}} add st64
+  # 0 mp L {{400}} add st64
+  begin mp L {{400}} add ld64 mp L {{392}} add ld64 lt while
+    mp L {{400}} add ld64 w 8
+    mp L {{232}} add ld64 r 8 L {{127}} and # 3 shl add ld64
+    dup # 0 ge if
+      w 9
+      qw_spec_rollback_one_ssm
+    else
+      drop
+    then
+    mp L {{400}} add ld64 # 1 add mp L {{400}} add st64
+  repeat
 )

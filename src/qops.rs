@@ -1145,6 +1145,12 @@ unsafe fn dot_q4_k_q8_k_m4_avx2(w: *const u8, y: [*const BlockQ8K; 4], nb: usize
     let m4 = _mm256_set1_epi8(0x0F);
     for i in 0..nb {
         let blk = w.add(i * 144);
+        if i + 2 < nb {
+            let p = w.add((i + 2) * 144) as *const i8;
+            _mm_prefetch(p, _MM_HINT_T0);
+            _mm_prefetch(p.add(64), _MM_HINT_T0);
+            _mm_prefetch(p.add(128), _MM_HINT_T0);
+        }
         let d_w = f16_to_f32_f16c(read_u16_le(blk));
         let dm_w = f16_to_f32_f16c(read_u16_le(blk.add(2)));
         let (sc, mn) = decode_scales_mins_k4(blk.add(4));
@@ -1196,6 +1202,12 @@ unsafe fn dot_q4_k_q8_k_m8_avx2(w: *const u8, y: [*const BlockQ8K; 8], nb: usize
     let m4 = _mm256_set1_epi8(0x0F);
     for i in 0..nb {
         let blk = w.add(i * 144);
+        if i + 2 < nb {
+            let p = w.add((i + 2) * 144) as *const i8;
+            _mm_prefetch(p, _MM_HINT_T0);
+            _mm_prefetch(p.add(64), _MM_HINT_T0);
+            _mm_prefetch(p.add(128), _MM_HINT_T0);
+        }
         let d_w = f16_to_f32_f16c(read_u16_le(blk));
         let dm_w = f16_to_f32_f16c(read_u16_le(blk.add(2)));
         let (sc, mn) = decode_scales_mins_k4(blk.add(4));
@@ -1386,6 +1398,12 @@ unsafe fn dot_q5_k_q8_k_m4_avx2(w: *const u8, y: [*const BlockQ8K; 4], nb: usize
     let m2 = _mm256_set1_epi8(0x02);
     for i in 0..nb {
         let blk = w.add(i * 176);
+        if i + 2 < nb {
+            let p = w.add((i + 2) * 176) as *const i8;
+            _mm_prefetch(p, _MM_HINT_T0);
+            _mm_prefetch(p.add(64), _MM_HINT_T0);
+            _mm_prefetch(p.add(128), _MM_HINT_T0);
+        }
         let d_w = f16_to_f32_f16c(read_u16_le(blk));
         let dm_w = f16_to_f32_f16c(read_u16_le(blk.add(2)));
         let (sc, mn) = decode_scales_mins_k4(blk.add(4));
@@ -1443,6 +1461,12 @@ unsafe fn dot_q5_k_q8_k_m8_avx2(w: *const u8, y: [*const BlockQ8K; 8], nb: usize
     let m2 = _mm256_set1_epi8(0x02);
     for i in 0..nb {
         let blk = w.add(i * 176);
+        if i + 2 < nb {
+            let p = w.add((i + 2) * 176) as *const i8;
+            _mm_prefetch(p, _MM_HINT_T0);
+            _mm_prefetch(p.add(64), _MM_HINT_T0);
+            _mm_prefetch(p.add(128), _MM_HINT_T0);
+        }
         let d_w = f16_to_f32_f16c(read_u16_le(blk));
         let dm_w = f16_to_f32_f16c(read_u16_le(blk.add(2)));
         let (sc, mn) = decode_scales_mins_k4(blk.add(4));
@@ -1666,6 +1690,12 @@ unsafe fn dot_q6_k_q8_k_m4_avx2(w: *const u8, y: [*const BlockQ8K; 4], nb: usize
     let m2 = _mm256_set1_epi8(0x03);
     for i in 0..nb {
         let blk = w.add(i * 210);
+        if i + 2 < nb {
+            let p = w.add((i + 2) * 210) as *const i8;
+            _mm_prefetch(p, _MM_HINT_T0);
+            _mm_prefetch(p.add(64), _MM_HINT_T0);
+            _mm_prefetch(p.add(128), _MM_HINT_T0);
+        }
         let mut ql = blk;
         let mut qh = blk.add(128);
         let mut sc = blk.add(192) as *const i8;
@@ -1723,6 +1753,12 @@ unsafe fn dot_q6_k_q8_k_m8_avx2(w: *const u8, y: [*const BlockQ8K; 8], nb: usize
     let m2 = _mm256_set1_epi8(0x03);
     for i in 0..nb {
         let blk = w.add(i * 210);
+        if i + 2 < nb {
+            let p = w.add((i + 2) * 210) as *const i8;
+            _mm_prefetch(p, _MM_HINT_T0);
+            _mm_prefetch(p.add(64), _MM_HINT_T0);
+            _mm_prefetch(p.add(128), _MM_HINT_T0);
+        }
         let mut ql = blk;
         let mut qh = blk.add(128);
         let mut sc = blk.add(192) as *const i8;
@@ -1972,19 +2008,24 @@ unsafe fn dot_iq4_xs_q8_k_m4_avx2(w: *const u8, y: [*const BlockQ8K; 4], nb: usi
     let mask = _mm256_set1_epi8(0x0F);
     for i in 0..nb {
         let blk = w.add(i * 136);
+        if i + 2 < nb {
+            let p = w.add((i + 2) * 136) as *const i8;
+            _mm_prefetch(p, _MM_HINT_T0);
+            _mm_prefetch(p.add(64), _MM_HINT_T0);
+        }
         let d_w = f16_to_f32_f16c(read_u16_le(blk));
-        let scales_h = read_u16_le(blk.add(2));
-        let scales_l = blk.add(4);
+        let mut sh = read_u16_le(blk.add(2)) as u32;
+        let mut sl = read_u32_le(blk.add(4));
         let mut qs = blk.add(8);
         let mut ab = [_mm256_setzero_si256(); 4];
         for ib in 0..8 {
-            let sl = (*scales_l.add(ib >> 1) >> ((ib & 1) << 2)) & 0x0F;
-            let sh = ((scales_h >> (ib << 1)) & 3) as u8;
-            let sv = _mm256_set1_epi16(((sl | (sh << 4)) as i16) - 32);
+            let sv = _mm256_set1_epi16((((sl & 0x0F) | ((sh & 3) << 4)) as i16) - 32);
+            sl >>= 4;
+            sh >>= 2;
             let raw = _mm_loadu_si128(qs as *const __m128i);
             let idx = _mm256_and_si256(_mm256_inserti128_si256(_mm256_castsi128_si256(raw), _mm_srli_epi16(raw, 4), 1), mask);
             let qx = _mm256_shuffle_epi8(lut, idx);
-            let ax = _mm256_sign_epi8(qx, qx);
+            let ax = _mm256_abs_epi8(qx);
             let q8_off = ib * 32;
             for t in 0..4 {
                 let qy = _mm256_loadu_si256((*y[t].add(i)).qs.as_ptr().add(q8_off) as *const __m256i);
@@ -3409,6 +3450,75 @@ unsafe fn deltanet_head_step_128_scalar(
     }
 }
 
+/// Fast replay-only DeltaNet state update (skips `S@q` output & gated RMSNorm for speculative rollback).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn deltanet_head_replay_128_avx2(
+    s_head: *mut f32,
+    k: *const f32,
+    v: *const f32,
+    expg: f32,
+    beta: f32,
+) {
+    use std::arch::x86_64::*;
+    let v_expg = _mm256_set1_ps(expg);
+    for r in 0..128usize {
+        let row = s_head.add(r * 128);
+        let mut d0 = _mm256_setzero_ps();
+        let mut d1 = _mm256_setzero_ps();
+        let mut d2 = _mm256_setzero_ps();
+        let mut d3 = _mm256_setzero_ps();
+        let mut c = 0usize;
+        while c < 128 {
+            let s0 = _mm256_mul_ps(_mm256_loadu_ps(row.add(c)), v_expg);
+            let s1 = _mm256_mul_ps(_mm256_loadu_ps(row.add(c + 8)), v_expg);
+            let s2 = _mm256_mul_ps(_mm256_loadu_ps(row.add(c + 16)), v_expg);
+            let s3 = _mm256_mul_ps(_mm256_loadu_ps(row.add(c + 24)), v_expg);
+            _mm256_storeu_ps(row.add(c), s0);
+            _mm256_storeu_ps(row.add(c + 8), s1);
+            _mm256_storeu_ps(row.add(c + 16), s2);
+            _mm256_storeu_ps(row.add(c + 24), s3);
+            d0 = _mm256_fmadd_ps(s0, _mm256_loadu_ps(k.add(c)), d0);
+            d1 = _mm256_fmadd_ps(s1, _mm256_loadu_ps(k.add(c + 8)), d1);
+            d2 = _mm256_fmadd_ps(s2, _mm256_loadu_ps(k.add(c + 16)), d2);
+            d3 = _mm256_fmadd_ps(s3, _mm256_loadu_ps(k.add(c + 24)), d3);
+            c += 32;
+        }
+        let sk_r = hsum256_ps(_mm256_add_ps(_mm256_add_ps(d0, d1), _mm256_add_ps(d2, d3)));
+        let v_delta = _mm256_set1_ps((*v.add(r) - sk_r) * beta);
+        c = 0;
+        while c < 128 {
+            _mm256_storeu_ps(row.add(c), _mm256_fmadd_ps(v_delta, _mm256_loadu_ps(k.add(c)), _mm256_loadu_ps(row.add(c))));
+            _mm256_storeu_ps(row.add(c + 8), _mm256_fmadd_ps(v_delta, _mm256_loadu_ps(k.add(c + 8)), _mm256_loadu_ps(row.add(c + 8))));
+            _mm256_storeu_ps(row.add(c + 16), _mm256_fmadd_ps(v_delta, _mm256_loadu_ps(k.add(c + 16)), _mm256_loadu_ps(row.add(c + 16))));
+            _mm256_storeu_ps(row.add(c + 24), _mm256_fmadd_ps(v_delta, _mm256_loadu_ps(k.add(c + 24)), _mm256_loadu_ps(row.add(c + 24))));
+            c += 32;
+        }
+    }
+}
+
+unsafe fn deltanet_head_replay_128_scalar(
+    s_head: *mut f32,
+    k: *const f32,
+    v: *const f32,
+    expg: f32,
+    beta: f32,
+) {
+    for r in 0..128usize {
+        let row = s_head.add(r * 128);
+        let mut sk = 0.0f32;
+        for c in 0..128usize {
+            let nv = *row.add(c) * expg;
+            *row.add(c) = nv;
+            sk += nv * *k.add(c);
+        }
+        let delta = (*v.add(r) - sk) * beta;
+        for c in 0..128usize {
+            *row.add(c) += delta * *k.add(c);
+        }
+    }
+}
+
 unsafe fn exec_deltanet_batch(s_layer: *mut f32, desc: *const u64, dst: *mut f32, s_bytes: usize) {
     if s_layer.is_null() || desc.is_null() || dst.is_null() {
         return;
@@ -3425,11 +3535,23 @@ unsafe fn exec_deltanet_batch(s_layer: *mut f32, desc: *const u64, dst: *mut f32
     let conv_dim = (*desc.add(9)) as usize;
     let num_k_heads = (*desc.add(10)) as usize;
     let num_v_heads = (*desc.add(11)) as usize;
+    let snap_addr = *desc.add(12) as usize;
+    let mode_flags = *desc.add(13); // 0=normal, 1=snapshot s->snap then run, 2=restore snap->s then replay-only
 
-    if bs == 0 || bs > 32 || num_k_heads == 0 || num_k_heads > 64 || num_v_heads == 0 || num_v_heads > 64 {
+    if bs > 32 || num_k_heads == 0 || num_k_heads > 64 || num_v_heads == 0 || num_v_heads > 64 {
         return;
     }
-    if qkv_addr == 0 || z_addr == 0 || alpha_addr == 0 || beta_addr == 0 || dt_addr == 0 || a_addr == 0 || norm_addr == 0 {
+    if mode_flags != 2 && bs == 0 {
+        return;
+    }
+    if mode_flags == 2 {
+        if snap_addr == 0 {
+            return;
+        }
+        if bs > 0 && (qkv_addr == 0 || alpha_addr == 0 || beta_addr == 0 || dt_addr == 0 || a_addr == 0) {
+            return;
+        }
+    } else if qkv_addr == 0 || z_addr == 0 || alpha_addr == 0 || beta_addr == 0 || dt_addr == 0 || a_addr == 0 || norm_addr == 0 {
         return;
     }
     if num_v_heads * 65536 > s_bytes {
@@ -3452,6 +3574,7 @@ unsafe fn exec_deltanet_batch(s_layer: *mut f32, desc: *const u64, dst: *mut f32
         let h0 = (num_v_heads * tid) / nthreads;
         let h1 = (num_v_heads * (tid + 1)) / nthreads;
         let s_p = s_addr as *mut f32;
+        let snap_p = snap_addr as *mut f32;
         let dst_p = dst_addr as *mut f32;
         let qkv_p = qkv_addr as *const f32;
         let z_p = z_addr as *const f32;
@@ -3464,6 +3587,14 @@ unsafe fn exec_deltanet_batch(s_layer: *mut f32, desc: *const u64, dst: *mut f32
         for iv in h0..h1 {
             let ik = iv % num_k_heads;
             let s_head = unsafe { s_p.add(iv * 16384) };
+            if mode_flags == 1 && snap_addr != 0 {
+                unsafe { std::ptr::copy_nonoverlapping(s_head, snap_p.add(iv * 16384), 16384); }
+            } else if mode_flags == 2 {
+                unsafe { std::ptr::copy_nonoverlapping(snap_p.add(iv * 16384), s_head, 16384); }
+                if bs == 0 {
+                    continue;
+                }
+            }
             let dt_b = unsafe { *dt_p.add(iv) as f64 };
             let a_v = unsafe { *a_p.add(iv) as f64 };
             for t in 0..bs {
@@ -3473,9 +3604,18 @@ unsafe fn exec_deltanet_batch(s_layer: *mut f32, desc: *const u64, dst: *mut f32
                 let expg = (sp * a_v).exp() as f32;
                 let beta = unsafe { *beta_p.add(ab_idx) };
                 let qkv_row = unsafe { qkv_p.add(t * conv_dim) };
-                let q_ptr = unsafe { qkv_row.add(ik * 128) };
                 let k_ptr = unsafe { qkv_row.add(qk_dim + ik * 128) };
                 let v_ptr = unsafe { qkv_row.add(2 * qk_dim + iv * 128) };
+                if mode_flags == 2 {
+                    #[cfg(target_arch = "x86_64")]
+                    if use_avx2 {
+                        unsafe { deltanet_head_replay_128_avx2(s_head, k_ptr, v_ptr, expg, beta); }
+                        continue;
+                    }
+                    unsafe { deltanet_head_replay_128_scalar(s_head, k_ptr, v_ptr, expg, beta); }
+                    continue;
+                }
+                let q_ptr = unsafe { qkv_row.add(ik * 128) };
                 let z_ptr = unsafe { z_p.add(t * d_inner + iv * 128) };
                 let out_ptr = unsafe { dst_p.add(t * d_inner + iv * 128) };
                 #[cfg(target_arch = "x86_64")]
@@ -4110,6 +4250,34 @@ mod tests {
             assert!(
                 (s_avx[i] - s_ref[i]).abs() < 1e-5,
                 "deltanet state mismatch i={}: {} vs {}", i, s_avx[i], s_ref[i]
+            );
+        }
+
+        // 1b. Test VEC_DELTANET_BATCH snapshot (mode=1) + partial rollback replay (mode=2, keep=2)
+        // Must match running bs=2 directly bit-for-bit!
+        let mut s_direct = vec![0.25f32; nv * 16384];
+        let mut s_spec = s_direct.clone();
+        let mut s_snap = vec![0.0f32; nv * 16384];
+        let mut out_tmp = vec![0.0f32; bs * d_inner];
+        let mut desc_direct = desc;
+        desc_direct[8] = 2; // bs = 2 directly
+        let mut desc_spec = desc;
+        desc_spec[12] = s_snap.as_mut_ptr() as u64;
+        desc_spec[13] = 1; // snapshot s -> s_snap then run bs=4
+        let mut desc_replay = desc;
+        desc_replay[8] = 2; // replay keep = 2
+        desc_replay[12] = s_snap.as_mut_ptr() as u64;
+        desc_replay[13] = 2; // restore s_snap -> s then replay keep=2
+        unsafe {
+            assert!(exec_ext_vec_op(s_direct.as_mut_ptr() as u64, desc_direct.as_ptr() as u64, out_tmp.as_mut_ptr() as u64, (nv * 65536) as u64, VEC_DELTANET_BATCH));
+            assert!(exec_ext_vec_op(s_spec.as_mut_ptr() as u64, desc_spec.as_ptr() as u64, out_tmp.as_mut_ptr() as u64, (nv * 65536) as u64, VEC_DELTANET_BATCH));
+            assert!(exec_ext_vec_op(s_spec.as_mut_ptr() as u64, desc_replay.as_ptr() as u64, out_tmp.as_mut_ptr() as u64, (nv * 65536) as u64, VEC_DELTANET_BATCH));
+        }
+        for i in 0..s_direct.len() {
+            assert_eq!(
+                s_spec[i].to_bits(),
+                s_direct[i].to_bits(),
+                "deltanet snapshot+replay bit mismatch i={}: {} vs {}", i, s_spec[i], s_direct[i]
             );
         }
 

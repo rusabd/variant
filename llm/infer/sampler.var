@@ -57,6 +57,26 @@
   p1_get dup # 0 lt if drop # 0 then
 )
 
+// `( row_idx -- best_id )` : AVX2 `smax` argmax over `logits[row_idx * n_vocab .. +n_vocab]` (`row_idx in 0..7`)
+\proc sample_argmax_row (
+  # 7 and p0_set
+  gp L {{160}} add ld64 dup L {{262144}} gt if drop L {{262144}} then w 1
+  p0_get r 1 mul # 2 shl p2_set // row byte offset in `logits` (<= 7 * 262144 * 4)
+  mp L {{208}} add ld64 p2_get add # 0 mp L {{216}} add ld64 r 1 smax
+  mp L {{216}} add ld64 ld32 w 2
+  # 0 # 2 sub p1_set
+  # 0 w 0
+  begin r 0 r 1 lt while
+    p1_get # 0 lt if
+      mp L {{208}} add ld64 p2_get add r 0 L {{262143}} and # 2 shl add ld32 r 2 eq64 if
+        r 0 p1_set
+      then
+    then
+    r 0 # 1 add w 0
+  repeat
+  p1_get dup # 0 lt if drop # 0 then
+)
+
 // `( tok_id k_max -- )` : inserts `(tok_id, p2_get)` into sorted descending top-K buffer `[0..k_max]`
 \proc sampler_insert_step (
   w 4 w 5 // r4 = k_max, r5 = tok_id
