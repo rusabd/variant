@@ -2333,7 +2333,9 @@ pub unsafe fn exec_qmatmul(
 
     #[cfg(target_arch = "x86_64")]
     if use_avx2 && has_f16c && m >= 12 && (k & 255) == 0 && k > 0 && n >= 16 {
+        crate::sys::mmap_stream_willneed(w_ptr, total_w_bytes);
         exec_qmatmul_f32_tiled_avx2(a_ptr, w_ptr, c_ptr, m, n, k, ty, row_bytes);
+        crate::sys::mmap_stream_done(w_ptr, total_w_bytes);
         return;
     }
 
@@ -3524,8 +3526,7 @@ unsafe fn exec_qmatmul_f32_tiled_avx2(
             }
         });
 
-        crate::sys::mmap_stream_willneed(w_ptr, total_w_bytes);
-    crate::vec_ops::run_parallel_pool(req_threads, |tid, nthreads| {
+        crate::vec_ops::run_parallel_pool(req_threads, |tid, nthreads| {
             let j0 = (n * tid) / nthreads;
             let j1 = (n * (tid + 1)) / nthreads;
             let w_p = w_addr as *const u8;
