@@ -6,13 +6,19 @@
 
 #![allow(unsafe_op_in_unsafe_fn)]
 
+#[cfg(not(target_arch = "aarch64"))]
 use variant_core::guard::{VEC_CLEAR_GEMM_FLAGS, decode_gemm_dims};
+#[cfg(not(target_arch = "aarch64"))]
 use variant_core::{
     VEC_F32_ADD, VEC_F32_AXPY, VEC_F32_DOT, VEC_F32_EXP, VEC_F32_GEMM, VEC_F32_MAX, VEC_F32_MUL,
     VEC_F32_RELU, VEC_F32_RSQRT, VEC_F32_SCALE, VEC_F32_SUM, VEC_F64_ADD, VEC_F64_AXPY,
     VEC_F64_DOT, VEC_F64_EXP, VEC_F64_GEMM, VEC_F64_MAX, VEC_F64_MUL, VEC_F64_RELU, VEC_F64_RSQRT,
     VEC_F64_SCALE, VEC_F64_SUM, VEC_FLAG_TRANS_A, VEC_FLAG_TRANS_B, VEC_FLAG_ZERO_C,
 };
+
+#[cfg(target_arch = "aarch64")]
+#[path = "vec_ops_neon.rs"]
+pub(crate) mod neon;
 
 #[inline]
 pub unsafe fn exec_vec_op(a: u64, b: u64, dst: u64, len: u64, op: u64) {
@@ -30,11 +36,20 @@ pub unsafe fn exec_vec_op(a: u64, b: u64, dst: u64, len: u64, op: u64) {
             return;
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe {
+            neon::exec_vec_op_neon(a, b, dst, len, op);
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     unsafe {
         exec_vec_op_scalar(a, b, dst, len, op);
     }
 }
 
+#[cfg(not(target_arch = "aarch64"))]
 unsafe fn exec_vec_op_scalar(a: u64, b: u64, dst: u64, len: u64, op: u64) {
     let n = len as usize;
     match op {
@@ -285,13 +300,10 @@ unsafe fn exec_vec_op_scalar(a: u64, b: u64, dst: u64, len: u64, op: u64) {
 pub const VEC_F64_ADD_RELU_FUSED: u64 = 0x100;
 
 /// Minimum vector length (`>= 512 KiB` for `f64`, exceeding private 256 KiB L2) to parallelize Level-1 ops.
-#[cfg(target_arch = "x86_64")]
 const VEC_MT_MIN_LEN: usize = 65_536;
-/// Cache-line- and YMM-aligned chunk size (`16,384` elements = `128 KiB` `f64` / `64 KiB` `f32`).
-#[cfg(target_arch = "x86_64")]
+/// Cache-line- and SIMD-aligned chunk size (`16,384` elements = `128 KiB` `f64` / `64 KiB` `f32`).
 const VEC_MT_CHUNK: usize = 16_384;
 
-#[cfg(target_arch = "x86_64")]
 #[inline]
 fn safe_parallel_alias(src: u64, src_bytes: usize, dst: u64, dst_bytes: usize) -> bool {
     src == dst
@@ -2166,18 +2178,22 @@ unsafe fn microkernel_6x8_f64(
 
 #[cfg(target_arch = "x86_64")]
 use std::cell::RefCell;
-#[cfg(target_arch = "x86_64")]
 use std::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(target_arch = "x86_64")]
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-#[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
     fn getenv(name: *const u8) -> *const u8;
+    #[cfg(target_os = "macos")]
+    fn sysctlbyname(
+        name: *const i8,
+        oldp: *mut std::ffi::c_void,
+        oldlenp: *mut usize,
+        newp: *mut std::ffi::c_void,
+        newlen: usize,
+    ) -> i32;
 }
 
 /// Zero-allocation (~12 ns) query of `VARIANT_THREADS` -> `(threads, is_explicit)`.
-#[cfg(target_arch = "x86_64")]
 #[inline]
 fn variant_threads_config() -> (usize, bool) {
     static HW_THREADS: OnceLock<usize> = OnceLock::new();
@@ -2201,6 +2217,25 @@ fn variant_threads_config() -> (usize, bool) {
         }
     }
     let hw = *HW_THREADS.get_or_init(|| {
+        // On Apple Silicon (heterogeneous P+E cores), default to Performance cores so equal-split
+        // parallel loops aren't stalled by slower Efficiency cores (override with VARIANT_THREADS).
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let mut pcores: i32 = 0;
+            let mut size = std::mem::size_of::<i32>();
+            let rc = unsafe {
+                sysctlbyname(
+                    b"hw.perflevel0.physicalcpu\0".as_ptr() as *const i8,
+                    &mut pcores as *mut i32 as *mut std::ffi::c_void,
+                    &mut size,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if rc == 0 && pcores > 0 {
+                return (pcores as usize).clamp(1, 64);
+            }
+        }
         std::thread::available_parallelism()
             .map(|n| n.get().clamp(1, 64))
             .unwrap_or(1)
@@ -2252,9 +2287,9 @@ impl SpinBarrier {
     }
 }
 
-/// Per-worker 64B-aligned control slot: eliminates shared atomic contention and wakes only `1..n`.
-#[cfg(target_arch = "x86_64")]
-#[repr(align(64))]
+/// Per-worker cacheline-aligned control slot: eliminates shared atomic contention and wakes only `1..n`.
+#[cfg_attr(target_arch = "aarch64", repr(align(128)))]
+#[cfg_attr(not(target_arch = "aarch64"), repr(align(64)))]
 struct WorkerSlot {
     epoch: AtomicUsize,
     done: AtomicUsize,
@@ -2263,7 +2298,6 @@ struct WorkerSlot {
     cv: Condvar,
 }
 
-#[cfg(target_arch = "x86_64")]
 impl WorkerSlot {
     fn new() -> Self {
         Self {
@@ -2276,9 +2310,8 @@ impl WorkerSlot {
     }
 }
 
-/// Zero-dependency persistent worker thread pool for multi-threaded BLIS GEMM & GEMV.
+/// Zero-dependency persistent worker thread pool for multi-threaded BLAS & quantized inference.
 /// Lazily initialized on the first parallel call (`VARIANT_THREADS=1` spawns zero threads).
-#[cfg(target_arch = "x86_64")]
 struct PoolInner {
     run_lock: Mutex<()>,
     epoch: AtomicUsize,
@@ -2289,13 +2322,11 @@ struct PoolInner {
     slots: Vec<WorkerSlot>,
 }
 
-#[cfg(target_arch = "x86_64")]
 struct ParallelPool {
     max_threads: usize,
     inner: Arc<PoolInner>,
 }
 
-#[cfg(target_arch = "x86_64")]
 impl ParallelPool {
     fn global() -> &'static ParallelPool {
         static POOL: OnceLock<ParallelPool> = OnceLock::new();
@@ -2337,7 +2368,11 @@ impl ParallelPool {
                     loop {
                         let mut g = slot.epoch.load(Ordering::Acquire);
                         if g == my_gen {
-                            for _ in 0..1_000_000 {
+                            #[cfg(target_arch = "aarch64")]
+                            let max_spins = 250_000;
+                            #[cfg(not(target_arch = "aarch64"))]
+                            let max_spins = 1_000_000;
+                            for _ in 0..max_spins {
                                 std::hint::spin_loop();
                                 g = slot.epoch.load(Ordering::Acquire);
                                 if g != my_gen {
@@ -2421,25 +2456,13 @@ impl ParallelPool {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
 pub(crate) fn active_thread_count() -> usize {
     let (n, _) = variant_threads_config();
     n.max(1)
 }
 
-#[cfg(not(target_arch = "x86_64"))]
-pub(crate) fn active_thread_count() -> usize {
-    1
-}
-
-#[cfg(target_arch = "x86_64")]
 pub(crate) fn run_parallel_pool<F: Fn(usize, usize) + Sync>(requested_threads: usize, f: F) {
     ParallelPool::global().run(requested_threads, f);
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-pub(crate) fn run_parallel_pool<F: Fn(usize, usize) + Sync>(_requested_threads: usize, f: F) {
-    f(0, 1);
 }
 
 /// Lazy `mmap`-backed 64B/2MiB-aligned scratch buffer (opts into `MADV_HUGEPAGE` >= 2 MiB

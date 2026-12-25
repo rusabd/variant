@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use variant::asm::{
     Assembler, ElemType, assemble_file, assemble_file_with_metadata, assemble_file_with_symbols,
 };
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use variant::jit::JitEngine;
 use variant::pcc::{
     VpccReport, assemble_and_prove_file, assemble_and_prove_str, prove_program, verify_vpcc,
@@ -449,7 +449,7 @@ fn exec_with_jit(
     dump_jit: bool,
     symbols: &[(usize, String)],
 ) -> Result<HaltReason, String> {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
         let entry = vm.load_chunk(bytes)?;
         let mut jit = JitEngine::new(vm);
@@ -464,7 +464,7 @@ fn exec_with_jit(
         }
         Ok(res)
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let _ = (profile, dump_jit, symbols);
         vm.load_and_run(bytes)
@@ -487,7 +487,7 @@ struct ReplState {
     vm: Vm,
     asm: Assembler,
     use_jit: bool,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     jit: Option<JitEngine>,
 }
 
@@ -495,25 +495,25 @@ impl ReplState {
     fn new(trace: bool, use_jit: bool) -> Self {
         let mut vm = Vm::new();
         vm.trace = trace;
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         let jit = if use_jit { Some(JitEngine::new(&mut vm)) } else { None };
         Self {
             vm,
             asm: Assembler::new(),
             use_jit,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             jit,
         }
     }
 
     fn exec_bytes(&mut self, bytes: &[u8]) -> Result<HaltReason, String> {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if self.use_jit && !self.vm.trace {
             let entry = self.vm.load_chunk(bytes)?;
             let jit = self.jit.get_or_insert_with(|| JitEngine::new(&mut self.vm));
             return Ok(jit.run(&mut self.vm, entry));
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if let Some(jit) = self.jit.as_mut() {
             // Interpreter may mutate IVT/code while JIT is off; flush cached native blocks.
             jit.flush_all();
@@ -756,7 +756,7 @@ Core ISA:
         "/dict" => print_dict(&state.asm),
         "/jit" => {
             state.use_jit = !state.use_jit;
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             if let Some(jit) = state.jit.as_mut() {
                 jit.flush_all();
             }

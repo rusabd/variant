@@ -4,7 +4,7 @@ use std::process::{Command, Stdio};
 use std::io::Write;
 
 use variant::asm::{assemble_file, assemble_str};
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use variant::jit::JitEngine;
 use variant::vm::{HaltReason, Vm, VmCtx};
 
@@ -343,7 +343,7 @@ fn example_fib_computes_exact_values() {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn run_var_jit(src: &str) -> (Vm, JitEngine, HaltReason) {
     let mut bytes = assemble_str(src, Some(Path::new("examples"))).expect("assemble failed");
     bytes.push(b';');
@@ -354,7 +354,7 @@ fn run_var_jit(src: &str) -> (Vm, JitEngine, HaltReason) {
     (vm, jit, res)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn jit_matches_interpreter_on_all_examples() {
     // 1. if_loop (self-modifying counter + mutated jump)
@@ -416,7 +416,7 @@ fn jit_matches_interpreter_on_all_examples() {
     );
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn jit_invalidates_on_opcode_mutation_and_ivt_hooking() {
     // 1. Live opcode morphing: call a routine twice; first run executes NOP '.' and returns 10,
@@ -466,7 +466,7 @@ fn jit_invalidates_on_opcode_mutation_and_ivt_hooking() {
     assert_eq!(res, HaltReason::StackUnderflow);
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn repl_jit_mode_works_interactively() {
     let bin = env!("CARGO_BIN_EXE_variant");
@@ -514,7 +514,7 @@ fn meta_hygienic_macros_and_standalone_words() {
     "#;
     let (_, res) = run_var(src);
     assert_eq!(res, HaltReason::Returned(Some(42)));
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
         let (_, _, jres) = run_var_jit(src);
         assert_eq!(jres, HaltReason::Returned(Some(42)));
@@ -573,7 +573,7 @@ fn meta_forth_structured_control_flow_and_fib() {
     for (src, expected) in cases {
         let (_, res) = run_var(src);
         assert_eq!(res, HaltReason::Returned(Some(*expected)));
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
             let (_, _, jres) = run_var_jit(src);
             assert_eq!(jres, HaltReason::Returned(Some(*expected)));
@@ -588,7 +588,7 @@ fn meta_forth_structured_control_flow_and_fib() {
         vm.load_and_run(&bytes).unwrap(),
         HaltReason::Returned(Some(7_540_113_804_746_346_429))
     );
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
         let mut vm2 = Vm::new();
         let entry = vm2.load_chunk(&bytes).unwrap();
@@ -667,7 +667,7 @@ fn non_aliasing_registers_and_new_primitives_match_jit() {
     "#;
     let (_, res_interp) = run_var(src);
     assert_eq!(res_interp, HaltReason::Returned(Some(266)));
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
         let (_, _, res_jit) = run_var_jit(src);
         assert_eq!(res_jit, HaltReason::Returned(Some(266)));
@@ -779,12 +779,12 @@ fn vec_primitive_all_modes_and_jit_parity() {
         vm.ctx.regs[11] = f32_dot as u64;
 
         let res = if use_jit {
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             {
                 let mut jit = variant::jit::JitEngine::new(&mut vm);
                 jit.run(&mut vm, entry)
             }
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             {
                 vm.run_from(entry)
             }
@@ -1037,12 +1037,12 @@ fn test_linalg_macros_floats_vectors_matrices_and_jit_parity() {
         let mut vm = Vm::new();
         let entry = vm.load_chunk(&code).expect("load_chunk");
         let res = if use_jit {
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             {
                 let mut jit = variant::jit::JitEngine::new(&mut vm);
                 jit.run(&mut vm, entry)
             }
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             {
                 vm.run_from(entry)
             }
@@ -3136,7 +3136,7 @@ fn pcc_and_jit_parity_for_qops_and_ro_file_mmap() {
     let res_i = vm_i.load_and_run(&code).expect("interp load_and_run");
     assert!(matches!(res_i, HaltReason::Returned(_)));
     let stack_i = vm_i.stack_slice().to_vec();
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
         let mut vm_j = Vm::new();
         let entry = vm_j.load_chunk(&code).expect("jit load_chunk");
@@ -3179,7 +3179,7 @@ fn jit_std_str_with_hook_chars_no_crash() {
     assert!(matches!(res_i, HaltReason::Returned(_)));
     let stack_i = vm_i.stack_slice().to_vec();
     assert_eq!(stack_i, vec![(b'G' as u64) + 8, 99]);
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
         let mut vm_j = Vm::new();
         let entry = vm_j.load_chunk(&code).expect("jit load");

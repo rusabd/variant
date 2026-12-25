@@ -1,6 +1,9 @@
 pub mod asm;
 #[cfg(target_arch = "x86_64")]
 pub mod jit;
+#[cfg(target_arch = "aarch64")]
+#[path = "jit_aarch64.rs"]
+pub mod jit;
 pub mod pcc;
 pub mod qops;
 pub mod sys;
